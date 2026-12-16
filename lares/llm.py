@@ -312,6 +312,10 @@ def _record_prompt(
         "message_count": len(messages),
         "history_messages": max(0, len(messages) - 2),
     }
+    if getattr(spec, "relationship_context", ""):
+        # Qualitative only: the trace shows the posture the model was given
+        # without storing the numeric relationship state (#29).
+        attributes["relationship_context"] = spec.relationship_context
     if allocation is not None:
         # An over-budget turn is a decision, not an error: it stays on the trace
         # with what was dropped and what the pinned sections cost, so an operator

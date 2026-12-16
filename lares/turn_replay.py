@@ -13,6 +13,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, as_messages
 from .persona import PersonaSpec
+from .relationship_prompt import (
+    RelationshipPromptError,
+    describe_relationship,
+)
 from .usage import estimate_tokens, leaf_usage
 
 __all__ = [
@@ -401,6 +405,21 @@ def reconstruct_turn(
     # The stored prompt keeps the per-turn marker as ``[canary]`` (or omits it).
     # Reconstructing with the same literal is what makes the hash comparable.
     spec.canary = "[canary]" if record.get("redacted") else ""
+    # The relationship prompt is rebuilt at the turn's stored clock so a
+    # replay compares the same decayed posture the model originally received.
+    try:
+        relationship = describe_relationship(
+            repository.decayed_relationship(
+                character["id"],
+                str(conversation.get("user_id") or "keeper"),
+                float(record.get("created_at") or 0.0),
+            )
+        )
+    except RelationshipPromptError:
+        relationship = None
+    if relationship is not None:
+        spec.relationship_instruction = relationship.instruction
+        spec.relationship_context = relationship.context
     ids = [
         str(item.get("memory_id"))
         for item in record.get("retrieval") or []

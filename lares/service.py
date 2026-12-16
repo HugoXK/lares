@@ -219,6 +219,10 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
+from .relationship_prompt import (
+    RelationshipPromptError,
+    describe_relationship,
+)
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
@@ -4351,6 +4355,9 @@ class App:
         # memory writes, and the stored trace; a hit is a critical event.
         canary = new_canary()
         spec.canary = canary
+        self._apply_relationship_prompt(
+            spec, character["id"], conversation["user_id"], now
+        )
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
 
@@ -6311,6 +6318,9 @@ class App:
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        self._apply_relationship_prompt(
+            spec, character["id"], conversation["user_id"], self.now()
+        )
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -9012,6 +9022,26 @@ class App:
         return {"erased": erased}
 
     # ------------------------------------------------------------ relationships
+    def _apply_relationship_prompt(
+        self, spec: PersonaSpec, character_id: str, user_id: str, now: float
+    ) -> None:
+        """Attach a qualitative relationship instruction to a per-turn spec.
+
+        Reads the decayed state without writing it. A corrupt row is skipped
+        with a generic warning so a bad relationship value cannot fail a chat
+        turn, and no numeric state ever reaches the prompt or trace.
+        """
+
+        try:
+            prompt = describe_relationship(
+                self.repo.decayed_relationship(character_id, user_id, now)
+            )
+        except RelationshipPromptError:
+            LOGGER.warning("relationship prompt skipped: invalid state")
+            return
+        spec.relationship_instruction = prompt.instruction
+        spec.relationship_context = prompt.context
+
     def _relationship(self, character_id: str, user_id: str) -> Dict[str, Any]:
         relationship = self.repo.get_relationship(character_id, user_id)
         if relationship is None:

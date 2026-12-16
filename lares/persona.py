@@ -515,6 +515,11 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: Runtime-only qualitative relationship instruction set per turn (#29).
+    #: Never read from a character card or persisted into a persona version.
+    relationship_instruction: str = ""
+    #: Runtime-only qualitative band labels for the prompt trace (#29).
+    relationship_context: str = ""
 
     @classmethod
     def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
@@ -660,6 +665,9 @@ class PersonaSpec:
         voice = "\n".join(bit for bit in voice_bits if bit)
         if voice:
             sections["voice"] = voice
+
+        if self.relationship_instruction:
+            sections["relationship"] = self.relationship_instruction
 
         if self.canon:
             sections["canon"] = "\n".join(f"- {item}" for item in self.canon)

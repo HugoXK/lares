@@ -151,3 +151,8 @@ outcome.
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## 11. Relationship posture in the prompt
+
+`lares.relationship_prompt` maps the decayed trust, intimacy and tension state into qualitative bands and a short, deterministic, non-numeric instruction appended as the `relationship` prompt section for chat and regenerate turns. The state is read through the repository's bounded decay path without writing it; high tension replaces closeness language with a request for space. The prompt trace records only the qualitative bands as `relationship_context` (`trust=...,intimacy=...,tension=...`) on the `prompt.assemble` span, never the numeric state, and replay rebuilds the same section at the turn's stored clock. Malformed state is skipped with a generic warning rather than failing a turn, and a character card can never set these runtime-only fields.
+
