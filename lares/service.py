@@ -4522,9 +4522,16 @@ class App:
             else self._injection_verdict(conversation, history, text)
         )
 
-        conversation["turn"] = int(conversation["turn"]) + 1
-        self.repo.save_conversation(conversation)
-        turn = int(conversation["turn"])
+        turn = int(conversation["turn"]) + 1
+        if not self.repo.save_conversation_turn(
+            conversation_id,
+            tenant_id=str(
+                conversation.get("tenant_id") or current_tenant() or "default"
+            ),
+            turn=turn,
+        ):
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation["turn"] = turn
         branch = conversation["branch_id"]
         user_id = conversation["user_id"]
 

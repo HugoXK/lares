@@ -1039,6 +1039,46 @@ class PersonaUpgradeTests(unittest.TestCase):
         self.assertEqual((winner["changed"], loser[1:], app.get_conversation(conv["id"])["persona_version_id"]), (True, (409, "persona_version_conflict"), newer["id"]))
         self.assertEqual((len(self._events(app, "decision.recorded", "persona_upgrade")), len(self._events(app, "conversation.persona.upgraded"))), (1, 1))
 
+    def test_concurrent_upgrade_and_turn_save_keep_the_upgrade(self):
+        app, _ch, _gw, conv, newer = self._setup()
+        old_id = conv["persona_version_id"]
+        original, read_done = app.repo.list_messages, threading.Event()
+        release = threading.Event()
+        upgraded, first = [], [True]
+
+        def gated(conversation_id):
+            if first[0]:
+                first[0] = False
+                read_done.set()
+                if not release.wait(timeout=5):
+                    raise AssertionError("upgrade was not committed")
+            return original(conversation_id)
+
+        def worker():
+            upgraded.append(app.post_message(conv["id"], {"text": "hi"}))
+
+        with mock.patch.object(app.repo, "list_messages", side_effect=gated):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertTrue(read_done.wait(timeout=5))
+            result = app.upgrade_conversation_persona(
+                conv["id"], {"persona_version_id": newer["id"],
+                             "expected_persona_version_id": old_id})
+            release.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result["changed"])
+        self.assertEqual(upgraded[0]["turn"], 1)
+        self.assertEqual(
+            app.get_conversation(conv["id"])["persona_version_id"],
+            newer["id"],
+        )
+        self.assertEqual(self._root(app, conv["id"])["persona_version_id"], old_id)
+        self.assertEqual((
+            len(self._events(app, "decision.recorded", "persona_upgrade")),
+            len(self._events(app, "conversation.persona.upgraded")),
+        ), (1, 1))
+
     def test_upgrade_is_tenant_scoped(self):
         app, _ch, _gw = self._app(token="dev", auth_secret="secret")
         def headers(tenant):

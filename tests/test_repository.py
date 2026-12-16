@@ -2502,6 +2502,32 @@ class PersonaVersionContract:
         self.assertEqual((cas(cid, tenant_id="other", expected=one["id"], target=two["id"]), cas(cid, tenant_id="t", expected=None, target=two["id"]), cas(cid, tenant_id="t", expected=one["id"], target=two["id"]), self.repo.get_conversation(cid, tenant_id="t")["persona_version_id"]), (False, False, True, two["id"]))
         self.assertFalse(cas(cid, tenant_id="t", expected=one["id"], target=one["id"]))
 
+    def test_turn_save_preserves_a_concurrent_pin_and_pins_legacy_rows(self):
+        legacy = self.repo.create_conversation({
+            "id": "conv_turn_legacy", "tenant_id": "t-turn",
+            "character_id": "chr_turn_legacy"})
+        self.assertIsNone(legacy["persona_version_id"])
+        first = self.repo.save_persona_version(
+            character_id="chr_turn_legacy", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_turn_legacy", spec={"voice": "warm"})
+        cid = legacy["id"]
+        self.assertFalse(self.repo.save_conversation_turn(
+            cid, tenant_id="other", turn=2))
+        self.assertTrue(self.repo.save_conversation_turn(
+            cid, tenant_id="t-turn", turn=2))
+        row = self.repo.get_conversation(cid, tenant_id="t-turn")
+        self.assertEqual((row["turn"], row["persona_version_id"]),
+                         (2, second["id"]))
+        self.assertTrue(self.repo.compare_and_set_conversation_persona(
+            cid, tenant_id="t-turn", expected=second["id"],
+            target=first["id"]))
+        self.assertTrue(self.repo.save_conversation_turn(
+            cid, tenant_id="t-turn", turn=3))
+        row = self.repo.get_conversation(cid, tenant_id="t-turn")
+        self.assertEqual((row["turn"], row["persona_version_id"]),
+                         (3, first["id"]))
+
     def test_a_pin_must_name_a_version_of_this_very_character(self):
         mine = self.repo.save_persona_version(
             character_id="chr_pin", spec={"voice": "dry"})

@@ -2528,7 +2528,13 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
 
     def save_conversation(self, conversation: Dict[str, Any]) -> None: ...
-    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool: ...
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool: ...
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool: ...
 
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
@@ -3471,7 +3477,35 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         with self._list_lock:
             self.conversations[value["id"]] = value
 
-    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        """Persist only the turn counter, preserving any concurrent pin write.
+
+        A legacy row whose pin is still ``NULL`` is pinned to the character's
+        latest version in the same locked step; an explicit upgrade can never
+        be overwritten by a stale conversation snapshot.
+        """
+
+        with self._list_lock:
+            row = self.conversations.get(str(conversation_id))
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            updated = copy.deepcopy(row)
+            updated["turn"] = int(turn)
+            if updated.get("persona_version_id") is None:
+                versions = self.list_persona_versions(row["character_id"])
+                if versions:
+                    updated["persona_version_id"] = versions[-1]["id"]
+            self.conversations[str(conversation_id)] = updated
+            return True
+
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool:
         with self._list_lock:
             row = self.conversations.get(conversation_id)
             if row is None:
@@ -7323,6 +7357,20 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 pin,
             ),
         )
+
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET turn = ?, "
+            "persona_version_id = CASE WHEN persona_version_id IS NULL THEN ("
+            "SELECT id FROM persona_versions "
+            "WHERE character_id = conversations.character_id "
+            "ORDER BY created_at DESC, id DESC LIMIT 1) "
+            "ELSE persona_version_id END "
+            "WHERE id = ? AND tenant_id = ?",
+            (int(turn), conversation_id, str(tenant_id or "default")),
+        ) > 0
 
     def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
         return self._execute_count(
