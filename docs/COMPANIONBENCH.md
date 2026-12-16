@@ -328,6 +328,8 @@ before the stack there is no media route, so the integration cannot be
 exercised at all (upload is `404`); these are the first recorded numbers.
 
 
+## Multilingual suite (P64c)
+
 `bench --suite multilingual` runs deterministic, offline fixtures for EN/ZH/JA/KO
 and reports per-language memory recall and persona consistency. A language
 passes at a fixed threshold of `1.0` (every fixture in that language must pass);
