@@ -155,6 +155,24 @@ outcome.
 Operators can inspect the stored state, its decayed view, and the decoded recent
 event log with `GET /v1/relationships/{characterId}`.
 
+### World knowledge a character may know (P27b, #30)
+
+World facts carry a `visibility` (`public`/`faction`/`private`/`secret`) and a
+`valid_from`/`valid_to` window; `character_knowledge` holds the per-character
+`knows` edge. Every turn compiles its spec through `App._conversation_persona`,
+which attaches **only** the facts `world_facts_for(character_id, as_of)` returns
+and re-checks each with `can_know` at the injection boundary, so a wrong adapter
+cannot cross the knowledge line; a fact the character may not know is never
+rendered. The block is labelled untrusted data (`kind="world_fact"`), capped at
+`LARES_WORLD_FACT_MAX_TOKENS` (default `512`, `0` = off) and rides inside the
+system message so a provider's prompt cache keeps the prefix. A turn with
+candidate facts writes one `world_knowledge` decision — input hash, policy/model
+version, candidate/selected/dropped/rejected counts and the token budget, never
+the fact text — readable with `lares audit decisions --action world_knowledge
+--json`. Replay restores the turn's own snapshot from the record's
+`params.world_facts` instead of re-reading today's world, so a retcon cannot
+rewrite an old prompt.
+
 ## 8. Pinned persona versions
 
 New conversations pin the current `persona_versions` row; chat, streaming and

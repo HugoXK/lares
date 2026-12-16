@@ -401,6 +401,16 @@ def reconstruct_turn(
     # The stored prompt keeps the per-turn marker as ``[canary]`` (or omits it).
     # Reconstructing with the same literal is what makes the hash comparable.
     spec.canary = "[canary]" if record.get("redacted") else ""
+    # #30 P27b: replay the record's snapshot, never today's world, so a retcon
+    # after the turn cannot rewrite the prompt the record was hashed from.
+    params = record.get("params")
+    stored = params.get("world_facts") if isinstance(params, Mapping) else None
+    if isinstance(stored, list):
+        spec.world_facts = [
+            {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")}
+            for item in stored
+            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+        ]
     ids = [
         str(item.get("memory_id"))
         for item in record.get("retrieval") or []

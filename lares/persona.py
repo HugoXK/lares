@@ -515,6 +515,9 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: World facts this character may know for this turn (#30 P27b). Transient:
+    #: never part of the card, and empty leaves the prompt byte for byte.
+    world_facts: List[Dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
