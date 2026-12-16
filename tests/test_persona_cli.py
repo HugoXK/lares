@@ -101,6 +101,7 @@ class PersonaCliTests(unittest.TestCase):
         record = records[0]
         self.assertEqual((record["actor"], record["subject"], record["outcome"]),
                          ("cli-operator", "chr_cli", "rolled_back"))
+        self.assertEqual(record["tenant_id"], "t1")
         self.assertEqual(record["decision_id"], payload["decision_id"])
         self.assertTrue(record["inputs_hash"])
 
@@ -123,14 +124,27 @@ class PersonaCliTests(unittest.TestCase):
             "rollback", "--character", "chr_cli", "--to", self.v1["id"],
             "--tenant", "other-tenant", "--json")
         self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out)["error"]["code"], "character_not_found")
         self.assertEqual(json.loads(out)["error"]["message"],
                          "character not found")
+        with patch.dict(os.environ, {"LARES_TENANT_ID": "other-tenant"}):
+            code, out, err = self.run_cli(
+                "rollback", "--character", "chr_cli", "--to", self.v1["id"],
+                "--json")
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out)["error"]["code"], "character_not_found")
+        self.assertEqual(len(self._versions()), 2)
         code, out, err = self.run_cli(
             "rollback", "--character", "chr_cli", "--to", self.v1["id"],
             "--tenant", "t1")
         self.assertEqual(code, 0, err)
         self.assertIn("rolled back chr_cli:", out)
         self.assertEqual(len(self._versions()), 3)
+        code, out, err = self.run_raw(
+            "audit", "decisions", "--action", "persona_rollback", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([record["tenant_id"] for record in json.loads(out)],
+                         ["t1"])
 
 
 if __name__ == "__main__":

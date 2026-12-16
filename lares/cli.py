@@ -2796,10 +2796,9 @@ def _persona(args: argparse.Namespace) -> int:
     from .observability import new_request_id
     from .repository import PersonaVersionNotFound
 
-    def fail(message: str) -> int:
+    def fail(message: str, code: str = "persona_version_not_found") -> int:
         if args.json:
-            print(json.dumps({"error": {"code": "persona_version_not_found",
-                                        "message": message}},
+            print(json.dumps({"error": {"code": code, "message": message}},
                              ensure_ascii=False, sort_keys=True))
         else:
             print("error: " + message, file=sys.stderr)
@@ -2833,15 +2832,13 @@ def _persona(args: argparse.Namespace) -> int:
                       f"{json.dumps(after, ensure_ascii=False)}")
             return 0
         if args.action == "rollback":
-            tenant = (
-                args.tenant
-                or os.environ.get("LARES_TENANT_ID")
-                or "default"
+            resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+            character = repository.get_character(
+                args.character, tenant_id=resolved
             )
-            if args.tenant and repository.get_character(
-                args.character, tenant_id=args.tenant
-            ) is None:
-                return fail("character not found")
+            if character is None:
+                return fail("character not found", "character_not_found")
+            tenant = character.get("tenant_id") or resolved or "default"
             try:
                 versions = repository.list_persona_versions(args.character)
                 previous = versions[-1]["id"] if versions else None

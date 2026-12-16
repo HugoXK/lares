@@ -1725,8 +1725,10 @@ field-level changes between two immutable `persona_versions` rows.
 [--notes TEXT] [--tenant TENANT] [--json]` copies the target spec into a new
 append-only row (`notes=rollback:<source>`) and records a `persona_rollback`
 decision retrievable with `lares audit decisions --action persona_rollback`.
-Supplying `--tenant` requires the character to exist in that tenant. Rollback
-never rewrites history; ongoing conversations keep their pins until explicitly
+`--tenant` (or `LARES_TENANT_ID`) pins the character lookup to that tenant and
+refuses a character outside it with `character_not_found`; without either the
+character's own tenant is used and recorded on the decision. Rollback never
+rewrites history; ongoing conversations keep their pins until explicitly
 upgraded.
 
 ## Evidence bundles
