@@ -173,6 +173,7 @@ and a behavioural instruction rendered at the `relationship` prompt section.
 Stored floats are never shown to the model. The same posture and rounded
 dimension values are attached to the `chat.turn` trace
 (`relationship_mode`, `relationship_trust`, `relationship_intimacy`,
-`relationship_tension`) so replay can prove which state shaped the reply.
+`relationship_tension`), and the replay record carries the rendered
+instruction so replay reproduces the prompt after live state changes.
 Regeneration refreshes the posture before the model call. Refused turns write
 no relationship state.

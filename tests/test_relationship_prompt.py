@@ -2,6 +2,7 @@
 
 import unittest
 
+from lares.llm import DeterministicGateway
 from lares.persona import (
     PersonaSpec,
     relationship_mode,
@@ -11,6 +12,7 @@ from lares.persona import (
 from lares.safety import Policy
 from lares.service import App
 from lares.tracing import turn_key
+from lares.turn_replay import run_turn_replay
 
 
 class RecordingGateway:
@@ -150,6 +152,30 @@ class RelationshipPromptServiceTests(unittest.TestCase):
         attrs = self._root(app, conversation["id"])
         self.assertEqual(attrs["relationship_mode"], "close")
         self.assertEqual(attrs["relationship_trust"], 0.9)
+
+    def test_replay_reconstructs_the_recorded_relationship_posture(self):
+        clock = {"now": 1000.0}
+        app = App(gateway=DeterministicGateway(), clock=lambda: clock["now"])
+        self.addCleanup(app.repo.close)
+        character = app.create_character(
+            {"card": {"name": "Aurelia", "system_prompt": "You are Aurelia."}}
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        self._seed(
+            app, character["id"], conversation["user_id"], 1000.0,
+            trust=0.8, intimacy=0.6, tension=0.0,
+        )
+        app.post_message(conversation["id"], {"text": "hello"})
+        record = app.repo.get_turn_record(conversation["id"], 1)
+        self.assertIn("relationship_state", record["params"])
+        # Move live state and clock; replay must use the recorded posture.
+        clock["now"] = 2000.0
+        self._seed(
+            app, character["id"], conversation["user_id"], 2000.0,
+            trust=0.0, intimacy=0.0, tension=0.8,
+        )
+        report = run_turn_replay(app.repo, conversation["id"], 1)
+        self.assertTrue(report["prompt_matches"])
 
     def test_blocked_turn_writes_no_relationship_state(self):
         gateway = RecordingGateway("unused")
