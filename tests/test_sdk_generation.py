@@ -97,7 +97,7 @@ class GeneratedSurfaceTests(unittest.TestCase):
             sys.path.remove(str(SDK))
         operations = self.gen.build_operations(self.spec)
         operations_md = (SDK / "OPERATIONS.md").read_text(encoding="utf-8")
-        self.assertEqual(len(operations), 72)  # + four media routes on 68
+        self.assertEqual(len(operations), 73)  # + persona switch route on 72
         for operation in operations:
             with self.subTest(operation=operation.name):
                 self.assertTrue(callable(getattr(LaresClient, operation.name, None)))

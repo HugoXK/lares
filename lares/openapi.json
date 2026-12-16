@@ -834,6 +834,9 @@
                   },
                   "user_id": {
                     "type": "string"
+                  },
+                  "persona_version_id": {
+                    "type": "string"
                   }
                 }
               }
@@ -1071,6 +1074,50 @@
         "responses": {
           "200": {
             "description": "Rolled back"
+          }
+        }
+      }
+    },
+    "/v1/conversations/{conversationId}/persona": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Switch conversation persona version",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "persona_version_id"
+                ],
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string"
+                  },
+                  "expected_persona_version_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upgraded"
           }
         }
       }

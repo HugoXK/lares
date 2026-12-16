@@ -151,3 +151,12 @@ outcome.
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## 7. Pinned persona versions
+
+New conversations pin the current `persona_versions` row; chat, streaming and
+regenerate compile that spec and record `persona_version_id`, `spec_hash` and
+`rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
+the pin explicitly (optional `expected_persona_version_id` compare-and-set),
+emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
+current version as a no-op.

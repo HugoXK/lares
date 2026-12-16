@@ -244,6 +244,16 @@ Rollback to a turn
 
 **Responses**: `200`
 
+## POST /v1/conversations/{conversationId}/persona
+
+Switch conversation persona version
+
+**Parameters**
+
+- `conversationId` in `path` (required)
+
+**Responses**: `200`
+
 ## PATCH /v1/memories/{memoryId}
 
 Correct a relic
