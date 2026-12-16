@@ -710,6 +710,14 @@ class RepositoryContract:
                          [("repair", 7)])
         self.assertIn("trust", events[0]["delta_json"])
 
+    def test_apply_event_stamps_the_supplied_clock(self):
+        state = self.repo.apply_event("c1", "u1", "promise_kept",
+                                      {"trust": 0.1}, source_turn=1,
+                                      now=1234.5)
+        self.assertEqual(state["updated_at"], 1234.5)
+        event = self.repo.list_relationship_events("c1", "u1")[0]
+        self.assertEqual(event["created_at"], 1234.5)
+
     def test_apply_event_is_idempotent_per_source_turn(self):
         first = self.repo.apply_event("c1", "u1", "promise_kept",
                                       {"trust": 0.3}, source_turn=4)
