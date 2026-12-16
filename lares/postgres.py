@@ -1569,16 +1569,10 @@ class PostgresRepository(SqliteRepository):
         )
 
     def _lock_relationship(self, character_id: str, user_id: str) -> None:
-        self._execute(
-            "INSERT INTO relationships "
-            "(character_id, user_id, affinity, level, interactions) "
-            "VALUES (?, ?, 0.0, 0, 0) ON CONFLICT DO NOTHING",
-            (character_id, user_id),
-        )
+        # Transaction-scoped advisory lock: never materialise a row for a skip.
         self._fetchone(
-            "SELECT character_id FROM relationships "
-            "WHERE character_id = ? AND user_id = ? FOR UPDATE",
-            (character_id, user_id),
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"relationship:{character_id}\x1f{user_id}",),
         )
 
     # ------------------------------------------------------------------- state

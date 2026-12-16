@@ -83,7 +83,8 @@ def plan_transition(
     base = TRANSITION_DELTAS.get(event_type)
     if base is None:
         raise ValueError(f"unknown relationship event type: {event_type}")
-    ordered = [dict(event) for event in events]
+    ordered = sorted((dict(event) for event in events),
+                     key=lambda event: (_at(event), str(event.get("id") or "")))
     for prior in ordered:
         if (int(prior.get("source_turn", -1)) == source_turn
                 and prior.get("conversation_id") == conversation_id):

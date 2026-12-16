@@ -6709,19 +6709,23 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         block raises. The event list joined the journal with P01b-2b: a traced
         turn writes its audit row and outbox pointer in one transaction, and an
         adapter cannot claim that pair is atomic while only half of it rolls
-        back. Other InMemoryRepository writes (characters, conversations,
-        memories, ...) are still outside this journal.
+        back. Relationship rows and transition events share the journal too;
+        other InMemoryRepository writes remain outside it.
         """
 
         with self._outbox_lock:
             events = copy.deepcopy(self.events)
             outbox = copy.deepcopy(self.outbox)
             offsets = copy.deepcopy(self.outbox_consumers)
+            relationships = copy.deepcopy(self.relationships)
+            relationship_events = copy.deepcopy(self.relationship_events)
             try:
                 yield self
             except BaseException:
                 self.events = events
                 self.outbox, self.outbox_consumers = outbox, offsets
+                self.relationships, self.relationship_events = (
+                    relationships, relationship_events)
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
