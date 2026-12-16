@@ -219,7 +219,7 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
-from .relationship_policy import plan_transition
+from .relationship_policy import RELATIONSHIP_POLICY_VERSION
 from .relationships import (
     DEFAULT_EVENT_LIMIT,
     RelationshipQueryError,
@@ -9078,50 +9078,30 @@ class App:
     ) -> Dict[str, Any]:
         """Apply one deterministic relationship transition and audit it (#29)."""
         self._require_character(character_id)
-        if (
-            isinstance(source_turn, bool)
-            or not isinstance(source_turn, int)
-            or source_turn < 0
-        ):
-            raise ApiError(
-                400, "bad_request", "source_turn must be a non-negative integer"
-            )
+        if (isinstance(source_turn, bool) or not isinstance(source_turn, int)
+                or source_turn < 0):
+            raise ApiError(400, "bad_request", "source_turn must be a non-negative integer")
         if conversation_id is not None:
             conversation = self._require_conversation(conversation_id)
-            if (
-                conversation["character_id"] != character_id
-                or conversation.get("user_id") != user_id
-            ):
-                raise ApiError(400, "bad_request",
-                               "conversation does not belong to this relationship")
+            if (conversation["character_id"] != character_id
+                    or conversation.get("user_id") != user_id):
+                raise ApiError(400, "bad_request", "conversation does not belong to this relationship")
         stamp = self.now() if now is None else float(now)
-        state = self.repo.get_relationship(character_id, user_id) or {
-            "character_id": character_id, "user_id": user_id,
-            "trust": 0.0, "intimacy": 0.0, "tension": 0.0,
-        }
-        events = self.repo.list_relationship_events(character_id, user_id)
         try:
-            transition = plan_transition(
-                event_type, state, events, now=stamp,
-                source_turn=source_turn, conversation_id=conversation_id,
+            transition, state = self.repo.apply_transition(
+                character_id, user_id, event_type, source_turn,
+                conversation_id=conversation_id, now=stamp,
             )
         except ValueError as error:
             raise ApiError(400, "bad_request", str(error))
-        if transition.applied:
-            state = self.repo.apply_event(
-                character_id, user_id, event_type, transition.delta,
-                source_turn=source_turn, conversation_id=conversation_id,
-                now=stamp,
-            )
         decision = DecisionRecord.build(
             tenant_id=current_tenant(), actor="system",
             action="relationship_transition", subject=character_id,
-            inputs={
-                "character_id": character_id, "user_id": user_id,
-                "type": event_type, "source_turn": source_turn,
-                "conversation_id": conversation_id,
-            },
-            policy_version=self.policy_version, model_version=self.model_version,
+            inputs={"character_id": character_id, "user_id": user_id,
+                    "type": event_type, "source_turn": source_turn,
+                    "conversation_id": conversation_id},
+            policy_version=RELATIONSHIP_POLICY_VERSION,
+            model_version=self.model_version,
             scores=transition.decision_scores(), outcome=transition.reason,
             trace_id=current_trace_id() or new_request_id(), created_at=stamp,
         )

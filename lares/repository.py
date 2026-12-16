@@ -72,6 +72,7 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .relationship_policy import plan_transition
 from .runtime import LarState
 from .store import _is_unique_violation
 from .tracing import merge_trace_records
@@ -1603,8 +1604,6 @@ class _RelationshipStore:
         delta: Dict[str, Any],
         source_turn: int,
         conversation_id: Optional[str] = None,
-        *,
-        now: Optional[float] = None,
     ) -> Dict[str, Any]:
         if type not in RELATIONSHIP_EVENT_TYPES:
             raise ValueError(f"unknown relationship event type: {type}")
@@ -1628,8 +1627,8 @@ class _RelationshipStore:
             # #777: the column exists so a reader can tell when the state last
             # moved. Every writer has to stamp it, or a probe that seeds an old
             # value sees the row frozen while trust and interactions advance.
-            stamp = time.time() if now is None else float(now)
-            state["updated_at"] = stamp
+            now = time.time()
+            state["updated_at"] = now
             self.save_relationship(state)
             self._insert_relationship_event(
                 {
@@ -1642,10 +1641,45 @@ class _RelationshipStore:
                     ),
                     "source_turn": turn,
                     "conversation_id": conversation_id,
-                    "created_at": stamp,
+                    "created_at": now,
                 }
             )
         return copy.deepcopy(state)
+
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Plan and apply one transition under the same relationship lock."""
+        turn = int(source_turn)
+        stamp = time.time() if now is None else float(now)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id})
+            transition = plan_transition(
+                event_type, state,
+                self.list_relationship_events(character_id, user_id),
+                now=stamp, source_turn=turn, conversation_id=conversation_id,
+            )
+            if not transition.applied:
+                return transition, copy.deepcopy(state)
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(transition.delta.get(dimension) or 0.0)
+                )
+            state["updated_at"] = stamp
+            self.save_relationship(state)
+            self._insert_relationship_event({
+                "id": "rev_" + uuid.uuid4().hex[:16],
+                "character_id": character_id, "user_id": user_id,
+                "type": event_type,
+                "delta_json": json.dumps(transition.delta, sort_keys=True, separators=(",", ":")),
+                "source_turn": turn, "conversation_id": conversation_id,
+                "created_at": stamp,
+            })
+        return transition, copy.deepcopy(state)
 
     def list_relationship_events(
         self, character_id: str, user_id: str
@@ -2815,9 +2849,13 @@ class Repository(Protocol):
     def apply_event(
         self, character_id: str, user_id: str, type: str,
         delta: Dict[str, Any], source_turn: int,
-        conversation_id: Optional[str] = None, *,
-        now: Optional[float] = None,
+        conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]: ...
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]: ...
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...

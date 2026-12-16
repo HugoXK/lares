@@ -157,7 +157,7 @@ event log with `GET /v1/relationships/{characterId}`.
 
 ## Relationship transitions
 
-`App.apply_relationship_event(...)` maps event types to bounded deltas via
+`App.apply_relationship_event(...)` maps events to bounded deltas via
 `lares/relationship_policy.py`: harm lowers trust and raises tension, repair
-restores trust once inside 24 hours, benefits halve per type per day, and harm
-is never discounted; duplicate turns and rapid repeats are skipped and audited.
+restores trust once inside 24 hours, benefits halve per type per day, harm is
+never discounted; duplicate turns and rapid repeats are skipped and audited.
