@@ -23,6 +23,7 @@ from lares.repository import (
     DeliveryConflict,
     InMemoryRepository,
     PersonaVersionNotFound,
+    RelationshipAuditError,
     SqliteRepository,
     _style_centroid,
     aging_sql_params,
@@ -751,6 +752,50 @@ class RepositoryContract:
         far = self.repo.decayed_relationship("c1", "u1", now=1000.0 + 604800.0 * 40)
         self.assertTrue(all(0.0 <= far[dim] < 1e-9
                             for dim in ("trust", "intimacy", "tension")))
+
+    def test_reset_rolls_back_state_and_event_when_audit_fails(self):
+        self.repo.save_relationship(
+            {"character_id": "c_audit", "user_id": "u_audit",
+             "affinity": 0.8, "level": 4, "interactions": 9,
+             "last_interaction_at": 900.0, "trust": 0.7, "intimacy": 0.4,
+             "tension": 0.3, "updated_at": 1000.0})
+        before = self.repo.get_relationship("c_audit", "u_audit")
+        seen = []
+
+        def audit(result):
+            seen.append(result)
+            return None
+
+        with self.assertRaises(RelationshipAuditError):
+            self.repo.reset_relationship(
+                "c_audit", "u_audit", confirmed=True, actor="operator",
+                reason="audit must fail", now=1234.5, audit=audit)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["previous"]["trust"], 0.7)
+        self.assertEqual(seen[0]["state"]["trust"], 0.0)
+        self.assertEqual(self.repo.get_relationship("c_audit", "u_audit"), before)
+        self.assertEqual(self.repo.list_relationship_events("c_audit", "u_audit"), [])
+
+        result = self.repo.reset_relationship(
+            "c_audit", "u_audit", confirmed=True, actor="operator",
+            reason="audit succeeds", now=1234.5, audit=lambda _: "dec_audit")
+        self.assertEqual(result["decision_id"], "dec_audit")
+        self.assertEqual(result["state"]["trust"], 0.0)
+
+    def test_reset_event_does_not_collide_with_turn_zero_replay_key(self):
+        self.repo.save_relationship(
+            {"character_id": "c_turn0", "user_id": "u_turn0", "trust": 0.7,
+             "updated_at": 1000.0})
+        self.repo.reset_relationship(
+            "c_turn0", "u_turn0", confirmed=True, actor="operator",
+            reason="start over", now=1234.5)
+        state = self.repo.apply_event(
+            "c_turn0", "u_turn0", "repair", {"trust": 0.2}, source_turn=0)
+        self.assertAlmostEqual(state["trust"], 0.2)
+        self.assertEqual(
+            [event["type"] for event in
+             self.repo.list_relationship_events("c_turn0", "u_turn0")],
+            ["reset", "repair"])
 
     def test_reset_relationship_requires_confirmation_and_audits_event(self):
         self.repo.save_relationship(

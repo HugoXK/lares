@@ -123,11 +123,14 @@ class RelationshipResetTests(unittest.TestCase):
                          ("tenant-a", cid))
 
     def test_audit_failure_is_reported_not_faked(self):
+        before = self.app.repo.get_relationship(self.cid, "keeper")
         with mock.patch("lares.relationship_reset.record_decision", return_value=None):
             with self.assertRaises(ApiError) as caught:
                 self.reset()
         self.assertEqual((caught.exception.status, caught.exception.code),
                          (503, "audit_unavailable"))
+        self.assertEqual(self.app.repo.get_relationship(self.cid, "keeper"), before)
+        self.assertEqual(self.app.repo.list_relationship_events(self.cid, "keeper"), [])
         self.assertEqual(self.decisions(), [])
 
 

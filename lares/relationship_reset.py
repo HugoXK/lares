@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 
 from .decision import DecisionRecord, record_decision
 from .observability import new_request_id
-from .repository import RELATIONSHIP_DIMENSIONS
+from .repository import RELATIONSHIP_DIMENSIONS, RelationshipAuditError
 
 RELATIONSHIP_RESET_CONFIRMATION = "RESET"
 MAX_RESET_REASON_CHARS = 500
@@ -56,33 +56,41 @@ def reset_relationship(
         raise RelationshipResetError("now must be a finite number")
     if isinstance(now, bool) or not math.isfinite(stamp):
         raise RelationshipResetError("now must be a finite number")
+    request_trace = str(trace_id or new_request_id())
+
+    def audit_reset(result: Dict[str, Any]) -> Optional[str]:
+        """Append the decision inside the reset transaction; ``None`` rolls it back."""
+
+        scores = {
+            f"{dim}_before": float(result["previous"].get(dim) or 0.0)
+            for dim in RELATIONSHIP_DIMENSIONS
+        }
+        scores.update({f"{dim}_after": 0.0 for dim in RELATIONSHIP_DIMENSIONS})
+        decision = DecisionRecord.build(
+            tenant_id=str(tenant_id or "default"), actor=actor_name,
+            action="relationship_reset", subject=character,
+            inputs={"character_id": character, "user_id": user,
+                    "reason": clean_reason},
+            policy_version=str(policy_version or "relationship-reset/1"),
+            model_version=str(model_version or "deterministic-v1"),
+            scores=scores, outcome="reset",
+            trace_id=request_trace, created_at=stamp)
+        return record_decision(repository, decision)
+
     try:
         result = repository.reset_relationship(
             character, user, confirmed=True, actor=actor_name,
-            reason=clean_reason, now=stamp)
+            reason=clean_reason, now=stamp, audit=audit_reset)
+    except RelationshipAuditError as error:
+        raise RelationshipResetError(
+            str(error), status=503, code="audit_unavailable") from error
     except ValueError as error:
         raise RelationshipResetError(str(error)) from error
     if result is None:
         raise RelationshipResetError(
             "relationship not found", status=404, code="not_found")
-    scores = {f"{dim}_before": float(result["previous"].get(dim) or 0.0)
-              for dim in RELATIONSHIP_DIMENSIONS}
-    scores.update({f"{dim}_after": 0.0 for dim in RELATIONSHIP_DIMENSIONS})
-    decision = DecisionRecord.build(
-        tenant_id=str(tenant_id or "default"), actor=actor_name,
-        action="relationship_reset", subject=character,
-        inputs={"character_id": character, "user_id": user,
-                "reason": clean_reason},
-        policy_version=str(policy_version or "relationship-reset/1"),
-        model_version=str(model_version or "deterministic-v1"),
-        scores=scores, outcome="reset",
-        trace_id=str(trace_id or new_request_id()), created_at=stamp)
-    decision_id = record_decision(repository, decision)
-    if decision_id is None:
-        raise RelationshipResetError("relationship reset could not be audited",
-                                     status=503, code="audit_unavailable")
     return {"character_id": character, "user_id": user,
             "previous": result["previous"], "state": result["state"],
             "delta": result["delta"], "event_id": result["event_id"],
             "reason": clean_reason, "actor": actor_name,
-            "reset_at": stamp, "decision_id": decision_id}
+            "reset_at": stamp, "decision_id": result["decision_id"]}

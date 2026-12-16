@@ -1606,6 +1606,12 @@ class PostgresRepository(SqliteRepository):
     def _lock_existing_relationship(
         self, character_id: str, user_id: str
     ) -> Optional[Dict[str, Any]]:
+        # #29/#664: DSAR hard_delete_user_data holds _lock_subject(user_id)
+        # before deleting relationship_events and relationships. Without the
+        # same advisory lock here, an erase that ran between the row lock and
+        # commit could miss the reset event and leave it orphaned after the
+        # relationship row was deleted.
+        self._lock_subject(user_id)
         row = self._fetchone(
             "SELECT character_id FROM relationships "
             "WHERE character_id = ? AND user_id = ? FOR UPDATE",

@@ -451,6 +451,77 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         marker = self.repo.list_events(limit=10)[0]
         self.assertEqual(marker["payload"]["erased"]["outbox"], erased["outbox"])
 
+    def test_reset_takes_subject_lock_so_erase_cannot_orphan_reset_event(self):
+        from lares.postgres import PostgresRepository
+
+        resetter = PostgresRepository(DSN)
+        eraser = PostgresRepository(DSN)
+        self.addCleanup(resetter.close)
+        self.addCleanup(eraser.close)
+        self.repo.save_relationship(
+            {"character_id": "c_race", "user_id": "u_race", "trust": 0.7,
+             "intimacy": 0.4, "tension": 0.3, "updated_at": 1000.0})
+
+        paused = threading.Event()
+        release = threading.Event()
+        original_insert = resetter._insert_relationship_event
+
+        def paused_insert(event):
+            paused.set()
+            if not release.wait(10):
+                raise RuntimeError("reset pause timed out")
+            return original_insert(event)
+
+        resetter._insert_relationship_event = paused_insert
+        reset_result = []
+        reset_errors = []
+
+        def run_reset():
+            try:
+                reset_result.append(resetter.reset_relationship(
+                    "c_race", "u_race", confirmed=True, actor="operator",
+                    reason="race reset", now=2000.0))
+            except BaseException as error:  # pragma: no cover - failure path
+                reset_errors.append(error)
+
+        reset_thread = threading.Thread(target=run_reset)
+        reset_thread.start()
+        self.assertTrue(paused.wait(10), "reset never reached event insert")
+
+        erase_entered = threading.Event()
+        original_lock = eraser._lock_subject
+
+        def lock_subject(user_id):
+            erase_entered.set()
+            return original_lock(user_id)
+
+        eraser._lock_subject = lock_subject
+        erase_errors = []
+
+        def run_erase():
+            try:
+                eraser.hard_delete_user_data("u_race")
+            except BaseException as error:  # pragma: no cover - failure path
+                erase_errors.append(error)
+
+        erase_thread = threading.Thread(target=run_erase)
+        erase_thread.start()
+        self.assertTrue(erase_entered.wait(10), "erase never started")
+        time.sleep(0.2)
+        release.set()
+        reset_thread.join(10)
+        erase_thread.join(10)
+
+        self.assertFalse(reset_thread.is_alive())
+        self.assertFalse(erase_thread.is_alive())
+        self.assertEqual(reset_errors, [])
+        self.assertEqual(erase_errors, [])
+        self.assertEqual(len(reset_result), 1)
+        self.assertIsNotNone(reset_result[0])
+        self.assertIsNone(self.repo.get_relationship("c_race", "u_race"))
+        self.assertEqual(
+            self.repo.list_relationship_events("c_race", "u_race"), [])
+
     def test_prune_jobs_deletes_only_the_finished_rows(self):
         # #47: the retention sweep calls prune_jobs on every adapter, and the
         # inherited SQLite body reads ``_connection``, which this pool has not.
