@@ -64,6 +64,7 @@ from .migrations import (
     SqliteMigrationConnection,
     canonical_spec_hash,
     canonical_spec_json,
+    latest_persona_spec,
     migration_checksum,
     migration_checksum_verdict,
     next_persona_semver,
@@ -1442,8 +1443,10 @@ class _PersonaVersionStore:
         existing = self._persona_find(character_id, canonical_spec_hash(spec))
         if existing is not None:
             return existing
+        rows = self._persona_rows(character_id)
         semver = semver or next_persona_semver(
-            row["semver"] for row in self._persona_rows(character_id)
+            (row["semver"] for row in rows),
+            previous=latest_persona_spec(rows), spec=spec,
         )
         record = _persona_version_record(
             character_id,
@@ -1669,8 +1672,10 @@ class _RelationshipStore:
         target = self.get_persona_version(version_id)
         if target["character_id"] != character_id:
             raise PersonaVersionNotFound(version_id)
+        rows = self._persona_rows(character_id)
         semver = next_persona_semver(
-            row["semver"] for row in self._persona_rows(character_id)
+            (row["semver"] for row in rows),
+            previous=latest_persona_spec(rows), spec=target["spec"],
         )
         record = _persona_version_record(
             character_id, target["spec"], semver=semver,

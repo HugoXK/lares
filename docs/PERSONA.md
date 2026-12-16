@@ -151,3 +151,13 @@ outcome.
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## 9. Persona version semver
+
+Every distinct spec is stored once by canonical hash and receives a semver from
+its structural diff against the highest-semver previous version: removing a
+mapping key or list entry, or changing a container type, bumps **major**;
+adding a key or list entry bumps **minor**; scalar edits and list reordering
+bump **patch**. The first version is `1.0.0`, callers may still pass an explicit
+`semver` to `save_persona_version`, and rollback versions follow the same
+policy.

@@ -23,6 +23,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -1535,18 +1536,80 @@ def persona_spec_from_card(card: Any) -> Dict[str, Any]:
     return spec.get("data") if isinstance(spec.get("data"), dict) else spec
 
 
-def next_persona_semver(semvers: Iterable[str]) -> str:
+def _semver_tuple(semver: Any) -> Tuple[int, int, int]:
+    try:
+        parts = tuple(int(part) for part in str(semver).split(".")[:3])
+    except (TypeError, ValueError):
+        return (0, 0, 0)
+    return parts if len(parts) == 3 else (0, 0, 0)
+
+
+def latest_persona_spec(rows: Iterable[Mapping[str, Any]]) -> Any:
+    """The spec of the highest-semver version, or ``None`` when absent."""
+
+    ordered = list(rows)
+    if not ordered:
+        return None
+    row = max(
+        ordered,
+        key=lambda item: (
+            _semver_tuple(item.get("semver")),
+            float(item.get("created_at") or 0.0),
+        ),
+    )
+    return row.get("spec")
+
+
+def persona_semver_bump(previous: Any, current: Any) -> str:
+    """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
+
+    Removing a key/list entry or changing a container type is incompatible
+    (major); adding a key/list entry is compatible (minor); changing scalar
+    values or order is a patch. Nested mappings and lists are inspected.
+    """
+
+    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
+        return "patch"
+    removed = set(previous) - set(current)
+    if removed:
+        return "major"
+    bump = "minor" if set(current) - set(previous) else "patch"
+    for key in set(previous) & set(current):
+        old, new = previous[key], current[key]
+        if isinstance(old, Mapping) and isinstance(new, Mapping):
+            nested = persona_semver_bump(old, new)
+            if nested == "major":
+                return "major"
+            if nested == "minor":
+                bump = "minor"
+        elif isinstance(old, (list, tuple)) and isinstance(new, (list, tuple)):
+            if any(item not in new for item in old):
+                return "major"
+            if any(item not in old for item in new):
+                bump = "minor"
+        elif isinstance(old, Mapping) != isinstance(new, Mapping) or (
+            isinstance(old, (list, tuple)) != isinstance(new, (list, tuple))
+        ):
+            return "major"
+    return bump
+
+
+def next_persona_semver(
+    semvers: Iterable[str], previous: Any = None, spec: Any = None
+) -> str:
+    """Next version: initial 1.0.0, otherwise bump from the spec diff."""
+
     best = (0, 0, 0)
     for semver in semvers:
-        try:
-            parts = tuple(int(part) for part in str(semver).split(".")[:3])
-        except (TypeError, ValueError):
-            continue
-        if len(parts) == 3 and parts > best:
-            best = parts
-    return "1.0.0" if best == (0, 0, 0) else "%d.%d.%d" % (
-        best[0], best[1], best[2] + 1
-    )
+        best = max(best, _semver_tuple(semver))
+    if best == (0, 0, 0):
+        return "1.0.0"
+    bump = persona_semver_bump(previous, spec) if previous is not None else "patch"
+    if bump == "major":
+        return "%d.0.0" % (best[0] + 1)
+    if bump == "minor":
+        return "%d.%d.0" % (best[0], best[1] + 1)
+    return "%d.%d.%d" % (best[0], best[1], best[2] + 1)
 
 
 def persona_version_id(character_id: str, spec_hash: str) -> str:
