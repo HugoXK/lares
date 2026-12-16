@@ -203,6 +203,8 @@ from .persona import (
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    relationship_trace_attributes,
+    render_relationship_state,
     repair_spec,
     score_reply,
     validate_reply,
@@ -4530,6 +4532,14 @@ class App:
             self._check_budget(conversation, character, now)
 
         history = self._history(conversation_id)
+        # #29: render the relationship state valid at this turn's clock into
+        # the prompt and the trace. Reading the decayed view writes nothing,
+        # so a refused or read-only turn cannot create a relationship row.
+        relationship = self.repo.decayed_relationship(
+            character["id"], conversation["user_id"], now
+        )
+        spec.relationship_state = render_relationship_state(relationship)
+        relationship_trace = relationship_trace_attributes(relationship)
         # The self-harm reply outranks everything else, so that turn is not
         # also labelled as an injection attempt.
         injection = (
@@ -4565,6 +4575,7 @@ class App:
             "user_id": user_id,
             "injection": injection,
             "canary": canary,
+            "relationship_trace": relationship_trace,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -4615,6 +4626,7 @@ class App:
             sample_rate=self.trace_sample_rate,
         )
         trace.set(context.get("persona_trace") or {})
+        trace.set(context.get("relationship_trace") or {})
         return trace
 
     def _count_trace_drop(self, reason: str) -> None:
@@ -6459,6 +6471,11 @@ class App:
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        relationship = self.repo.decayed_relationship(
+            character["id"], conversation["user_id"], self.now()
+        )
+        spec.relationship_state = render_relationship_state(relationship)
+        relationship_trace = relationship_trace_attributes(relationship)
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -6515,6 +6532,7 @@ class App:
                 **persona_trace,
             }
         )
+        trace.set(relationship_trace)
         with capture_trace(trace):
             try:
                 candidates: List[Dict[str, Any]] = []
