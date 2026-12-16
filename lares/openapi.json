@@ -662,6 +662,11 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "drift_threshold": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 20
                   }
                 }
               }
@@ -3952,6 +3957,44 @@
           },
           "persona": {
             "$ref": "#/components/schemas/CharacterPersona"
+          },
+          "drift": {
+            "type": "object",
+            "properties": {
+              "threshold": {
+                "type": "number"
+              },
+              "baseline_count": {
+                "type": "integer"
+              },
+              "samples": {
+                "type": "integer"
+              },
+              "ewma": {
+                "type": "number"
+              },
+              "alarm": {
+                "type": "boolean"
+              },
+              "baseline": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "features": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "z": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              }
+            }
           }
         }
       },

@@ -204,8 +204,10 @@ from .persona import (
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    load_drift,
     repair_spec,
     score_reply,
+    set_drift_threshold,
     validate_reply,
 )
 from .pii import detect as detect_pii
@@ -3710,7 +3712,7 @@ class App:
         character = self._require_character(character_id)
         payload = payload if isinstance(payload, dict) else {}
         fields = ("name", "description", "personality", "system_prompt",
-                  "greeting", "canon")
+                  "greeting", "canon", "drift_threshold")
         unknown = sorted(set(payload) - set(fields))
         if unknown:
             raise ApiError(400, "bad_request",
@@ -3739,6 +3741,12 @@ class App:
             data["canon"] = validate_canon(payload.get("canon"))
             data.pop("canon_rules", None)
             changed.append("canon")
+        if "drift_threshold" in payload:
+            try:
+                set_drift_threshold(card, payload.get("drift_threshold"))
+            except ValueError as error:
+                raise ApiError(400, "bad_request", str(error)) from error
+            changed.append("drift_threshold")
         spec = PersonaSpec.from_card(card)
         self._check_canon_or_conflict(spec)
         updated = copy.deepcopy(character)
@@ -3799,6 +3807,7 @@ class App:
             "rendered": spec.render_system_prompt(),
             "issues": spec.validate(),
         }
+        detail["drift"] = load_drift(character["card"]).report()
         return detail
 
     def _require_character(self, character_id: str) -> Dict[str, Any]:
