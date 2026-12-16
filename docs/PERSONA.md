@@ -163,3 +163,7 @@ Malformed JSON, out-of-range scores and gateway failures are counted as invalid
 samples without exposing raw output; zero valid samples raises `RubricError`
 rather than recording a fake zero. The prompt contains only bounded character
 identity and reply text, marked as data.
+
+## 9. Approved-reply centroid distance
+
+`lares.centroid_drift.ApprovedReplyCentroid` builds a unit centroid from a character's approved, consented voice exemplars (`from_repository` reads the existing exemplar bank; card and withdrawn rows are excluded, duplicates are deduped by id and order is deterministic). Embeddings are validated as finite, same-dimension, non-zero vectors; provider errors, dimension or model changes, empty replies and cancellation to a zero centroid raise `CentroidError` instead of fabricating a distance. `score` returns cosine distance and a threshold breach flag; centroids round-trip through `to_dict`/`from_dict` with schema validation so operators can store or audit the exact vector space used.
