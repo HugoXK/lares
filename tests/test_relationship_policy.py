@@ -29,9 +29,7 @@ def plan(kind, events=(), *, now=1000.0, turn=1, conv="c", state=None, **kw):
 
 class TransitionPolicyTests(unittest.TestCase):
     def test_every_event_type_is_deterministic_and_table_driven(self):
-        self.assertEqual(set(TRANSITION_DELTAS), {
-            "promise_kept", "promise_broken", "vulnerability", "conflict",
-            "repair", "boundary_violation", "milestone"})
+        self.assertEqual(set(TRANSITION_DELTAS), {"promise_kept", "promise_broken", "vulnerability", "conflict", "repair", "boundary_violation", "milestone"})
         for kind in TRANSITION_DELTAS:
             args = ({"events": [event("conflict")], "now": 1600.0, "turn": 2, "state": STATE} if kind == "repair" else {})
             first = plan(kind, **args)
@@ -42,17 +40,12 @@ class TransitionPolicyTests(unittest.TestCase):
 
     def test_harm_and_repair_window_partial_restore(self):
         broken, harms = plan("promise_broken"), [event("promise_broken")]
-        self.assertLess(broken.delta["trust"], 0.0)
-        self.assertGreater(broken.delta["tension"], 0.0)
+        self.assertEqual((broken.delta["trust"] < 0.0, broken.delta["tension"] > 0.0), (True, True))
         repair = plan("repair", harms, now=1600.0, turn=2, state=STATE)
-        self.assertTrue(repair.applied and 0.0 < repair.delta["trust"] < 0.12)
-        self.assertLess(repair.delta["tension"], 0.0)
-        later = harms + [event("conflict", turn=2, at=1700.0)]
-        self.assertTrue(plan("repair", later, now=1600.0, turn=3, state=STATE).applied)
-        cases = (([event("vulnerability")], 1600.0, 2, STATE),
-                 (harms + [event("repair", turn=2, at=1600.0)], 1700.0, 3, STATE),
-                 (harms, 1600.0 + REPAIR_WINDOW_SECONDS + 1, 3, STATE),
-                 ([event("conflict")], 1600.0, 2, ZERO))
+        self.assertEqual((repair.applied, 0.0 < repair.delta["trust"] < 0.12, repair.delta["tension"] < 0.0), (True, True, True))
+        self.assertTrue(plan("repair", harms + [event("conflict", turn=2, at=1700.0)], now=1600.0, turn=3, state=STATE).applied)
+        cases = (([event("vulnerability")], 1600.0, 2, STATE), (harms + [event("repair", turn=2, at=1600.0)], 1700.0, 3, STATE),
+                 (harms, 1600.0 + REPAIR_WINDOW_SECONDS + 1, 3, STATE), ([event("conflict")], 1600.0, 2, ZERO))
         self.assertEqual([plan("repair", e, now=t, turn=n, state=s).reason for e, t, n, s in cases], ["repair_not_applicable"] * 4)
 
     def test_diminishing_returns_harm_not_discounted_and_guards(self):
@@ -60,8 +53,7 @@ class TransitionPolicyTests(unittest.TestCase):
         self.assertEqual((second.multiplier, round(second.delta["intimacy"], 6)), (0.5, 0.03))
         self.assertAlmostEqual(second.delta["trust"], 0.01)
         harm = plan("conflict", [event("conflict", at=500.0), event("conflict", turn=2, at=550.0)], now=600.0, turn=3, min_interval=0.0)
-        self.assertEqual(harm.delta, {"trust": -0.06, "tension": 0.15})
-        self.assertGreaterEqual(harm.multiplier, DIMINISHING_FLOOR)
+        self.assertEqual((harm.delta, harm.multiplier >= DIMINISHING_FLOOR), ({"trust": -0.06, "tension": 0.15}, True))
         self.assertEqual([plan("milestone", [event("milestone")], now=at, turn=t, conv=conv).reason for at, t, conv in (
             (1000.0 + MIN_TRANSITION_INTERVAL - 1, 2, "c"), (1000.0 + MIN_TRANSITION_INTERVAL, 3, "c"),
             (5000.0, 1, "c"), (5000.0, 1, "other"))], ["min_interval", "applied", "duplicate", "applied"])
@@ -77,17 +69,14 @@ class TransitionPolicyTests(unittest.TestCase):
             if step.applied:
                 applied.append(kind)
             self.assertTrue(all(0.0 <= current[d] <= 1.0 for d in ("trust", "intimacy", "tension")))
-        self.assertGreater(len(applied), 40)
-        self.assertTrue({"conflict", "repair"} <= set(applied))
+        self.assertEqual((len(applied) > 40, {"conflict", "repair"} <= set(applied)), (True, True))
 
     def test_inmemory_rollback_restores_relationship_rows(self):
         repo = InMemoryRepository()
         repo.save_relationship({"character_id": "c1", "user_id": "u1", "trust": 0.5, "updated_at": 1.0})
-        with mock.patch.object(repo, "_insert_relationship_event", side_effect=RuntimeError("boom")):
-            with self.assertRaises(RuntimeError):
-                repo.apply_transition("c1", "u1", "milestone", 1, now=1000.0)
-        self.assertEqual(repo.get_relationship("c1", "u1")["trust"], 0.5)
-        self.assertEqual(repo.list_relationship_events("c1", "u1"), [])
+        with mock.patch.object(repo, "_insert_relationship_event", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            repo.apply_transition("c1", "u1", "milestone", 1, now=1000.0)
+        self.assertEqual((repo.get_relationship("c1", "u1")["trust"], repo.list_relationship_events("c1", "u1")), (0.5, []))
 
 
 class TransitionServiceTests(unittest.TestCase):
@@ -106,9 +95,7 @@ class TransitionServiceTests(unittest.TestCase):
         return self.app.apply_relationship_event(self.cid, "keeper", kind, turn, conversation_id=self.conv, now=now)
 
     def decisions(self):
-        return {row["payload"]["decision_id"]: row["payload"]
-                for row in self.app.list_events(event_type="decision.recorded")
-                if row["payload"]["action"] == "relationship_transition"}
+        return {row["payload"]["decision_id"]: row["payload"] for row in self.app.list_events(event_type="decision.recorded") if row["payload"]["action"] == "relationship_transition"}
 
     def test_applied_and_skipped_transitions_are_audited(self):
         broken = self.apply("promise_broken", 1, 1000.0)
@@ -116,22 +103,14 @@ class TransitionServiceTests(unittest.TestCase):
         repair = self.apply("repair", 2, 1060.0)
         self.assertEqual((repair["applied"], round(repair["state"]["trust"], 6), round(repair["state"]["tension"], 6)), (True, 0.48, 0.0))
         replay, soon = [self.apply("promise_broken", n, 1200.0) for n in (1, 3)]
-        self.assertEqual([(r["applied"], r["reason"]) for r in (replay, soon)],
-                         [(False, "duplicate"), (False, "min_interval")])
-        events = self.app.repo.list_relationship_events(self.cid, "keeper")
-        self.assertEqual([(e["type"], e["created_at"]) for e in events],
-                         [("promise_broken", 1000.0), ("repair", 1060.0)])
+        self.assertEqual([(r["applied"], r["reason"]) for r in (replay, soon)], [(False, "duplicate"), (False, "min_interval")])
+        self.assertEqual([(e["type"], e["created_at"]) for e in self.app.repo.list_relationship_events(self.cid, "keeper")], [("promise_broken", 1000.0), ("repair", 1060.0)])
         records = self.decisions()
-        self.assertEqual(([records[r["decision_id"]]["outcome"] for r in
-                           (broken, repair, replay, soon)],
-                          records[broken["decision_id"]]["scores"]["delta_trust"]),
-                         (["applied", "applied", "duplicate", "min_interval"], -0.12))
+        self.assertEqual(([records[r["decision_id"]]["outcome"] for r in (broken, repair, replay, soon)], records[broken["decision_id"]]["scores"]["delta_trust"]), (["applied", "applied", "duplicate", "min_interval"], -0.12))
 
     def test_validation_rejects_bad_type_turn_and_foreign_conversation(self):
-        other = self.app.create_character({"card": {"name": "Marek", "system_prompt": "You are Marek."}})
-        foreign = self.app.create_conversation({"character_id": other["id"]})
-        cases = ({"event_type": "unknown", "source_turn": 1}, {"event_type": "milestone", "source_turn": -1},
-                 {"event_type": "milestone", "source_turn": 1, "conversation_id": foreign["id"]})
+        foreign = self.app.create_conversation({"character_id": self.app.create_character({"card": {"name": "Marek", "system_prompt": "You are Marek."}})["id"]})
+        cases = ({"event_type": "unknown", "source_turn": 1}, {"event_type": "milestone", "source_turn": -1}, {"event_type": "milestone", "source_turn": 1, "conversation_id": foreign["id"]})
         for kwargs in cases:
             with self.assertRaises(Exception) as caught:
                 self.app.apply_relationship_event(self.cid, "keeper", now=1000.0, **kwargs)
@@ -143,17 +122,14 @@ class TransitionServiceTests(unittest.TestCase):
             for turns in ((1, 1), (1, 2)):
                 app, cid, conv = self._make(factory())
                 barrier = threading.Barrier(2)
-
                 def worker(turn):
                     barrier.wait(timeout=5)
                     return app.apply_relationship_event(cid, "keeper", "vulnerability", turn, conversation_id=conv, now=1000.0)
-
                 with ThreadPoolExecutor(2) as pool:
                     futures = [pool.submit(worker, turn) for turn in turns]
                     results = [f.result(timeout=5) for f in futures]
                 expected = "duplicate" if turns == (1, 1) else "min_interval"
-                state = app.repo.get_relationship(cid, "keeper")
-                events = app.repo.list_relationship_events(cid, "keeper")
+                state, events = app.repo.get_relationship(cid, "keeper"), app.repo.list_relationship_events(cid, "keeper")
                 outcomes = sorted(row["payload"]["outcome"] for row in app.list_events(
                     event_type="decision.recorded") if row["payload"]["action"] == "relationship_transition")
                 self.assertEqual((sorted(r["applied"] for r in results), sorted(r["reason"] for r in results), len(events),

@@ -693,15 +693,10 @@ class RepositoryContract:
         self.assertEqual((state["trust"], state["tension"]), (1.0, 0.0))
 
     def test_skipped_transition_does_not_create_relationship_row(self):
-        step, state = self.repo.apply_transition(
-            "c_missing", "u_missing", "repair", 1, now=1000.0
-        )
-        self.assertEqual((step.applied, step.reason),
-                         (False, "repair_not_applicable"))
+        step, state = self.repo.apply_transition("c_missing", "u_missing", "repair", 1, now=1000.0)
+        self.assertEqual((step.applied, step.reason, state["trust"]), (False, "repair_not_applicable", 0.0))
         self.assertIsNone(self.repo.get_relationship("c_missing", "u_missing"))
-        self.assertEqual(
-            self.repo.list_relationship_events("c_missing", "u_missing"), [])
-        self.assertEqual(state["trust"], 0.0)
+        self.assertEqual(self.repo.list_relationship_events("c_missing", "u_missing"), [])
 
     def test_apply_event_writes_state_and_event_together(self):
         self.repo.save_relationship(

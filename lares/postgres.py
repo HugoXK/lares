@@ -1569,7 +1569,8 @@ class PostgresRepository(SqliteRepository):
         )
 
     def _lock_relationship(self, character_id: str, user_id: str) -> None:
-        # Transaction-scoped advisory lock: never materialise a row for a skip.
+        # Subject lock first coordinates with DSAR erase (#664); the pair lock serialises applies.
+        self._lock_subject(user_id)
         self._fetchone(
             "SELECT pg_advisory_xact_lock(hashtext(?))",
             (f"relationship:{character_id}\x1f{user_id}",),

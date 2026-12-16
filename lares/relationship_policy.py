@@ -40,9 +40,7 @@ class Transition:
     multiplier: float = 1.0
 
     def decision_scores(self) -> Dict[str, float]:
-        return {"multiplier": float(self.multiplier)} | {
-            f"delta_{key}": float(value)
-            for key, value in sorted(self.delta.items())}
+        return {"multiplier": float(self.multiplier)} | {f"delta_{key}": float(value) for key, value in sorted(self.delta.items())}
 
 
 def _beneficial(dimension: str, value: float) -> bool:
