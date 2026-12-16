@@ -752,6 +752,47 @@ class RepositoryContract:
         self.assertTrue(all(0.0 <= far[dim] < 1e-9
                             for dim in ("trust", "intimacy", "tension")))
 
+    def test_reset_relationship_requires_confirmation_and_audits_event(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "affinity": 0.8,
+             "level": 4, "interactions": 9, "last_interaction_at": 900.0,
+             "trust": 0.7, "intimacy": 0.4, "tension": 0.3,
+             "updated_at": 1000.0})
+        with self.assertRaises(ValueError):
+            self.repo.reset_relationship("c1", "u1", reason="user correction")
+        with self.assertRaises(ValueError):
+            self.repo.reset_relationship(
+                "c1", "u1", confirmed=True, reason=" ", actor="operator")
+        self.assertAlmostEqual(
+            self.repo.get_relationship("c1", "u1")["trust"], 0.7)
+        self.assertEqual(self.repo.list_relationship_events("c1", "u1"), [])
+        result = self.repo.reset_relationship(
+            "c1", "u1", confirmed=True, actor="operator",
+            reason="user asked to start over", now=1234.5)
+        state = result["state"]
+        self.assertEqual(
+            (state["trust"], state["intimacy"], state["tension"],
+             state["affinity"], state["level"], state["interactions"],
+             state["last_interaction_at"], state["updated_at"]),
+            (0.0, 0.0, 0.0, 0.0, 0, 0, None, 1234.5))
+        self.assertEqual(
+            (result["previous"]["trust"], result["previous"]["tension"]),
+            (0.7, 0.3))
+        self.assertEqual(result["delta"],
+                         {"trust": -0.7, "intimacy": -0.4, "tension": -0.3})
+        self.assertEqual(self.repo.get_relationship("c1", "u1"), state)
+        events = self.repo.list_relationship_events("c1", "u1")
+        self.assertEqual([(e["type"], e["created_at"], e["source_turn"],
+                           e["conversation_id"]) for e in events],
+                         [("reset", 1234.5, 0, None)])
+        self.assertEqual(json.loads(events[0]["delta_json"]), result["delta"])
+        again = self.repo.reset_relationship(
+            "c1", "u1", confirmed=True, reason="repeat", now=1300.0)
+        self.assertEqual(len(self.repo.list_relationship_events("c1", "u1")), 2)
+        self.assertAlmostEqual(again["delta"]["trust"], 0.0)
+        self.assertIsNone(self.repo.reset_relationship(
+            "missing", "u1", confirmed=True, reason="none", now=1.0))
+
     def test_concurrent_apply_loses_no_update(self):
         errors = []
 

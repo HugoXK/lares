@@ -1581,6 +1581,16 @@ class PostgresRepository(SqliteRepository):
             (character_id, user_id),
         )
 
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT character_id FROM relationships "
+            "WHERE character_id = ? AND user_id = ? FOR UPDATE",
+            (character_id, user_id),
+        )
+        return self.get_relationship(character_id, user_id) if row else None
+
     # ------------------------------------------------------------------- state
     def save_state(self, state: Any) -> None:
         self._upsert(

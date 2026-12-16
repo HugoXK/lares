@@ -1551,6 +1551,8 @@ RELATIONSHIP_EVENT_TYPES = frozenset(
     {"promise_kept", "promise_broken", "vulnerability", "conflict", "repair",
      "boundary_violation", "milestone"}
 )
+#: Recorded by an explicit, confirmed reset; never accepted by ``apply_event``.
+RELATIONSHIP_RESET_EVENT = "reset"
 
 
 def _relationship_bound(value: Any) -> float:
@@ -1594,6 +1596,86 @@ class _RelationshipStore:
 
     def _lock_relationship(self, character_id: str, user_id: str) -> None:
         """Serialise concurrent applies; ``BEGIN IMMEDIATE`` covers SQLite."""
+
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Lock only an existing row; Postgres overrides to avoid upserting."""
+
+        self._lock_relationship(character_id, user_id)
+        return self.get_relationship(character_id, user_id)
+
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Reset one relationship to neutral and append an auditable event.
+
+        Requires ``confirmed is True`` plus a non-empty actor and reason, and
+        returns ``None`` without writing when no relationship exists. The
+        state write and the reset event share one locked transaction; existing
+        events remain append-only, and their delta is the negative of the
+        stored state so replaying the log lands back at neutral.
+        """
+
+        if confirmed is not True:
+            raise ValueError("relationship reset requires explicit confirmation")
+        clean_actor = str(actor or "").strip()
+        clean_reason = str(reason or "").strip()
+        if not clean_actor:
+            raise ValueError("relationship reset requires an actor")
+        if not clean_reason:
+            raise ValueError("relationship reset requires a reason")
+        stamp = time.time() if now is None else float(now)
+        if not math.isfinite(stamp):
+            raise ValueError("relationship reset time must be finite")
+        event_id = "rev_" + uuid.uuid4().hex[:16]
+        with self.transaction():
+            current = self._lock_existing_relationship(character_id, user_id)
+            if current is None:
+                return None
+            previous = copy.deepcopy(current)
+            delta = {
+                dimension: -float(current.get(dimension) or 0.0)
+                for dimension in RELATIONSHIP_DIMENSIONS
+            }
+            reset = _relationship_record(
+                {
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "updated_at": stamp,
+                }
+            )
+            self.save_relationship(reset)
+            self._insert_relationship_event(
+                {
+                    "id": event_id,
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "type": RELATIONSHIP_RESET_EVENT,
+                    "delta_json": json.dumps(
+                        delta, sort_keys=True, separators=(",", ":")
+                    ),
+                    "source_turn": 0,
+                    "conversation_id": None,
+                    "created_at": stamp,
+                }
+            )
+        return {
+            "state": copy.deepcopy(reset),
+            "previous": previous,
+            "delta": delta,
+            "event_id": event_id,
+            "actor": clean_actor,
+            "reason": clean_reason,
+            "reset_at": stamp,
+        }
 
     def apply_event(
         self,
@@ -2818,6 +2900,16 @@ class Repository(Protocol):
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]: ...
     def decayed_relationship(
         self, character_id: str, user_id: str, now: float,
         half_life: float = RELATIONSHIP_HALF_LIFE,

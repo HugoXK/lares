@@ -151,3 +151,12 @@ outcome.
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## 7. Relationship reset
+
+User correction requires explicit confirmation: `App.reset_relationship(...)`
+demands `confirm="RESET"`, a reason, and actor, scoped to the caller's tenant.
+All adapters lock the row, clear the dimensions and legacy affinity fields in
+one transaction, and append a `reset` event negating the prior state so replay
+returns to neutral. The service records a `relationship_reset` decision
+(visible via `lares audit decisions`) or fails `503 audit_unavailable`.
