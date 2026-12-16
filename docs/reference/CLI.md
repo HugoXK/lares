@@ -669,6 +669,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares world
+
+- `-h, --help`: show this help message and exit
+
+## lares world show
+
+- `-h, --help`: show this help message and exit
+- `--world`: world id
+- `--character`: also resolve this character's knowledge
+- `--as-of`: epoch seconds for the knowledge check (default: now)
+- `--tenant`
+- `--json`
+
 ## lares crypto
 
 - `-h, --help`: show this help message and exit
