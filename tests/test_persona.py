@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from unittest import mock
 
@@ -953,6 +954,185 @@ class CanonRepairPromptTests(unittest.TestCase):
         prompt = repaired.render_system_prompt(6000)
         self.assertIn("previous draft broke", prompt)
 
+
+class PersonaUpgradeTests(unittest.TestCase):
+    def _app(self, **kw):
+        gw = ScriptedGateway("Aurelia keeps the ledger.")
+        app = App(gateway=gw, **kw)
+        self.addCleanup(app.repo.close)
+        card = {"name": "Aurelia", "system_prompt": "You are Aurelia. V1.", "greeting": "You're back.", "canon": ["Aurelia keeps the ledger."]}
+        return app, app.create_character({"card": card}), gw
+    def _edit(self, app, cid, prompt):
+        row = app.repo.get_character(cid)
+        row["card"]["system_prompt"] = prompt
+        app.repo.save_character(row)
+        return [r for r in app.repo.list_persona_versions(cid) if r["spec"].get("system_prompt") == prompt][-1]
+    def _setup(self, **kw):
+        app, ch, gw = self._app(**kw)
+        conv = app.create_conversation({"character_id": ch["id"]})
+        return app, ch, gw, conv, self._edit(app, ch["id"], "You are Aurelia. V2.")
+    def _root(self, app, cid, turn=1):
+        return [s for s in app.repo.get_turn_trace(turn_key(cid, turn))["spans"] if s["name"] == "chat.turn"][0]["attributes"]
+    def _events(self, app, kind, action=None):
+        rows = [e["payload"] for e in app.repo.list_events(event_type=kind)]
+        return [p for p in rows if action is None or p.get("action") == action]
+
+    def test_pinned_version_survives_edits_and_drives_regenerate(self):
+        app, ch, gw, conv, newer = self._setup()
+        old_id = conv["persona_version_id"]
+        old = app.repo.get_persona_version(old_id)
+        self.assertNotEqual(newer["id"], old_id)
+        self.assertEqual(app.get_conversation(conv["id"])["persona_version_id"], old_id)
+        app.post_message(conv["id"], {"text": "hi"})
+        attrs = self._root(app, conv["id"])
+        self.assertEqual((attrs["persona_version_id"], attrs["persona_spec_hash"], attrs["persona_rules_hash"], "V1" in gw.prompts[-1], "V2" in gw.prompts[-1]), (old_id, old["spec_hash"], old["rules_hash"], True, False))
+        fresh = app.create_conversation({"character_id": ch["id"]})
+        app.post_message(fresh["id"], {"text": "hi"})
+        self.assertEqual((fresh["persona_version_id"], "V2" in gw.prompts[-1]), (newer["id"], True))
+        status, created = app.dispatch("POST", "/v1/conversations", {"character_id": ch["id"], "persona_version_id": old_id})
+        self.assertEqual((status, created["persona_version_id"]), (201, old_id))
+        app.post_message(created["id"], {"text": "hi"})
+        before = "V1" in gw.prompts[-1]
+        app.regenerate(created["id"], {})
+        self.assertEqual((before, "V1" in gw.prompts[-1], "V2" in gw.prompts[-1], self._root(app, created["id"])["persona_version_id"]), (True, True, False, old_id))
+        status, payload = app.dispatch("POST", "/v1/conversations", {"character_id": ch["id"], "persona_version_id": "pv_nope"})
+        self.assertEqual((status, payload["error"]["code"]), (404, "persona_version_not_found"))
+
+    def test_upgrade_audits_switches_and_refuses_bad_targets(self):
+        app, ch, gw, conv, newer = self._setup()
+        old_id = conv["persona_version_id"]
+        path = f"/v1/conversations/{conv['id']}/persona"
+        status, payload = app.dispatch("POST", path, {"persona_version_id": newer["id"], "expected_persona_version_id": old_id})
+        self.assertEqual((status, payload["changed"], payload["previous_persona_version_id"], payload["conversation"]["persona_version_id"]), (200, True, old_id, newer["id"]))
+        self.assertTrue(payload["decision_id"].startswith("dec_"))
+        app.post_message(conv["id"], {"text": "hi"})
+        self.assertEqual(("V2" in gw.prompts[-1], self._root(app, conv["id"])["persona_version_id"]), (True, newer["id"]))
+        decisions, upgrades = self._events(app, "decision.recorded", "persona_upgrade"), self._events(app, "conversation.persona.upgraded")
+        self.assertEqual((len(decisions), decisions[0]["subject"], decisions[0]["outcome"], bool(decisions[0]["inputs_hash"])), (1, conv["id"], "upgraded", True))
+        self.assertEqual((len(upgrades), upgrades[0]["before"], upgrades[0]["after"], upgrades[0]["decision_id"], upgrades[0]["tenant_id"]), (1, old_id, newer["id"], payload["decision_id"], "default"))
+        status, again = app.dispatch("POST", path, {"persona_version_id": newer["id"]})
+        self.assertEqual((status, again["changed"], again["decision_id"], len(self._events(app, "conversation.persona.upgraded"))), (200, False, None, 1))
+        foreign = app.repo.list_persona_versions(app.create_character({"card": {"name": "Marek"}})["id"])[-1]["id"]
+        status, payload = app.dispatch("POST", path, {"persona_version_id": newer["id"], "expected_persona_version_id": "pv_stale"})
+        self.assertEqual((status, payload["error"]["code"], app.get_conversation(conv["id"])["persona_version_id"]), (409, "persona_version_conflict", newer["id"]))
+        for target in (foreign, "pv_missing"):
+            status, payload = app.dispatch("POST", path, {"persona_version_id": target})
+            self.assertEqual((status, payload["error"]["code"]), (404, "persona_version_not_found"))
+        self.assertEqual(app.dispatch("POST", path, {})[0], 400)
+
+    def test_concurrent_upgrades_with_the_same_expected_value_have_one_winner(self):
+        app, _ch, _gw, conv, newer = self._setup()
+        old_id = conv["persona_version_id"]
+        original, barrier, results = app.repo.get_persona_version, threading.Barrier(2), []
+        def gated(version_id):
+            value = original(version_id)
+            return (barrier.wait(timeout=5), value)[1] if version_id == newer["id"] else value
+        def worker():
+            try:
+                results.append(("ok", app.upgrade_conversation_persona(conv["id"], {"persona_version_id": newer["id"], "expected_persona_version_id": old_id})))
+            except ApiError as error:
+                results.append(("error", error.status, error.code))
+        with mock.patch.object(app.repo, "get_persona_version", side_effect=gated):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            list(map(threading.Thread.start, threads)), list(map(lambda t: t.join(timeout=5), threads))
+        winner, loser = [r[1] for r in results if r[0] == "ok"][0], [r for r in results if r[0] == "error"][0]
+        self.assertEqual((winner["changed"], loser[1:], app.get_conversation(conv["id"])["persona_version_id"]), (True, (409, "persona_version_conflict"), newer["id"]))
+        self.assertEqual((len(self._events(app, "decision.recorded", "persona_upgrade")), len(self._events(app, "conversation.persona.upgraded"))), (1, 1))
+
+    def test_concurrent_upgrade_and_turn_save_keep_the_upgrade(self):
+        app, _ch, _gw, conv, newer = self._setup()
+        old_id = conv["persona_version_id"]
+        original, read_done = app.repo.list_messages, threading.Event()
+        release = threading.Event()
+        upgraded, first = [], [True]
+
+        def gated(conversation_id):
+            if first[0]:
+                first[0] = False
+                read_done.set()
+                if not release.wait(timeout=5):
+                    raise AssertionError("upgrade was not committed")
+            return original(conversation_id)
+
+        def worker():
+            upgraded.append(app.post_message(conv["id"], {"text": "hi"}))
+
+        with mock.patch.object(app.repo, "list_messages", side_effect=gated):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertTrue(read_done.wait(timeout=5))
+            result = app.upgrade_conversation_persona(
+                conv["id"], {"persona_version_id": newer["id"],
+                             "expected_persona_version_id": old_id})
+            release.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result["changed"])
+        self.assertEqual(upgraded[0]["turn"], 1)
+        self.assertEqual(
+            app.get_conversation(conv["id"])["persona_version_id"],
+            newer["id"],
+        )
+        self.assertEqual(self._root(app, conv["id"])["persona_version_id"], old_id)
+        self.assertEqual((
+            len(self._events(app, "decision.recorded", "persona_upgrade")),
+            len(self._events(app, "conversation.persona.upgraded")),
+        ), (1, 1))
+
+    def test_concurrent_upgrade_and_rollback_keep_the_upgrade(self):
+        app, _ch, _gw, conv, newer = self._setup()
+        old_id = conv["persona_version_id"]
+        original, read_done = app.repo.replace_messages, threading.Event()
+        release = threading.Event()
+        results, first = [], [True]
+
+        def gated(conversation_id, messages):
+            if first[0]:
+                first[0] = False
+                read_done.set()
+                if not release.wait(timeout=5):
+                    raise AssertionError("upgrade was not committed")
+            return original(conversation_id, messages)
+
+        def worker():
+            results.append(
+                app.rollback_conversation(conv["id"], {"to_turn": 0}))
+
+        with mock.patch.object(
+            app.repo, "replace_messages", side_effect=gated
+        ):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertTrue(read_done.wait(timeout=5))
+            result = app.upgrade_conversation_persona(
+                conv["id"], {"persona_version_id": newer["id"],
+                             "expected_persona_version_id": old_id})
+            release.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result["changed"])
+        self.assertEqual(
+            results[0]["conversation"]["persona_version_id"], newer["id"])
+        self.assertEqual(
+            app.get_conversation(conv["id"])["persona_version_id"],
+            newer["id"])
+        rolled = self._events(app, "conversation.rolled_back")
+        self.assertEqual((len(rolled), rolled[0]["to_turn"]), (1, 0))
+        self.assertEqual((
+            len(self._events(app, "decision.recorded", "persona_upgrade")),
+            len(self._events(app, "conversation.persona.upgraded")),
+        ), (1, 1))
+
+    def test_upgrade_is_tenant_scoped(self):
+        app, _ch, _gw = self._app(token="dev", auth_secret="secret")
+        def headers(tenant):
+            payload = app.dispatch("POST", "/v1/auth/session", {"user_id": "u", "tenant_id": tenant, "roles": ["member"]}, {"Authorization": "Bearer dev"})[1]
+            return {"Authorization": "Bearer " + payload["token"]}
+        headers_a, headers_b = headers("ta"), headers("tb")
+        ch = app.dispatch("POST", "/v1/characters", {"card": {"name": "Aurelia", "system_prompt": "You are Aurelia."}}, headers_a)[1]
+        conv = app.dispatch("POST", "/v1/conversations", {"character_id": ch["id"]}, headers_a)[1]
+        status, payload = app.dispatch("POST", f"/v1/conversations/{conv['id']}/persona", {"persona_version_id": app.repo.list_persona_versions(ch["id"])[-1]["id"]}, headers_b)
+        self.assertEqual(status, 404, payload)
 
 if __name__ == "__main__":
     unittest.main()
