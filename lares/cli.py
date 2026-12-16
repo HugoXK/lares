@@ -261,6 +261,77 @@ def _bench_signing_key() -> Optional[str]:
     return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
 
 
+def _bench_memory(args: Optional[argparse.Namespace]) -> int:
+    """``bench memory`` and ``bench --suite memory`` share one path.
+
+    ``--min-recall`` wins over ``LARES_BENCH_MIN``, which wins over the suite's
+    own default; the floor takes the same values ``--min-recall`` does, so an
+    unreachable floor is a red run rather than a usage error. ``--report PATH``
+    writes the JSON that ``--json`` prints, so a run can be archived and
+    compared byte for byte.
+    """
+
+    import json
+
+    from .memorybench import DEFAULT_SEED, format_memory, run_memory_suite
+
+    min_recall = getattr(args, "min_recall", None)
+    if min_recall is not None:
+        try:
+            min_recall = float(min_recall)
+        except ValueError:
+            print("error: --min-recall must be a number", file=sys.stderr)
+            return 2
+    else:
+        raw_floor = (os.environ.get("LARES_BENCH_MIN") or "").strip()
+        if raw_floor:
+            try:
+                min_recall = float(raw_floor)
+            except ValueError:
+                print("error: LARES_BENCH_MIN must be a number", file=sys.stderr)
+                return 2
+    seed, holdout = DEFAULT_SEED, None
+    raw_seed = getattr(args, "seed", None)
+    if raw_seed is not None:
+        try:
+            seed = int(raw_seed)
+        except ValueError:
+            print("error: --seed must be an integer", file=sys.stderr)
+            return 2
+    raw_holdout = getattr(args, "holdout", None)
+    if raw_holdout is not None:
+        if raw_seed is None:
+            print("error: --holdout requires --seed", file=sys.stderr)
+            return 2
+        try:
+            holdout = float(raw_holdout)
+        except ValueError:
+            holdout = None
+        if holdout is None or not 0.0 < holdout < 1.0:
+            print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
+            return 2
+    path = getattr(args, "report_path", None)
+    if path:
+        parent = os.path.dirname(os.path.abspath(path))
+        if not os.path.isdir(parent):
+            print(f"error: report directory does not exist: {parent}", file=sys.stderr)
+            return 2
+    report = run_memory_suite(seed=seed, min_recall=min_recall, holdout=holdout)
+    payload = json.dumps(report, indent=2, sort_keys=True)
+    if path:
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
+        except OSError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+    if getattr(args, "json", False):
+        print(payload)
+    else:
+        print(format_memory(report))
+    return 0 if report["passed"] else 1
+
+
 def bench(args: Optional[argparse.Namespace] = None) -> int:
     """Run CompanionBench, or calibrate judge labels against human labels."""
 
@@ -269,6 +340,8 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     if cases_path and suite != "adversarial":
         print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
         return 2
+    if getattr(args, "mode", None) == "memory":
+        return _bench_memory(args)
     if getattr(args, "mode", None) == "security":
         from .redteam import DEFAULT_FIXTURE, format_redteam, run_redteam
 
@@ -333,43 +406,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         return 0 if report["passed"] else 1
 
     if suite == "memory":
-        from .memorybench import DEFAULT_SEED, format_memory, run_memory_suite
-
-        min_recall = getattr(args, "min_recall", None)
-        if min_recall is not None:
-            try:
-                min_recall = float(min_recall)
-            except ValueError:
-                print("error: --min-recall must be a number", file=sys.stderr)
-                return 2
-        seed, holdout = DEFAULT_SEED, None
-        raw_seed = getattr(args, "seed", None)
-        if raw_seed is not None:
-            try:
-                seed = int(raw_seed)
-            except ValueError:
-                print("error: --seed must be an integer", file=sys.stderr)
-                return 2
-        raw_holdout = getattr(args, "holdout", None)
-        if raw_holdout is not None:
-            if raw_seed is None:
-                print("error: --holdout requires --seed", file=sys.stderr)
-                return 2
-            try:
-                holdout = float(raw_holdout)
-            except ValueError:
-                holdout = None
-            if holdout is None or not 0.0 < holdout < 1.0:
-                print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
-                return 2
-        report = run_memory_suite(seed=seed, min_recall=min_recall, holdout=holdout)
-        if getattr(args, "json", False):
-            import json
-
-            print(json.dumps(report, indent=2, sort_keys=True))
-        else:
-            print(format_memory(report))
-        return 0 if report["passed"] else 1
+        return _bench_memory(args)
 
     if suite == "controls":
         from .controls import format_controls, run_controls_suite
@@ -3974,6 +4011,7 @@ def build_parser() -> argparse.ArgumentParser:
             "gate",
             "security",
             "recall",
+            "memory",
         ],
         default=None,
     )
@@ -3990,6 +4028,13 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("report", nargs="?", default=None)
     bench_parser.add_argument("--baseline", default=None)
     bench_parser.add_argument("--current", default=None)
+    bench_parser.add_argument(
+        "--report",
+        dest="report_path",
+        default=None,
+        metavar="PATH",
+        help="memory suite: write the report JSON to PATH (overwrites)",
+    )
     bench_parser.add_argument(
         "--labels",
         default=None,
