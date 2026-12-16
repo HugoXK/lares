@@ -637,6 +637,27 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--out`
 - `--json`
 
+## lares persona
+
+- `-h, --help`: show this help message and exit
+
+## lares persona diff
+
+- `-h, --help`: show this help message and exit
+- `--from`: older persona version id
+- `--to`: newer persona version id
+- `--json`
+
+## lares persona rollback
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--to`
+- `--actor`
+- `--notes`
+- `--tenant`
+- `--json`
+
 ## lares crypto
 
 - `-h, --help`: show this help message and exit

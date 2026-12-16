@@ -1717,6 +1717,18 @@ visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
 
+### Persona version operations
+
+`lares persona diff --from <version> --to <version> [--json]` prints the
+field-level changes between two immutable `persona_versions` rows.
+`lares persona rollback --character <id> --to <version> [--actor ACTOR]
+[--notes TEXT] [--tenant TENANT] [--json]` copies the target spec into a new
+append-only row (`notes=rollback:<source>`) and records a `persona_rollback`
+decision retrievable with `lares audit decisions --action persona_rollback`.
+Supplying `--tenant` requires the character to exist in that tenant. Rollback
+never rewrites history; ongoing conversations keep their pins until explicitly
+upgraded.
+
 ## Evidence bundles
 
 A claim about a finished feature is only checkable if it pins what was measured
