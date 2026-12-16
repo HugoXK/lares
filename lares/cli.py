@@ -261,6 +261,21 @@ def _bench_signing_key() -> Optional[str]:
     return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
 
 
+def _bench_drift(args: Optional[argparse.Namespace]) -> int:
+    """``bench drift`` and ``bench --suite drift`` share one path."""
+
+    from .driftbench import format_drift, run_drift_suite
+
+    report = run_drift_suite()
+    if getattr(args, "json", False):
+        import json
+
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_drift(report))
+    return 0 if report["passed"] else 1
+
+
 def bench(args: Optional[argparse.Namespace] = None) -> int:
     """Run CompanionBench, or calibrate judge labels against human labels."""
 
@@ -269,6 +284,8 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     if cases_path and suite != "adversarial":
         print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
         return 2
+    if getattr(args, "mode", None) == "drift":
+        return _bench_drift(args)
     if getattr(args, "mode", None) == "security":
         from .redteam import DEFAULT_FIXTURE, format_redteam, run_redteam
 
@@ -370,6 +387,9 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         else:
             print(format_memory(report))
         return 0 if report["passed"] else 1
+
+    if suite == "drift":
+        return _bench_drift(args)
 
     if suite == "controls":
         from .controls import format_controls, run_controls_suite
@@ -3974,6 +3994,7 @@ def build_parser() -> argparse.ArgumentParser:
             "gate",
             "security",
             "recall",
+            "drift",
         ],
         default=None,
     )
@@ -4014,6 +4035,7 @@ def build_parser() -> argparse.ArgumentParser:
             "multilingual",
             "long-horizon",
             "memory",
+            "drift",
             "controls",
             "media",
         ],

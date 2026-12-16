@@ -513,6 +513,7 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares audit mcp` | tool, tenant, latency, and result count for MCP calls |
 | `lares audit memory --user <id>` | every memory edit, deletion, undo, and actor |
 | `lares bench --suite controls` | forget-topic precision, undo, and pattern match gate |
+| `lares bench --suite drift` | injected out-of-character turns: alarm latency, recall, false alarms |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.
