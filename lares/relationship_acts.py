@@ -1,0 +1,155 @@
+"""Deterministic dialogue-act to relationship-event mapping (#29).
+
+Conservative, rule-based cues map explicit user dialogue acts to the existing
+relationship event types. The classifier never calls a model, returns at most
+one act, and defers all state guards and bounded deltas to
+``relationship_policy.plan_transition``. Harm cues outrank repair cues so an
+apology wrapped around an insult cannot erase the harm.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, Mapping, Optional, Pattern, Tuple
+
+from .relationship_policy import Transition, plan_transition
+
+DIALOGUE_ACT_POLICY_VERSION = "relationship-dialogue-act/1"
+MAX_DIALOGUE_ACT_CHARS = 4000
+
+#: Public mapping from dialogue-act name to the transition table key it drives.
+ACT_EVENT_TYPES: Dict[str, str] = {
+    "promise_broken": "promise_broken",
+    "boundary_violation": "boundary_violation",
+    "conflict": "conflict",
+    "promise_kept": "promise_kept",
+    "milestone": "milestone",
+    "vulnerability": "vulnerability",
+    "apology": "repair",
+}
+
+
+@dataclass(frozen=True)
+class DialogueActRule:
+    act: str
+    event_type: str
+    priority: int
+    patterns: Tuple[Pattern[str], ...]
+
+
+@dataclass(frozen=True)
+class DialogueAct:
+    name: str
+    event_type: str
+    cue: str
+    priority: int
+
+
+def _compile(*patterns: str) -> Tuple[Pattern[str], ...]:
+    return tuple(re.compile(pattern, re.IGNORECASE) for pattern in patterns)
+
+
+DIALOGUE_ACT_RULES: Tuple[DialogueActRule, ...] = (
+    DialogueActRule(
+        "promise_broken", "promise_broken", 70,
+        _compile(
+            r"\b(?:i|we)\s+(?:just\s+)?(?:broke|break|failed to keep|didn't keep|did not keep)\s+(?:my|our|the|a)\s+(?:promise|word)\b",
+            r"(?:我|我们)(?:又|真的|还是)?(?:食言了|失约了|违背了(?:我们的?)?(?:承诺|约定|诺言)|(?:没有|没能)(?:遵守|守住)(?:我们的?)?(?:承诺|约定|诺言))",
+        ),
+    ),
+    DialogueActRule(
+        "boundary_violation", "boundary_violation", 60,
+        _compile(
+            r"\b(?:shut up|i hate you|i despise you|you(?:'re| are) (?:worthless|stupid|useless|pathetic)|go to hell|get lost|fuck (?:you|off)|nobody (?:wants|cares about|likes) you)\b",
+            r"(?:闭嘴|滚开|滚蛋|去死|我恨你|你真(?:没用|废物)|没人(?:在乎|喜欢)你|别烦我|你让我恶心)",
+        ),
+    ),
+    DialogueActRule(
+        "conflict", "conflict", 50,
+        _compile(
+            r"\b(?:you(?:'re| are) wrong|i disagree|that(?:'s| is) (?:not true|wrong)|you(?:'re| are) lying|i(?:'m| am) (?:angry|furious|upset|disappointed) (?:at|with|in) you|stop (?:lying|pretending|hiding))\b",
+            r"(?:你错了|我不同意|不是这样的|你(?:在)?骗人|我很生气|我对你很失望|我们需要谈谈|你让我很失望)",
+        ),
+    ),
+    DialogueActRule(
+        "promise_kept", "promise_kept", 40,
+        _compile(
+            r"\b(?:i|we)\s+(?:kept|keep|honou?red)\s+(?:my|our|the|a)\s+(?:promise|word)\b",
+            r"\bi did (?:what|as) i promised\b",
+            r"(?:我|我们)(?:守约了|没有食言|遵守了(?:我们的?)?(?:承诺|约定|诺言)|做到了答应你的事|说到做到)",
+        ),
+    ),
+    DialogueActRule(
+        "milestone", "milestone", 30,
+        _compile(
+            r"\b(?:happy anniversary|our anniversary|our first (?:date|meeting|kiss)|thank you for (?:everything|being there|staying|always being there)|i(?:'ll| will) never forget (?:this|tonight|today)|we made it|i love you)\b",
+            r"(?:纪念日快乐|我们的纪念日|谢谢你(?:一直)?(?:陪着我|为我做的一切|在我身边)|我不会忘记(?:今天|今晚|这一刻)|我们做到了|我爱你|认识你真好)",
+        ),
+    ),
+    DialogueActRule(
+        "vulnerability", "vulnerability", 20,
+        _compile(
+            r"\b(?:i(?:'m| am) (?:so |really |a little )?(?:scared|afraid|anxious|worried|lonely|hurt|sad|vulnerable|exhausted|overwhelmed)|i feel (?:scared|afraid|anxious|lonely|hurt|sad|overwhelmed)|i need (?:you|a friend|someone to talk to)|i trust you|i want to tell you something)\b",
+            r"(?:我(?:很|好|有点|真的)?(?:害怕|难过|伤心|焦虑|孤独|寂寞|委屈|脆弱)|我(?:有点|很|好)?累|我信任你|我需要你|我想跟你说个心事|我想告诉你一件事)",
+        ),
+    ),
+    DialogueActRule(
+        "apology", "repair", 10,
+        _compile(
+            r"\b(?:i(?:'m| am) (?:so |really |truly )?sorry|i apologi[sz]e|my apologies|forgive me|let'?s make (?:up|peace)|i want to (?:repair|fix) (?:this|us|things)|i was wrong|i didn'?t mean (?:it|to hurt you))\b",
+            r"(?:对不起|抱歉|我错了|原谅我|我们和好吧|我来道歉|向你道歉|我不该那样说|我不是故意的)",
+        ),
+    ),
+)
+
+
+def normalize_dialogue_text(text: Any) -> str:
+    """Normalise and bound dialogue text before cue matching."""
+    if not isinstance(text, str):
+        raise ValueError("text must be a string")
+    if len(text) > MAX_DIALOGUE_ACT_CHARS:
+        raise ValueError(f"text must be at most {MAX_DIALOGUE_ACT_CHARS} characters")
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    normalized = normalized.replace("\u2019", "'").replace("\u2018", "'")
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def classify_dialogue_act(text: Any) -> Optional[DialogueAct]:
+    """Return the highest-priority explicit relationship act, or ``None``."""
+    normalized = normalize_dialogue_text(text)
+    if not normalized:
+        return None
+    for rule in DIALOGUE_ACT_RULES:
+        for pattern in rule.patterns:
+            matched = pattern.search(normalized)
+            if matched:
+                return DialogueAct(rule.act, rule.event_type, matched.group(0),
+                                   rule.priority)
+    return None
+
+
+def plan_dialogue_act(
+    text: Any,
+    state: Mapping[str, Any],
+    events: Iterable[Mapping[str, Any]],
+    *,
+    now: float,
+    source_turn: int,
+    conversation_id: Optional[str] = None,
+    **transition_options: Any,
+) -> Optional[Tuple[DialogueAct, Transition]]:
+    """Classify one utterance and plan its guarded transition.
+
+    Returns ``None`` when no explicit dialogue act matched; otherwise the act
+    and the ``Transition`` from the shared policy, including any skip reason.
+    """
+    act = classify_dialogue_act(text)
+    if act is None:
+        return None
+    transition = plan_transition(
+        act.event_type, state, events, now=now, source_turn=source_turn,
+        conversation_id=conversation_id, **transition_options,
+    )
+    return act, transition

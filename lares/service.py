@@ -219,6 +219,10 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
+from .relationship_acts import (
+    DIALOGUE_ACT_POLICY_VERSION,
+    classify_dialogue_act,
+)
 from .relationship_policy import plan_transition
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
@@ -9114,6 +9118,52 @@ class App:
             "multiplier": transition.multiplier, "state": state,
             "decision_id": decision_id or decision.decision_id,
         }
+
+    def apply_dialogue_act(
+        self,
+        character_id: str,
+        user_id: str,
+        text: str,
+        source_turn: int,
+        *,
+        conversation_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Classify an explicit dialogue act and apply its transition (#29)."""
+        self._require_character(character_id)
+        if isinstance(source_turn, bool) or not isinstance(source_turn, int) or source_turn < 0:
+            raise ApiError(400, "bad_request", "source_turn must be a non-negative integer")
+        if conversation_id is not None:
+            conversation = self._require_conversation(conversation_id)
+            if conversation["character_id"] != character_id or conversation.get("user_id") != user_id:
+                raise ApiError(400, "bad_request", "conversation does not belong to this relationship")
+        try:
+            act = classify_dialogue_act(text)
+        except ValueError as error:
+            raise ApiError(400, "bad_request", str(error))
+        stamp = self.now() if now is None else float(now)
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(), actor="system", action="relationship_dialogue_act",
+            subject=character_id,
+            inputs={"character_id": character_id, "user_id": user_id,
+                    "source_turn": source_turn, "conversation_id": conversation_id,
+                    "text": text},
+            policy_version=DIALOGUE_ACT_POLICY_VERSION, model_version=self.model_version,
+            scores={"priority": float(act.priority)} if act else {},
+            outcome=act.name if act else "no_dialogue_act",
+            trace_id=current_trace_id() or new_request_id(), created_at=stamp,
+        )
+        recorded = record_decision(self.repo, decision, session_id=conversation_id)
+        classification_id = recorded or decision.decision_id
+        if act is None:
+            return {"act": None, "applied": False, "reason": "no_dialogue_act",
+                    "type": None, "delta": {}, "multiplier": 0.0,
+                    "state": self.repo.get_relationship(character_id, user_id),
+                    "classification_decision_id": classification_id, "decision_id": None}
+        result = self.apply_relationship_event(character_id, user_id, act.event_type,
+                                               source_turn, conversation_id=conversation_id, now=stamp)
+        result.update(act=act.name, classification_decision_id=classification_id)
+        return result
 
     # -------------------------------------------------------------- proactivity
     def decide_proactive(
