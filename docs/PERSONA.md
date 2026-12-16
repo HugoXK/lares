@@ -155,3 +155,15 @@ outcome.
 ## 8. Drift-label calibration
 
 `lares.drift_calibration.calibration_report` joins operator labels (`drift`/`stable`, bool, or 0/1) to persisted alarm flags or a score threshold and reports the confusion matrix, precision, recall, F1, specificity, false-alarm/false-negative rates, accuracy, point-biserial correlation and per-class score distributions. Undefined rates and correlations are `None`, duplicate/malformed rows raise `CalibrationError`, and `best_threshold` selects the F1-maximizing cutoff with an optional recall floor without inventing a default when no cutoff qualifies.
+
+Operators can inspect the stored state, its decayed view, and the decoded recent
+event log with `GET /v1/relationships/{characterId}`.
+
+## 8. Pinned persona versions
+
+New conversations pin the current `persona_versions` row; chat, streaming and
+regenerate compile that spec and record `persona_version_id`, `spec_hash` and
+`rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
+the pin explicitly (optional `expected_persona_version_id` compare-and-set),
+emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
+current version as a no-op.
