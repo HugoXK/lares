@@ -2442,6 +2442,39 @@ When the resolved map is empty it refuses before claiming anything — exit 1,
 `no handlers registered; refusing to claim outbox events`, no row touched and
 no dead-letter movement — so it can never burn the queue into failures.
 
+## Media quarantine
+
+Media is served only after an explicit approval. `POST /v1/media` accepts
+`{content_base64, mime}`, refuses a MIME or size outside `MediaPolicy` before
+storing, writes the row as `quarantined`, and enqueues a `media_scan` job. The
+worker runs the scanner port and stores its verdict. `GET /v1/media/{id}`
+answers `409 media_not_ready` for anything that is not `approved`.
+
+- The shipped scanner is `DenyUnknownScanner`: every upload is quarantined for
+  a human. A provider exception, a malformed payload, or an `unknown` decision
+  also quarantines; no failure path approves.
+- `GET /v1/media/reviews` lists quarantined assets without their bytes;
+  `?state=rejected` lists the rejects. `POST /v1/media/reviews/{asset}` takes
+  `approved` or `rejected` and a note. The `reviewer` role (admins may act) and
+  the `media:review` key scope are required. A decision is claimed once, so two
+  overlapping reviews give one `200` and one `409`.
+- `LARES_MEDIA_MIME_TYPES`, `LARES_MEDIA_MAX_BYTES`, and
+  `LARES_MEDIA_RETENTION_DAYS` set the policy; `retention_until` is stamped at
+  upload. A retention sweep is a follow-up on #46.
+- Dedupe is per tenant: the same SHA-256 returns the existing asset inside one
+  tenant and creates a separate row for another. A cross-tenant read is `404`.
+- DSAR erase removes the uploader's assets and their review chain. The JSON
+  export does not carry binary payloads; the owner reads the chain instead.
+- Inspect one asset with `python3 -m lares audit media --asset <id>`; the output
+  lists the asset's tenant, state, uploader, digest, size, scan labels and
+  retention deadline, then upload, scan and review events in time order, each
+  with its `decision_id`, reviewer and note. `--json` carries the same without
+  the bytes, `--tenant` narrows the lookup, and an unknown asset exits `1`.
+  Each media event type is read on its own so unrelated traffic cannot push an
+  old chain out of view; `--limit N` (default 1000) bounds that read per type,
+  and a full page is reported (`truncated   yes`, `"truncated": true`) rather
+  than silently showing a shorter trail.
+
 ## Outbound webhooks
 
 Schema v14 (#53) adds `webhook_endpoints` and `webhook_deliveries` on SQLite

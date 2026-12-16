@@ -484,6 +484,14 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`
 - `--json`
 
+## lares audit media
+
+- `-h, --help`: show this help message and exit
+- `--asset`
+- `--tenant`: only resolve the asset in this tenant (default: any tenant)
+- `--limit`: events read per media type before the trail is truncated (default: 1000)
+- `--json`
+
 ## lares audit decisions
 
 - `-h, --help`: show this help message and exit

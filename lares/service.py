@@ -9923,6 +9923,7 @@ class App:
                 "tenant_id": tenant,
                 "decision": state,
                 "state": state,
+                "reviewer": str(current_principal().get("sub") or ""),
                 "note": note,
                 "decision_id": decision_id,
                 "review_id": review_id,
