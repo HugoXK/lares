@@ -203,6 +203,8 @@ from .persona import (
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    relationship_trace_attributes,
+    render_relationship_state,
     repair_spec,
     score_reply,
     validate_reply,
@@ -3788,10 +3790,12 @@ class App:
         return self._conversation_summary(self._require_conversation(conversation_id))
 
     def get_turn_trace(self, turn_id: str) -> Dict[str, Any]:
-        """Read one turn's local provenance, tenant-scoped.
+        """Read one turn's local provenance, tenant- and subject-scoped.
 
         ``turnId`` is the composite ``<conversation_id>:<turn>`` the service
-        has always used to identify a turn.
+        has always used to identify a turn. A trace can carry relationship
+        dimensions, so a member may read only a conversation its own subject
+        owns; admins and service tokens keep the wider read.
         """
 
         trace = self.repo.get_turn_trace(
@@ -3801,7 +3805,8 @@ class App:
             raise ApiError(404, "not_found", "turn trace not found")
         conversation_id = trace.get("conversation_id")
         if conversation_id:
-            self._require_conversation(str(conversation_id))
+            conversation = self._require_conversation(str(conversation_id))
+            self._admission_subject(conversation["user_id"])
         return trace
 
     def get_turn_retrieval(self, turn_id: str) -> Dict[str, Any]:
@@ -4520,6 +4525,7 @@ class App:
         # Safety support replies cost nothing, so a budget rejection must not
         # turn a self-harm message away. Everything else is gated before the
         # turn is persisted, so a 402 leaves no dangling user message.
+        relationship_trace: Dict[str, Any] = {}
         if verdict["action"] != "support":
             # Admission control runs after the safety verdict and before the
             # turn is persisted (#356): a principal that may not speak for this
@@ -4530,6 +4536,17 @@ class App:
                 conversation["user_id"], "chat", now, session_id=conversation["id"]
             )
             self._check_budget(conversation, character, now)
+            # #29: render the relationship state valid at this turn's clock
+            # into the prompt and the trace. Reading the decayed view writes
+            # nothing, so a refused or read-only turn cannot create a
+            # relationship row. A support turn is deliberately admitted
+            # without an owner check, so it must not read or attach another
+            # subject's relationship state.
+            relationship = self.repo.decayed_relationship(
+                character["id"], conversation["user_id"], now
+            )
+            spec.relationship_state = render_relationship_state(relationship)
+            relationship_trace = relationship_trace_attributes(relationship)
 
         history = self._history(conversation_id)
         # The self-harm reply outranks everything else, so that turn is not
@@ -4567,6 +4584,7 @@ class App:
             "user_id": user_id,
             "injection": injection,
             "canary": canary,
+            "relationship_trace": relationship_trace,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -4617,6 +4635,7 @@ class App:
             sample_rate=self.trace_sample_rate,
         )
         trace.set(context.get("persona_trace") or {})
+        trace.set(context.get("relationship_trace") or {})
         return trace
 
     def _count_trace_drop(self, reason: str) -> None:
@@ -5155,9 +5174,9 @@ class App:
                 "memories_used": [],
                 "critic": None,
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": context["turn"],
                 **self._no_claims(reply),
             }
@@ -5623,9 +5642,9 @@ class App:
                 "critic": None,
                 "memories_used": [],
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": turn,
                 **self._no_claims(reply),
             },
@@ -6523,6 +6542,10 @@ class App:
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
         conversation = self._require_conversation(conversation_id)
+        # Regenerating mints a turn and calls the model on the conversation's
+        # behalf, so the caller must first be admitted to its subject. This is
+        # before the persona/relationship reads and before any trace is started.
+        self._admission_subject(conversation["user_id"])
         character, spec, version = self._conversation_persona(conversation)
         persona_trace = self._persona_trace_attributes(version)
         # Regenerate takes its own turn, so it mints the same system-only
@@ -6530,6 +6553,11 @@ class App:
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        relationship = self.repo.decayed_relationship(
+            character["id"], conversation["user_id"], self.now()
+        )
+        spec.relationship_state = render_relationship_state(relationship)
+        relationship_trace = relationship_trace_attributes(relationship)
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -6586,6 +6614,7 @@ class App:
                 **persona_trace,
             }
         )
+        trace.set(relationship_trace)
         with capture_trace(trace):
             try:
                 candidates: List[Dict[str, Any]] = []

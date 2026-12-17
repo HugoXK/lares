@@ -183,3 +183,17 @@ regenerate compile that spec and record `persona_version_id`, `spec_hash` and
 the pin explicitly (optional `expected_persona_version_id` compare-and-set),
 emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
 current version as a no-op.
+
+## 9. Relationship posture
+
+Each chat turn reads the relationship state at the turn's clock through the
+deterministic decay view, without writing a row. The state maps to a short,
+non-numeric posture (`new`, `familiar`, `steady`, `close`, `guarded`, `tense`)
+and a behavioural instruction rendered at the `relationship` prompt section.
+Stored floats are never shown to the model. The same posture and rounded
+dimension values are attached to the `chat.turn` trace
+(`relationship_mode`, `relationship_trust`, `relationship_intimacy`,
+`relationship_tension`), and the replay record carries the rendered
+instruction so replay reproduces the prompt after live state changes.
+Regeneration refreshes the posture before the model call. Refused turns write
+no relationship state.
