@@ -120,6 +120,16 @@ def _run_arm(
         raise RuntimeError(f"no reply for conversation {conversation_id}")
     style = score_style(reply, target) if reply else None
     exemplars = _exemplar_decision(app.repo, conversation_id, character_id)
+    opted_in = character_id in tuple(
+        getattr(app, "voice_exemplar_characters", ()) or ()
+    ) and int(getattr(app, "voice_exemplar_max_tokens", 0) or 0) > 0
+    if exemplars is None:
+        # The baseline arm is prompt-only by construction and honestly spent 0
+        # tokens. An opted-in arm with no decision row is a missing measurement,
+        # not a measured zero: report it unknown instead of fabricating 0.
+        exemplar_tokens = 0 if not opted_in else None
+    else:
+        exemplar_tokens = int(exemplars.get("selected_tokens") or 0)
     return {
         "conversation_id": conversation_id,
         "reply": reply,
@@ -127,21 +137,30 @@ def _run_arm(
         "style_similarity": None if style is None else style["similarity"],
         "style_mismatches": [] if style is None else style["mismatches"],
         "canon_violations": _violation_ids(blocked) or canon_violations(reply, rules),
-        "exemplar_tokens": int(exemplars.get("selected_tokens") or 0),
+        "exemplar_tokens": exemplar_tokens,
         **_conversation_usage(app.repo, conversation_id),
     }
 
 
-def _exemplar_decision(repository: Any, conversation_id: str, character_id: str) -> Dict[str, Any]:
-    """Scores of this turn's audited ``voice_exemplars`` decision, if any."""
+def _exemplar_decision(
+    repository: Any, conversation_id: str, character_id: str
+) -> Optional[Dict[str, Any]]:
+    """Scores of this turn's audited ``voice_exemplars`` decision, if any.
+
+    The scan is scoped by subject in the repository query so later decisions
+    cannot push this turn's row out of the window; a missing row is ``None``.
+    """
 
     for event in repository.list_events(
-        session_id=conversation_id, event_type=DECISION_EVENT_TYPE, limit=50
+        session_id=conversation_id,
+        event_type=DECISION_EVENT_TYPE,
+        subject=character_id,
+        limit=5000,
     ):
         payload = event.get("payload") or {}
-        if payload.get("action") == "voice_exemplars" and str(payload.get("subject") or "") == character_id:
+        if payload.get("action") == "voice_exemplars":
             return dict(payload.get("scores") or {})
-    return {}
+    return None
 
 
 def _conversation_usage(repository: Any, conversation_id: str) -> Dict[str, Any]:
@@ -161,9 +180,8 @@ def _totals(results: Sequence[Mapping[str, Any]], arm: str) -> Dict[str, Any]:
     rows = [entry[arm] for entry in results]
     totals: Dict[str, Any] = {
         "canon_violations": sum(len(row["canon_violations"]) for row in rows),
-        "exemplar_tokens": sum(row["exemplar_tokens"] for row in rows),
     }
-    for key in ("style_similarity",) + USAGE_KEYS:
+    for key in ("style_similarity", "exemplar_tokens") + USAGE_KEYS:
         values = [row[key] for row in rows]
         # One unknown makes the total unknown: a zero where the ledger had nothing would read as a measurement.
         totals[key] = (
@@ -199,8 +217,10 @@ def _record_run(app: Any, character_id: str, report: Mapping[str, Any], now: Opt
 
 def _outcome(deltas: Mapping[str, Any]) -> str:
     canon, style = deltas.get("canon_violations"), deltas.get("style_similarity")
-    if canon:
+    if canon is not None and canon > 0:
         return "canon_regression"
+    if canon is not None and canon < 0:
+        return "canon_improved"
     if style is None:
         return "measured"
     return "style_improved" if style > 0 else "style_unchanged" if style == 0 else "style_regressed"

@@ -2,14 +2,21 @@
 
 import unittest
 from typing import Any, Dict, Iterator
+from unittest import mock
 
 from lares.app import App
-from lares.decision import DECISION_EVENT_TYPE
+from lares.decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from lares.errors import ApiError
 from lares.llm import DeterministicGateway
 from lares.repository import STYLE_FEATURES, InMemoryRepository, compute_style_vector
 from lares.usage import ObservedGateway, PriceBook, UsageRecorder
-from lares.voice_ab import ARM_BASELINE, ARM_EXEMPLARS, run_voice_ab, score_style
+from lares.voice_ab import (
+    ARM_BASELINE,
+    ARM_EXEMPLARS,
+    _exemplar_decision,
+    run_voice_ab,
+    score_style,
+)
 
 NOW = 1_700_000_000.0
 CARD = {"name": "Aurelia", "system_prompt": "You are Aurelia, a dry-witted archivist."}
@@ -152,6 +159,46 @@ class VoiceAbTests(unittest.TestCase):
         self.assertEqual((runs[0]["subject"], runs[0]["outcome"], runs[0]["decision_id"]),
                          (character_id, "style_improved", report["decision_id"]))
         self.assertIn("style_similarity", runs[0]["scores"])
+
+    def test_a_canon_improvement_is_not_a_regression(self):
+        repo, character_id = _bank()
+        baseline, augmented, _ = _arms(repo, character_id,
+                                       baseline_text=OUT_OF_CHARACTER, augmented_text=IN_VOICE)
+        report = _run(character_id, baseline, augmented, canon=CANON)
+        self.assertEqual(report["deltas"]["canon_violations"], -1)
+        runs = [event["payload"] for event in repo.list_events(event_type=DECISION_EVENT_TYPE, limit=100)
+                if (event.get("payload") or {}).get("action") == "voice_ab"]
+        self.assertEqual(runs[0]["outcome"], "canon_improved")
+
+    def test_an_exemplar_decision_survives_many_newer_events(self):
+        repo, character_id = _bank()
+        record_decision(repo, DecisionRecord.build(
+            tenant_id="default", actor="system", action="voice_exemplars",
+            subject=character_id, inputs={"character_id": character_id},
+            policy_version="p1", model_version="m1",
+            scores={"selected_tokens": 58.0}, outcome="selected",
+            trace_id="tr_1",
+        ), session_id="conv_test")
+        for index in range(60):
+            record_decision(repo, DecisionRecord.build(
+                tenant_id="default", actor="system", action="memory_write",
+                subject="chr_other", inputs={"index": index},
+                policy_version="p1", model_version="m1",
+                scores={"count": 1.0}, outcome="written",
+                trace_id="tr_%d" % index,
+            ), session_id="conv_test")
+        scores = _exemplar_decision(repo, "conv_test", character_id)
+        self.assertEqual(scores, {"selected_tokens": 58.0})
+
+    def test_a_missing_exemplar_decision_is_unknown_not_zero(self):
+        repo, character_id = _bank()
+        baseline, augmented, _ = _arms(repo, character_id, baseline_text=FLAT,
+                                       augmented_text=IN_VOICE, ledger=False)
+        with mock.patch("lares.service.record_decision", return_value=None):
+            report = _run(character_id, baseline, augmented)
+        self.assertEqual(report["cases"][0][ARM_BASELINE]["exemplar_tokens"], 0)
+        self.assertIsNone(report["cases"][0][ARM_EXEMPLARS]["exemplar_tokens"])
+        self.assertIsNone(report["deltas"]["exemplar_tokens"])
 
     def test_unusable_inputs_are_refused(self):
         repo, character_id = _bank()
