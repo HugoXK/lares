@@ -2431,7 +2431,15 @@ the same care as the token store.
 `trust`, `intimacy`, `tension`, and legacy affinity fields plus a deterministic
 `decayed` view computed at the server clock `as_of` and the newest decoded
 events (`events_total` counts the full log, `limit` defaults to 20 and is bounded
-to 0–200).
+to 0–200). The same read model is available to operators offline:
+
+```sh
+lares relationships show --character <id> [--user keeper] [--limit 20]
+lares relationships show --character <id> --now 1700000000 --json
+```
+
+`--tenant` verifies that the character belongs to the named tenant. The CLI
+reads without writing a relationship row; `--json` emits the exact API payload.
 
 ## Data subject requests (DSAR)
 

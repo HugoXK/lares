@@ -217,7 +217,7 @@ from .persona import (
 )
 from .pii import detect as detect_pii
 from .planner import plan as plan_proactive
-from .proactive import Candidate, relationship_utility
+from .proactive import Candidate, relationship_threshold, relationship_utility
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
 from .promptguard import (
@@ -9636,6 +9636,11 @@ class App:
             for candidate in candidates:
                 candidate.trust = relationship["trust"]
                 candidate.tension = relationship["tension"]
+        threshold = relationship_threshold(
+            threshold,
+            trust=relationship["trust"] if relationship else 0.0,
+            tension=relationship["tension"] if relationship else 0.0,
+        )
 
         # The base policy already drops opt-outs, mute/snooze, quiet hours and
         # an explicit sent_today. Restraint is the second gate: it reads the
@@ -9769,6 +9774,7 @@ class App:
                     "relationship_tension": relationship["tension"] if relationship else 0.0,
                 }
             )
+        result["threshold"] = threshold
         if relationship is not None:
             result["relationship"] = relationship
 

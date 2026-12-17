@@ -179,10 +179,11 @@ id into weighted spans without clocks or process state, so a conversation
 keeps its arm across restarts. `assignment_record` returns the exposure fields
 (`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
-`ExperimentError`.
+`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation).
 
-Operators can inspect the stored state, its decayed view, and the decoded recent
-event log with `GET /v1/relationships/{characterId}`.
+Operators can inspect the stored state, its decayed view, and the decoded
+recent event log with `GET /v1/relationships/{characterId}` or
+`lares relationships show --character <id> --user <id>`.
 
 ## Relationship transitions
 
@@ -234,3 +235,7 @@ candidate/selected/dropped/rejected counts and the token budget — readable
 with `lares audit decisions --action world_knowledge --json`. Replay restores
 the turn's own snapshot from the record's `params.world_facts` instead of
 re-reading today's world, so a retcon cannot rewrite an old prompt.
+
+## Persona spec schema upcasters
+
+Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.

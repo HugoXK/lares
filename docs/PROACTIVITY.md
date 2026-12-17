@@ -44,6 +44,13 @@ contribution; selected candidate rows also carry the applied `trust` and
 `tension` values. Neutral state adds zero, so existing callers keep their
 scores.
 
+The same pair posture derives its effective utility floor:
+`effective_threshold = base_threshold - 0.05 * trust + 0.15 * tension`, with
+both dimensions clamped to `[0, 1]`. A trusted pair is therefore reachable up
+to `0.05` earlier while a tense pair needs up to `0.15` more utility before it
+is interrupted. Neutral state leaves the base threshold unchanged, and the
+effective value is returned as `threshold` on the response and span.
+
 ## 4. Constraints
 
 A candidate is only eligible when **all** hold:

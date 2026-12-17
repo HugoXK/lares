@@ -632,6 +632,20 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares relationships
+
+- `-h, --help`: show this help message and exit
+
+## lares relationships show
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--limit`: recent events to show (0-200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--tenant`
+- `--json`
+
 ## lares voice
 
 - `-h, --help`: show this help message and exit
