@@ -56,6 +56,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
 | POST | `/v1/conversations/:id/persona` | switch persona version (compare-and-set, audited) |
+| POST | `/v1/characters/:id/persona/upgrade` | preview or apply a bulk persona upgrade with a signed token |
 | PATCH | `/v1/memories/:id` | correct a relic (supersede) |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |

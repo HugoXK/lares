@@ -189,6 +189,17 @@ recent event log with `GET /v1/relationships/{characterId}` or
 
 `App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
 
+## Relationship reset
+
+User correction requires explicit confirmation: `App.reset_relationship(...)`
+demands `confirm="RESET"`, a reason, and actor, scoped to the caller's tenant.
+All adapters lock the row, clear the dimensions and legacy affinity fields in
+one transaction, and append a `reset` event negating the prior state so replay
+returns to neutral. The reset state, reset event and `relationship_reset`
+decision (visible via `lares audit decisions`) share that locked transaction:
+if the audit append fails the whole reset is rolled back and the request fails
+`503 audit_unavailable`.
+
 ## 8. Pinned persona versions
 
 New conversations pin the current `persona_versions` row; chat, streaming and
@@ -196,7 +207,10 @@ regenerate compile that spec and record `persona_version_id`, `spec_hash` and
 `rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
 the pin explicitly (optional `expected_persona_version_id` compare-and-set),
 emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
-current version as a no-op.
+current version as a no-op. `POST /v1/characters/:id/persona/upgrade` previews
+a bulk switch over every mismatched pin with a signed token; apply re-checks
+all pins atomically (409 `preview_stale`, no partial writes) and audits
+`decision.recorded` plus one `conversation.persona.upgraded` per conversation.
 
 ## 9. Relationship posture
 
@@ -226,6 +240,34 @@ version is
 `1.0.0`, callers may still pass an explicit `semver` to
 `save_persona_version`, and rollback versions follow the same policy.
 
+## World knowledge a character may know (P27b, #30)
+
+World facts carry a `visibility` (`public`/`faction`/`private`/`secret`) and a
+`valid_from`/`valid_to` window; `character_knowledge` holds the per-character
+`knows` edge. Every generation surface compiles its spec through
+`App._conversation_persona`. Only an accepted chat or regenerate turn attaches
+facts (after validation, screening/admission/adult and budget checks; support
+and injection-refusal turns attach none), and it attaches **only** the facts
+`world_facts_for(character_id, as_of)` returns and re-checks each with
+`can_know` at the injection boundary, so a wrong adapter cannot cross the
+knowledge line; a fact the character may not know is never rendered. The
+lookup is intentionally tenant-wide (there is no conversation-to-world link),
+so all worlds in a tenant share one world namespace. The block is labelled
+untrusted data (`kind="world_fact"`), capped at
+`LARES_WORLD_FACT_MAX_TOKENS` (default `512`, `0` = off) counting the shared
+block header once, and rides inside the system message so a provider's prompt
+cache keeps the prefix. A turn with candidate facts writes one
+`world_knowledge` decision — input hash binding a digest of candidate ids and
+SHA-256 text hashes (never the text itself), policy/model version,
+candidate/selected/dropped/rejected counts and the token budget — readable
+with `lares audit decisions --action world_knowledge --json`. Replay restores
+the turn's own snapshot from the record's `params.world_facts` instead of
+re-reading today's world, so a retcon cannot rewrite an old prompt.
+
 ## Persona spec schema upcasters
 
 Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
+
+## 10. Drift-label calibration
+
+`lares.drift_calibration.calibration_report` joins operator labels (`drift`/`stable`, bool, or 0/1) to persisted alarm flags or a score threshold and reports the confusion matrix, precision, recall, F1, specificity, false-alarm/false-negative rates, accuracy, point-biserial correlation and per-class score distributions. Undefined rates and correlations are `None`, duplicate/malformed rows raise `CalibrationError`, and `best_threshold` selects the F1-maximizing cutoff (ties prefer higher recall, then higher threshold) with an optional recall floor without inventing a default when no cutoff qualifies.

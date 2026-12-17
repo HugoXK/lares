@@ -53,6 +53,7 @@ from .repository import (
     _outbox_list_tenant,
     _outbox_since,
     _outbox_tenant,
+    _PersonaBulkConflict,
     _proactive_ledger_record,
     _relationship_record,
     _usage_bucket,
@@ -1334,6 +1335,26 @@ class PostgresRepository(SqliteRepository):
             (target, conversation_id, str(tenant_id or "default"), expected),
         ) > 0
 
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        try:
+            with self.transaction():
+                for conversation_id in sorted(expected):
+                    if not self._execute_count(
+                        "UPDATE conversations SET persona_version_id = ? "
+                        "WHERE id = ? AND tenant_id = ? AND character_id = ? "
+                        "AND persona_version_id IS NOT DISTINCT FROM ?",
+                        (target, str(conversation_id),
+                         str(tenant_id or "default"), character_id,
+                         expected[conversation_id]),
+                    ):
+                        raise _PersonaBulkConflict(str(conversation_id))
+        except _PersonaBulkConflict:
+            return False
+        return True
+
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         pin = self._resolve_conversation_pin(conversation)
         self._upsert(
@@ -1633,6 +1654,22 @@ class PostgresRepository(SqliteRepository):
             "SELECT pg_advisory_xact_lock(hashtext(?))",
             (f"relationship:{character_id}\x1f{user_id}",),
         )
+
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        # #29/#664: DSAR hard_delete_user_data holds _lock_subject(user_id)
+        # before deleting relationship_events and relationships. Without the
+        # same advisory lock here, an erase that ran between the row lock and
+        # commit could miss the reset event and leave it orphaned after the
+        # relationship row was deleted.
+        self._lock_subject(user_id)
+        row = self._fetchone(
+            "SELECT character_id FROM relationships "
+            "WHERE character_id = ? AND user_id = ? FOR UPDATE",
+            (character_id, user_id),
+        )
+        return self.get_relationship(character_id, user_id) if row else None
 
     # ------------------------------------------------------------------- state
     def save_state(self, state: Any) -> None:

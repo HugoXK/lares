@@ -84,7 +84,10 @@ def plan_transition(
     ordered = sorted((dict(event) for event in events),
                      key=lambda event: (_at(event), str(event.get("id") or "")))
     for prior in ordered:
-        if (int(prior.get("source_turn", -1)) == source_turn
+        # A reset event uses the sentinel source_turn=0/conversation_id=None
+        # for replay bookkeeping; it must not shadow a real turn-zero event.
+        if (prior.get("type") != "reset"
+                and int(prior.get("source_turn", -1)) == source_turn
                 and prior.get("conversation_id") == conversation_id):
             return Transition(event_type, {}, False, "duplicate", 0.0)
     if event_type == "repair":
