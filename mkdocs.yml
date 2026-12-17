@@ -41,6 +41,7 @@ nav:
   - API: API.md
   - Architecture: ARCHITECTURE.md
   - CompanionBench: COMPANIONBENCH.md
+  - Compliance: COMPLIANCE.md
   - Design: DESIGN.md
   - MCP: MCP.md
   - Memory: MEMORY.md
@@ -49,6 +50,7 @@ nav:
   - Proactivity: PROACTIVITY.md
   - Roadmap: ROADMAP.md
   - Safety: SAFETY.md
+  - SLO: SLO.md
   - SDK: SDK.md
   - Reference:
       - API reference: reference/API.md

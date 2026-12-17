@@ -126,6 +126,37 @@ class InProcessContractTests(unittest.TestCase):
             {"type": "noop", "payload": {}, "tenant_id": "default"}
         )
         replay_job_id = str(replay_job["id"])
+        persona_version_id = self.app.repo.list_persona_versions(
+            character_id
+        )[-1]["id"]
+        approval = self.app.repo.save_memory_approval(
+            {
+                "tenant_id": "default",
+                "character_id": character_id,
+                "tool": "write",
+                "payload": {
+                    "character_id": character_id,
+                    "conversation_id": conversation_id,
+                    "source_turn": 1,
+                    "kind": "fact",
+                    "text": "tea",
+                },
+            }
+        )
+        world = self.app.repo.save_world(
+            {"id": "wld_sdk", "tenant_id": "default", "name": "Ashfall"}
+        )
+        self.app.repo.save_world_fact(
+            {
+                "id": "wfact_sdk",
+                "world_id": world["id"],
+                "fact": "The river is frozen.",
+                "visibility": "public",
+                "valid_from": 0.0,
+                "valid_to": None,
+            },
+            tenant_id="default",
+        )
         return {
             "get_health": lambda: c.get_health(),
             "get_ready": lambda: c.get_ready(),
@@ -170,6 +201,18 @@ class InProcessContractTests(unittest.TestCase):
                     conversation_id=conversation_id
                 )
             ),
+            "post_characters_by_character_id_persona_upgrade": (
+                lambda: c.post_characters_by_character_id_persona_upgrade(
+                    character_id=character_id,
+                    body={"persona_version_id": persona_version_id},
+                )
+            ),
+            "post_conversations_by_conversation_id_persona": (
+                lambda: c.post_conversations_by_conversation_id_persona(
+                    conversation_id=conversation_id,
+                    body={"persona_version_id": persona_version_id},
+                )
+            ),
             "post_conversations_by_conversation_id_branch": (
                 lambda: c.post_conversations_by_conversation_id_branch(
                     conversation_id=conversation_id
@@ -200,6 +243,9 @@ class InProcessContractTests(unittest.TestCase):
             ),
             "get_proactive": lambda: c.get_proactive(character_id=character_id),
             "get_events": lambda: c.get_events(),
+            "get_worlds_by_world_id_facts": lambda: c.get_worlds_by_world_id_facts(
+                world_id=world["id"]
+            ),
             "post_billing_subscribe": lambda: c.post_billing_subscribe(
                 body={"user_id": "keeper", "plan": "plus"}
             ),
@@ -239,6 +285,21 @@ class InProcessContractTests(unittest.TestCase):
             ),
             "post_retrieve": lambda: c.post_retrieve(
                 body={"character_id": character_id, "query": "tea"}
+            ),
+            "post_tools_memory_search": lambda: c.post_tools_memory_search(
+                body={"character_id": character_id, "query": "tea"}
+            ),
+            "post_tools_memory_write": lambda: c.post_tools_memory_write(
+                body={"character_id": character_id, "kind": "fact", "text": "tea"}
+            ),
+            "post_tools_approvals_by_id": lambda: c.post_tools_approvals_by_id(
+                id=approval["id"], body={"status": "denied"}
+            ),
+            "post_tools_memory_correct": lambda: c.post_tools_memory_correct(
+                body={"memory_id": memory_id, "text": "I prefer oolong tea."}
+            ),
+            "post_tools_memory_forget": lambda: c.post_tools_memory_forget(
+                body={"memory_id": memory_id}
             ),
             "post_safety_screen": lambda: c.post_safety_screen(
                 body={"text": "hello there"}
@@ -293,6 +354,17 @@ class InProcessContractTests(unittest.TestCase):
                     name="webhooks.delivery", body={"enabled": True}
                 )
             ),
+            "post_media": self._media_upload_call(),
+            "get_media_reviews": lambda: c.get_media_reviews(),
+            "post_media_reviews_by_asset_id": (
+                lambda: c.post_media_reviews_by_asset_id(
+                    asset_id=self._media_id,
+                    body={"decision": "approved", "note": "contract"},
+                )
+            ),
+            "get_media_by_asset_id": (
+                lambda: c.get_media_by_asset_id(asset_id=self._media_id)
+            ),
             "get_admin_audit": lambda: c.get_admin_audit(since=0, until=2e9),
             "post_admin_jobs_by_job_id_replay": (
                 lambda: c.post_admin_jobs_by_job_id_replay(
@@ -300,6 +372,19 @@ class InProcessContractTests(unittest.TestCase):
                 )
             ),
         }
+
+    def _media_upload_call(self):
+        def call():
+            payload = self.client.post_media(
+                body={
+                    "content_base64": "cHJldGVuZC1qeXBlZw==",
+                    "mime": "image/jpeg",
+                }
+            )
+            self._media_id = payload["asset_id"]
+            return payload
+
+        return call
 
     def _fresh_memory(self, text: str) -> str:
         payload = self.client.post_characters_by_character_id_memories(

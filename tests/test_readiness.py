@@ -47,11 +47,41 @@ class ReadinessCheckTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "single-writer")
         self.assertEqual(
             set(payload["checks"]),
-            {"repository", "keyring", "cipher", "extraction", "outbox", "mode"},
+            {
+                "repository",
+                "keyring",
+                "cipher",
+                "extraction",
+                "outbox",
+                "mode",
+                "model",
+            },
         )
         self.assertEqual(payload["checks"]["repository"], {"status": "ok"})
         self.assertFalse(payload["checks"]["keyring"]["configured"])
         self.assertEqual(payload["checks"]["cipher"]["selected"], "dev")
+        self.assertEqual(payload["checks"]["model"]["status"], "ok")
+
+    def test_a_required_provider_that_resolved_to_the_demo_is_not_ready(self):
+        app = App(model_required=True)
+        status, payload = ready(app)
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["status"], "not_ready")
+        self.assertEqual(payload["checks"]["model"]["status"], "not_ready")
+        self.assertIn("no model provider", payload["checks"]["model"]["detail"])
+
+    def test_a_required_provider_with_a_real_gateway_is_ready(self):
+        from lares.llm import OpenAICompatibleGateway
+
+        app = App(
+            model_required=True,
+            gateway=OpenAICompatibleGateway(
+                "https://provider.test/v1", "key", "model"
+            ),
+        )
+        status, payload = ready(app)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["checks"]["model"]["status"], "ok")
 
     def test_a_configured_but_missing_key_directory_is_degraded_with_data(self):
         missing = os.path.join(tempfile.mkdtemp(), "not-here")

@@ -192,14 +192,16 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(dropped, {"history:0000"})
         self.assertIn("history:0003", kept)
 
-    def test_a_long_recent_turn_can_lose_to_a_short_older_one(self):
-        """The auction is price-aware, so "oldest first" is a preference.
+    def test_the_newest_turn_is_never_auctioned_away(self):
+        """The immediate context is pinned; older turns still trade on price.
 
-        A 3-token turn from ten turns ago can outbid a 103-token assistant answer
-        from one turn ago, because the ratio is utility per charged token. That
-        is the documented trade - the band is not a strict suffix - and this test
-        pins it so the changelog and the docstring cannot drift back into
-        promising a guarantee the arithmetic does not make.
+        A 400-character assistant turn from one turn ago costs more than the
+        whole band, so the old arithmetic dropped it and kept a 4-character turn
+        from ten turns ago. A continuation cannot survive that shape: the re-ask
+        would say "continue where you stopped" without the text, so the model
+        restarts and the caller gets ``partial + a whole new answer`` (CR at
+        a82b17dd). The newest turn is pinned the way ``fit_history`` always kept
+        it, and the turn reports ``over_budget`` instead of silently losing it.
         """
 
         history = [("user", "a" * 4), ("assistant", "b" * 400)]
@@ -207,8 +209,8 @@ class PlanTests(unittest.TestCase):
             sections_from_turn(system_text="s", history=history, user_text="u"), 105
         )
         rows = {row["name"]: row for row in allocation.sections}
-        self.assertFalse(rows["history:0000"]["dropped"])
-        self.assertTrue(rows["history:0001"]["dropped"])
+        self.assertFalse(rows["history:0001"]["dropped"])
+        self.assertTrue(rows["history:0000"]["dropped"])
 
     def test_a_newer_turn_outranks_an_older_one(self):
         history = [("user", "a" * 64), ("user", "b" * 64), ("user", "c" * 64)]
