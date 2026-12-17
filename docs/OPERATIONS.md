@@ -967,11 +967,18 @@ lares audit pii --surface logs --input /var/log/lares.jsonl --since 2026-12-01
 
 # Scan stored turn traces (span attributes and prompt previews).
 lares audit pii --surface traces --since 2026-12-01 --json
+
+# Re-measure the committed corpora: recall per class and false-positive rate.
+lares audit pii --corpus
 ```
 
 The scanner never prints the matched value or the field that contained it, only
 the class and a count, so an audit run does not become a new place PII is
-printed.
+printed. The committed corpora are
+`tests/fixtures/pii_positive.jsonl` (per-class recall) and
+`tests/fixtures/pii_benign.jsonl` (order numbers, fictional 555 numbers,
+timestamps, ISO dates, and near-miss checksums); `--corpus` fails below 95%
+recall for any class or at 2% false positives or above.
 
 Detection is regular-expression and checksum work only: no model call, no
 network, and no new dependency. It is layered detection, not a guarantee.
@@ -1876,6 +1883,90 @@ asserts by running two characters through retrieve. The scene's
 `conversation_id` is the shared transcript, so the existing conversation export
 still carries it and the DSAR erase drops scenes and cast rows with the
 conversation.
+
+## Tamper-evident audit ledger
+
+`audit_ledger` (schema v24) is an append-only hash chain over security-relevant
+events. It is not a second event log: the events and moderation rows remain the
+records operators query, and the ledger is the evidence that a record was not
+deleted or edited afterwards.
+
+A row is `(seq, tenant_id, event_type, actor, payload_json, prev_hash, hash,
+created_at)`. `seq` is global and adapter-native, while each tenant has its own
+chain: `prev_hash` is that tenant's previous `hash`, or `GENESIS` for its first
+row. The hash binds `prev_hash` and the canonical JSON of the other fields, so
+changing a payload, actor, or timestamp changes the hash and every later hash
+that follows it.
+
+Three existing security paths are chained:
+
+| event_type | Source | Actor | Payload |
+| --- | --- | --- | --- |
+| `auth.failure` | a `401` from `_authenticate` | `anonymous` | `code` only |
+| `moderation.decision` | every `append_moderation` caller: report, block, output screening, self-harm support | the report's `reporter_id` (identifier-shaped, otherwise a `sha256:` digest) | `moderation_id`, `action`, `content_type`, `content_id`, `labels` |
+| `billing.webhook` | the stored `billing.webhook` event | the provider, e.g. `stripe` | `record_id`, provider `event_id`, type, `duplicate` |
+
+The projections are allowlists. Message text, request bodies, headers, tokens,
+and the free-text moderation `reason` never enter the ledger. An authentication
+failure has no verified tenant, so it is chained under the explicit
+`unauthenticated` sentinel rather than guessed from the rejected token.
+
+Every projected string is identifier-shaped or a digest. Identifier-shaped means
+one run of `[A-Za-z0-9._:+-]` starting with a letter or digit: digests, UUIDs,
+timestamps, opaque ids and already-tokenized `sha256:<hex>` values pass unchanged.
+Anything else -- caller `reporter_id` prose or a display name, an email address
+or URL in a `label`, free-text `content_id`, a provider field containing spaces
+-- is stored as `sha256:<hex>` of its UTF-8 text. The raw value stays in the
+erasable `moderation_logs` row (or webhook event) and only the id or digest
+reaches the immortal ledger; an already-hashed token is never hashed twice.
+The repository rejects a non-identifier `actor` as a second line of defence, so
+no caller can write prose into that column by bypassing the projection.
+
+Moderation and block writes commit together with their ledger row, as do a
+payment webhook's subscription/transaction state, its `billing.webhook` event
+and the ledger row, and a traced event's event, outbox pointer and ledger row.
+Either both halves land or neither does: SQLite and Postgres reuse the caller's
+transaction for the audit append, and the in-memory adapter snapshots the same
+collections. The `401` path is the exception by design: the request is already
+refused, so a broken ledger is logged at error level and the denial is still
+returned.
+
+The `401` path also has an accepted cost: every failed authentication appends
+one `auth.failure` row to the shared `unauthenticated` chain, with no sampling
+or in-process rate limit. An unauthenticated attacker can therefore grow that
+chain and contend for the global `seq`; operators should rate-limit `401`
+responses at the gateway. Dropping rows would lose evidence of a probe, so
+sampling or partitioning the unauthenticated chain is a follow-up on #47.
+
+```bash
+# Verify the whole chain, or a range. Exit 0 is clean, 1 is broken, 2 is usage.
+lares audit verify
+lares audit verify --from 1200 --to 1300 --json
+
+# Write JSONL rows plus `<path>.manifest.json`; both are 0600.
+lares audit export --out /secure/audit-2026-12-08.jsonl
+lares audit export --from 1200 --to 1300 --out /secure/audit-range.jsonl --json
+```
+
+`verify` reports the first divergence as `seq`, `reason`, and detail. The
+reasons are ordered and precise: `gap` (a sequence number is missing), `orphan`
+(the row's `prev_hash` does not name the previous row in its tenant chain), and
+`hash_mismatch` (the stored row no longer hashes to its `hash`). A range that
+starts at `--from > 1` is anchored by its first row; a whole-chain check starts
+at `GENESIS`.
+
+`export` re-reads the file it wrote and verifies that copy before printing
+success. A bundle that does not verify is removed, including its manifest. The
+manifest (`first_seq`, `last_seq`, `last_hash`, `count`, `generated_at`) lets an
+auditor re-verify a mid-chain range from the files alone, without the service or
+its database.
+
+Retention never prunes the ledger: `prune_events` is pinned by a test to leave
+it untouched. The DSAR inventory records `audit_ledger` as a reasoned erase and
+export exemption (append-only evidence carrying ids and hashes, not subject
+text). Signed daily anchors, external object-store copies, monthly
+partitioning, and the nightly verification job are follow-ups on #47, not part
+of this slice.
 
 ## Evidence bundles
 

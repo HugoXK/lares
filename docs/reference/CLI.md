@@ -460,6 +460,9 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--input`: JSONL log file for --surface logs (default: standard input); logs only
 - `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds); records without ts/created_at are skipped
 - `--limit`: maximum turn traces to scan (default: 1000); traces only
+- `--corpus`: print per-class recall and false-positive rate on the fixtures
+- `--positive`
+- `--benign`
 - `--json`
 
 ## lares audit retrieval
