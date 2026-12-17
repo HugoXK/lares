@@ -20,6 +20,7 @@ from lares.cli import main
 from lares.memory import Memory
 from lares.memorybench import (
     ABSTAIN_SCORE_FLOOR,
+    CI_LEVEL,
     DEFAULT_K,
     DEFAULT_MIN_RECALL,
     MODEL,
@@ -28,6 +29,7 @@ from lares.memorybench import (
     evaluate,
     format_memory,
     run_memory_suite,
+    wilson_interval,
 )
 
 
@@ -448,9 +450,13 @@ class MemoryAbstentionTrapTests(unittest.TestCase):
         report = run_memory_suite()
         self.assertEqual(report["categories"]["abstention"]["n"], 20)
         self.assertEqual(report["categories"]["abstention"]["accuracy"], 1.0)
+        lines = format_memory(report).splitlines()
+        self.assertIn(
+            "recall@5 1.000 (n=38) / abstention 1.000 (n=20), 58 checks, 0 failed", lines
+        )
         self.assertEqual(
-            format_memory(report).splitlines()[-1],
-            "recall@5 1.000 (n=38) / abstention 1.000 (n=20), 58 checks, 0 failed",
+            lines[-1],
+            "95% CI (wilson): recall@5 [0.908, 1.000] / abstention [0.839, 1.000]",
         )
 
     def test_every_abstention_case_carries_a_unique_id_in_json(self):
@@ -586,6 +592,57 @@ class MemoryHoldoutTests(unittest.TestCase):
                 ["bench", "--suite", "memory", "--holdout", fraction, "--seed", "7"])
             self.assertEqual(code, 2, fraction)
             self.assertIn("--holdout must be a number between 0 and 1", err)
+
+
+class MemoryIntervalTests(unittest.TestCase):
+    """P21b (#24): a category's point estimate never stands alone.
+
+    58 cases cannot support a two-point regression claim on their own, so every
+    category publishes the Wilson interval beside the number it reports.
+    """
+
+    def test_a_perfect_score_is_not_certainty(self):
+        perfect, empty = wilson_interval(20, 20), wilson_interval(0, 20)
+        self.assertLess(perfect["low"], 1.0)
+        self.assertEqual((perfect["high"], empty["low"]), (1.0, 0.0))
+        self.assertGreater(empty["high"], 0.0)
+
+    def test_the_interval_brackets_the_estimate_and_stays_in_the_unit_range(self):
+        for successes, n in ((19, 20), (10, 20), (38, 38), (7, 38), (1, 58)):
+            interval = wilson_interval(successes, n)
+            self.assertLessEqual(interval["low"], successes / n, (successes, n))
+            self.assertGreaterEqual(interval["high"], successes / n, (successes, n))
+            self.assertGreaterEqual(interval["low"], 0.0)
+            self.assertLessEqual(interval["high"], 1.0)
+            self.assertEqual((interval["level"], interval["method"]), (CI_LEVEL, "wilson"))
+
+    def test_more_cases_and_a_lower_level_narrow_the_interval(self):
+        small, large = wilson_interval(20, 20), wilson_interval(200, 200)
+        self.assertGreater(large["low"], small["low"])
+        wide, narrow = wilson_interval(19, 20, 0.99), wilson_interval(19, 20, 0.90)
+        self.assertLess(wide["low"], narrow["low"])
+        self.assertGreater(wide["high"], narrow["high"])
+
+    def test_an_empty_sample_has_no_interval_and_a_bad_count_is_refused(self):
+        self.assertIsNone(wilson_interval(0, 0))
+        for bad in ((21, 20), (-1, 20), (0, -1)):
+            with self.assertRaises(ValueError):
+                wilson_interval(*bad)
+        for level in (0.0, 1.0, 1.5):
+            with self.assertRaises(ValueError):
+                wilson_interval(1, 2, level)
+
+    def test_every_category_publishes_the_interval_of_what_it_scored(self):
+        for report in (run_memory_suite(), run_memory_suite(seed=7, holdout=0.2)):
+            for name, category in report["categories"].items():
+                metric = category.get("recall_at_5", category.get("accuracy"))
+                interval = category["ci"]
+                self.assertIsNotNone(interval, name)
+                self.assertLessEqual(interval["low"], metric, name)
+                self.assertGreaterEqual(interval["high"], metric, name)
+                self.assertEqual(interval["method"], "wilson")
+        self.assertEqual(run_memory_suite()["categories"]["abstention"]["ci"],
+                         run_memory_suite()["categories"]["abstention"]["ci"])
 
 
 if __name__ == "__main__":
