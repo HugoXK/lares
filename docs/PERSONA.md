@@ -250,3 +250,7 @@ re-reading today's world, so a retcon cannot rewrite an old prompt.
 ## Persona spec schema upcasters
 
 Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
+
+## 10. Drift-label calibration
+
+`lares.drift_calibration.calibration_report` joins operator labels (`drift`/`stable`, bool, or 0/1) to persisted alarm flags or a score threshold and reports the confusion matrix, precision, recall, F1, specificity, false-alarm/false-negative rates, accuracy, point-biserial correlation and per-class score distributions. Undefined rates and correlations are `None`, duplicate/malformed rows raise `CalibrationError`, and `best_threshold` selects the F1-maximizing cutoff (ties prefer higher recall, then higher threshold) with an optional recall floor without inventing a default when no cutoff qualifies.
