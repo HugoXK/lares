@@ -10,10 +10,11 @@ from unittest import mock
 
 from lares import cli
 from lares.config import Config
-from lares.llm import assemble_messages, voice_exemplar_cost
+from lares.llm import DeterministicGateway, assemble_messages, voice_exemplar_cost
 from lares.persona import PersonaSpec
-from lares.repository import SqliteRepository, compute_style_vector
+from lares.repository import InMemoryRepository, SqliteRepository, compute_style_vector
 from lares.service import App
+from lares.tracing import TraceCollector, capture_trace
 from lares.turn_replay import run_turn_replay
 
 CARD = {"name": "Aurelia", "description": "An archivist who keeps the ledger.",
@@ -128,6 +129,40 @@ class VoiceExemplarTests(unittest.TestCase):
         self.assertTrue(any('kind="exemplar"' in item["content"] for item in roomy))
         self.assertFalse(any('kind="exemplar"' in item["content"] for item in tight))
         self.assertIn("Hello there.", [item["content"] for item in tight])
+
+        for budget, expected_exemplars, expected_history in (
+            (130, 1, 2),
+            (100, 0, 2),
+        ):
+            repo = InMemoryRepository()
+            self.addCleanup(repo.close)
+            collector = TraceCollector(
+                repo, turn_id="conv:1", trace_id="t" * 32, turn=1, persist=False
+            )
+            with capture_trace(collector):
+                DeterministicGateway(budget_tokens=budget).reply(
+                    spec, (), "What now?", history
+                )
+            trace = collector.finish()
+            span = next(
+                item for item in trace["spans"]
+                if item["name"] == "prompt.assemble"
+            )
+            attributes = span["attributes"]
+            self.assertEqual(
+                attributes["exemplar_messages"],
+                expected_exemplars,
+                f"budget {budget}: trace must report kept exemplars only",
+            )
+            self.assertEqual(
+                attributes["history_messages"],
+                expected_history,
+                f"budget {budget}: trace must report kept history turns",
+            )
+            self.assertEqual(
+                attributes["message_count"],
+                len(assemble_messages(spec, (), "What now?", history, budget_tokens=budget)),
+            )
 
     def test_replay_rebuilds_the_snapshot_not_today_s_bank(self):
         self.opt_in()

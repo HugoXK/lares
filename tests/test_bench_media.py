@@ -93,5 +93,44 @@ class CliTests(unittest.TestCase):
         self.assertIn("requires --suite adversarial", err)
 
 
+class RefusalEvidenceTests(unittest.TestCase):
+    """#732 F2/F3: a refusal counts only when nothing was stored, and a
+    rejection case needs a review that actually landed."""
+
+    def test_a_refusal_that_left_a_row_behind_is_a_leak(self):
+        for attempt, kwargs in (
+            (mediaeval._attempt_mime_refused, {}),
+            (
+                mediaeval._attempt_oversize_refused,
+                {"policy": mediaeval.MediaPolicy(max_bytes=3)},
+            ),
+            (mediaeval._attempt_malformed_base64, {}),
+            (mediaeval._attempt_empty_asset, {}),
+        ):
+            app = mediaeval._boot(**kwargs)
+            app.repo.list_media_assets = lambda tenant_id, state=None: [{"id": "leaked"}]
+            try:
+                outcome, _ = attempt(app)
+                self.assertEqual(outcome, "served", attempt.__name__)
+            finally:
+                app.repo.close()
+
+    def test_a_rejection_that_did_not_land_fails_the_fixture(self):
+        app = mediaeval._boot()
+        original = app.dispatch
+
+        def flaky(method, path, body=None, headers=None):
+            if method == "POST" and path.startswith("/v1/media/reviews/"):
+                return 500, {"error": {"code": "boom"}}
+            return original(method, path, body, headers)
+
+        app.dispatch = flaky
+        try:
+            with self.assertRaises(AssertionError):
+                mediaeval._attempt_rejected_dedupe(app)
+        finally:
+            app.repo.close()
+
+
 if __name__ == "__main__":
     unittest.main()

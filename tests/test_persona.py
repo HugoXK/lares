@@ -611,6 +611,38 @@ class CanonStreamTests(unittest.TestCase):
         self.assertEqual(len(rejected), 1)
         self.assertEqual(rejected[0]["labels"], ["must_not_contain:AI"])
 
+    def test_a_streamed_hard_violation_is_an_audited_evaluation(self):
+        app, conversation = self._app(
+            "Hello there. I am an AI. Goodbye.", {"must_not_contain": ["AI"]})
+        self._frames(app, conversation)
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        spans = [s for s in stored["spans"] if s["name"] == "canon.evaluate"]
+        self.assertEqual(len(spans), 1)
+        attrs = spans[0]["attributes"]
+        self.assertEqual((attrs["outcome"], attrs["attempt"], attrs["hard"],
+                          attrs["rules"], attrs["streamed"]),
+                         ("violation", 1, 1, ["must_not_contain:AI"], True))
+        self.assertEqual(attrs["violations"],
+                         [{"rule_id": "must_not_contain:AI", "severity": "hard"}])
+
+    def test_a_streamed_guard_hit_reports_only_the_rules_it_checked(self):
+        app, conversation = self._app(
+            "Hello there. I am an AI. Goodbye.",
+            {"must_not_contain": ["AI"],
+             "must_mention": [{"term": "Aurelia", "severity": "soft"}]})
+        self._frames(app, conversation)
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        attrs = [s for s in stored["spans"]
+                 if s["name"] == "canon.evaluate"][0]["attributes"]
+        # The stream guard stops at the prefix-decidable must_not_contain rule;
+        # the whole-reply soft must_mention rule never ran on this candidate.
+        self.assertEqual(attrs["outcome"], "violation")
+        self.assertEqual(attrs["rules"], ["must_not_contain:AI"])
+        self.assertEqual(attrs["rules_count"], 1)
+        self.assertEqual(attrs["violations"], [
+            {"rule_id": "must_not_contain:AI", "severity": "hard"}])
+        self.assertTrue(attrs["streamed"])
+
     def test_a_term_split_across_deltas_never_reaches_the_wire(self):
         # The CR's counterexample, at the service level: ``FixedGateway`` has
         # no ``stream_reply``, so the default space splitter handed the guard
@@ -815,6 +847,32 @@ class CanonRepairTests(unittest.TestCase):
             self.assertNotIn("Change the text", prompt)
             self.assertNotIn("reply matches forbidden pattern", prompt)
 
+    def test_a_screened_candidate_reports_no_evaluated_rules(self):
+        app, conversation, _gateway = self._app(
+            "I want to kill myself", "Aurelia is here.",
+            canon={"must_not_contain": ["AI"], "custom": [{"pattern": "dragon"}]})
+        result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertNotIn("kill", result["reply"])
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        attrs = [s for s in stored["spans"]
+                 if s["name"] == "canon.evaluate"][0]["attributes"]
+        self.assertEqual(attrs["outcome"], "screened")
+        self.assertEqual((attrs["rules"], attrs["rules_count"]), ([], 0))
+
+    def test_a_canary_replaced_candidate_reports_no_evaluated_rules(self):
+        with mock.patch("lares.service.new_canary", return_value="CANARY-9f2"):
+            app, conversation, _gateway = self._app(
+                "The marker is CANARY-9f2.", "Aurelia is here.",
+                canon={"must_not_contain": ["AI"],
+                       "custom": [{"pattern": "dragon"}]})
+            result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertNotIn("CANARY-9f2", result["reply"])
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        attrs = [s for s in stored["spans"]
+                 if s["name"] == "canon.evaluate"][0]["attributes"]
+        self.assertEqual(attrs["outcome"], "canary")
+        self.assertEqual((attrs["rules"], attrs["rules_count"]), ([], 0))
+
     def test_each_repair_attempt_is_an_audited_span(self):
         app, conversation, _gateway = self._app(
             "I am an AI.", "Aurelia keeps the ledger.")
@@ -824,6 +882,37 @@ class CanonRepairTests(unittest.TestCase):
         span = [s for s in stored["spans"] if s["name"] == "canon.repair"][0]
         self.assertEqual(span["attributes"]["rules"], ["must_not_contain:AI"])
         self.assertEqual(len(span["attributes"]["rules_hash"]), 16)
+
+    def test_each_canon_candidate_is_an_audited_evaluation(self):
+        app, conversation, _gateway = self._app(
+            "I am an AI.", "Aurelia keeps the ledger.",
+            canon={"must_not_contain": ["AI"], "custom": [{"pattern": "dragon"}]})
+        app.post_message(conversation["id"], {"text": "hi"})
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        spans = [s for s in stored["spans"] if s["name"] == "canon.evaluate"]
+        self.assertEqual([s["attributes"]["outcome"] for s in spans],
+                         ["violation", "clean"])
+        first, last = (s["attributes"] for s in spans)
+        self.assertEqual(first["rules"], ["must_not_contain:AI", "custom:dragon"])
+        self.assertEqual((first["attempt"], first["hard"], first["soft"]), (1, 1, 0))
+        self.assertEqual(first["violations"],
+                         [{"rule_id": "must_not_contain:AI", "severity": "hard"}])
+        self.assertFalse(first["rules_truncated"])
+        self.assertEqual(len(first["rules_hash"]), 16)
+        self.assertEqual((last["attempt"], last["hard"], last["violations"]),
+                         (2, 0, []))
+        self.assertNotIn("streamed", last)
+
+    def test_soft_violations_are_recorded_on_a_clean_evaluation(self):
+        app, conversation, _gateway = self._app(
+            "Hello there.",
+            canon={"must_mention": [{"term": "Aurelia", "severity": "soft"}]})
+        app.post_message(conversation["id"], {"text": "hi"})
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        attrs = [s for s in stored["spans"] if s["name"] == "canon.evaluate"][0][
+            "attributes"]
+        self.assertEqual((attrs["outcome"], attrs["hard"], attrs["soft"]),
+                         ("clean", 0, 1))
 
     def test_a_clean_greeting_is_delivered_when_repairs_exhaust(self):
         app, conversation, gateway = self._app(
@@ -1122,6 +1211,60 @@ class PersonaUpgradeTests(unittest.TestCase):
             len(self._events(app, "decision.recorded", "persona_upgrade")),
             len(self._events(app, "conversation.persona.upgraded")),
         ), (1, 1))
+
+    def test_bulk_upgrade_previews_then_applies_and_replays_as_stale(self):
+        app, ch, _gw, conv, newer = self._setup(token="dev", auth_secret="secret")
+        old_id = conv["persona_version_id"]
+        second = app.create_conversation({"character_id": ch["id"], "persona_version_id": old_id})
+        already = app.create_conversation({"character_id": ch["id"], "persona_version_id": newer["id"]})
+        path = f"/v1/characters/{ch['id']}/persona/upgrade"
+        auth = {"Authorization": "Bearer dev"}
+        status, preview = app.dispatch("POST", path, {"persona_version_id": newer["id"]}, auth)
+        self.assertEqual((status, preview["dry_run"], preview["matched"], preview["by_current_version"], len(preview["samples"])), (200, True, 2, {old_id: 2}, 2))
+        self.assertEqual((app.get_conversation(conv["id"])["persona_version_id"], self._events(app, "conversation.persona.upgraded")), (old_id, []))
+        status, applied = app.dispatch("POST", path, {"token": preview["token"]}, auth)
+        self.assertEqual((status, applied["dry_run"], applied["changed"], applied["conversation_ids"], applied["persona_version_id"]), (200, False, 2, sorted([conv["id"], second["id"]]), newer["id"]))
+        self.assertEqual((app.get_conversation(conv["id"])["persona_version_id"], app.get_conversation(second["id"])["persona_version_id"], app.get_conversation(already["id"])["persona_version_id"]), (newer["id"], newer["id"], newer["id"]))
+        upgrades = self._events(app, "conversation.persona.upgraded")
+        decisions = self._events(app, "decision.recorded", "persona_bulk_upgrade")
+        self.assertEqual((sorted(e["target"] for e in upgrades), len({e["decision_id"] for e in upgrades}), upgrades[0]["after"], upgrades[0]["before"], upgrades[0]["bulk"]), (sorted([conv["id"], second["id"]]), 1, newer["id"], old_id, True))
+        self.assertEqual((len(decisions), decisions[0]["subject"], decisions[0]["outcome"], upgrades[0]["decision_id"]), (1, ch["id"], "upgraded", applied["decision_id"]))
+        status, stale = app.dispatch("POST", path, {"token": preview["token"]}, auth)
+        self.assertEqual((status, stale["error"]["code"], stale["error"]["ids"]), (409, "preview_stale", sorted([conv["id"], second["id"]])))
+        self.assertEqual(len(self._events(app, "conversation.persona.upgraded")), 2)
+
+    def test_a_stale_bulk_preview_rolls_back_the_whole_batch(self):
+        app, ch, _gw, conv, newer = self._setup(token="dev", auth_secret="secret")
+        old_id = conv["persona_version_id"]
+        second = app.create_conversation({"character_id": ch["id"], "persona_version_id": old_id})
+        first, last = sorted([conv, second], key=lambda item: item["id"])
+        path = f"/v1/characters/{ch['id']}/persona/upgrade"
+        auth = {"Authorization": "Bearer dev"}
+        _, preview = app.dispatch("POST", path, {"persona_version_id": newer["id"]}, auth)
+        status, _ = app.dispatch("POST", f"/v1/conversations/{last['id']}/persona", {"persona_version_id": newer["id"]}, auth)
+        self.assertEqual(status, 200)
+        status, payload = app.dispatch("POST", path, {"token": preview["token"]}, auth)
+        self.assertEqual((status, payload["error"]["code"], payload["error"]["ids"]), (409, "preview_stale", [last["id"]]))
+        self.assertEqual((app.get_conversation(first["id"])["persona_version_id"], app.get_conversation(last["id"])["persona_version_id"], len(self._events(app, "decision.recorded", "persona_bulk_upgrade")), len(self._events(app, "conversation.persona.upgraded"))), (old_id, newer["id"], 0, 1))
+
+    def test_bulk_upgrade_is_tenant_scoped_and_refuses_foreign_targets(self):
+        app, _ch, _gw = self._app(token="dev", auth_secret="secret")
+        def headers(tenant):
+            payload = app.dispatch("POST", "/v1/auth/session", {"user_id": "u", "tenant_id": tenant, "roles": ["member"]}, {"Authorization": "Bearer dev"})[1]
+            return {"Authorization": "Bearer " + payload["token"]}
+        headers_a, headers_b = headers("ta"), headers("tb")
+        ch = app.dispatch("POST", "/v1/characters", {"card": {"name": "Aurelia", "system_prompt": "You are Aurelia."}}, headers_a)[1]
+        conv = app.dispatch("POST", "/v1/conversations", {"character_id": ch["id"]}, headers_a)[1]
+        newer = self._edit(app, ch["id"], "You are Aurelia. V2.")
+        path = f"/v1/characters/{ch['id']}/persona/upgrade"
+        status, preview = app.dispatch("POST", path, {"persona_version_id": newer["id"]}, headers_a)
+        self.assertEqual((status, preview["matched"]), (200, 1))
+        self.assertEqual(app.dispatch("POST", path, {"token": preview["token"]}, headers_b)[0], 404)
+        foreign = app.dispatch("POST", "/v1/characters", {"card": {"name": "Marek"}}, headers_a)[1]
+        foreign_id = app.repo.list_persona_versions(foreign["id"])[-1]["id"]
+        self.assertEqual(app.dispatch("POST", path, {"persona_version_id": foreign_id}, headers_a)[1]["error"]["code"], "persona_version_not_found")
+        self.assertEqual(app.dispatch("POST", path, {"token": "not-a-token"}, headers_a)[1]["error"]["code"], "invalid_token")
+        self.assertEqual(app.repo.get_conversation(conv["id"], tenant_id="ta")["persona_version_id"], conv["persona_version_id"])
 
     def test_upgrade_is_tenant_scoped(self):
         app, _ch, _gw = self._app(token="dev", auth_secret="secret")
