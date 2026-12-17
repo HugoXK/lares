@@ -236,7 +236,11 @@ keeps its arm across restarts. `assignment_record` returns the exposure fields
 The admin API defines and lists these experiments through
 `POST`/`GET /v1/characters/:id/experiments`; the first definition writes one
 `persona_experiment_created` decision record (`decision_id`, input hash,
-policy/model version, arm count).
+policy/model version, arm count). Creating a conversation with `experiment`
+assigns its arm deterministically, pins `persona_version_id`, records one
+idempotent exposure, returns the assignment, and appends one
+`persona_exposure_recorded` decision record. Admins list the ledger through
+`GET /v1/characters/:id/experiments/:name/exposures`.
 
 Operators can inspect the stored state, its decayed view, and the decoded
 recent event log with `GET /v1/relationships/{characterId}` or

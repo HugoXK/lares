@@ -40,6 +40,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | PATCH | `/v1/characters/:id` | edit a Lar or its `drift_threshold`; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
 | GET | `/v1/characters/:id/experiments` | admin: list immutable persona experiment definitions (paginated) |
 | POST | `/v1/characters/:id/experiments` | admin: define a persona experiment (idempotent; audited) |
+| GET | `/v1/characters/:id/experiments/:name/exposures` | admin: list one experiment's exposure ledger (paginated) |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
@@ -50,7 +51,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
-| POST | `/v1/conversations` | start a conversation |
+| POST | `/v1/conversations` | start a conversation; optional `experiment` pins the assigned arm and logs an exposure |
 | GET | `/v1/conversations/:id` | conversation summary |
 | GET | `/v1/conversations/:id/messages` | message history; `receipts=1` attaches the retrieval receipt behind each assistant turn |
 | POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction; optional `scene` tag selects voice exemplars |

@@ -171,6 +171,21 @@ Admin-only. Idempotent for an identical definition; changing arms or salt under 
 
 **Responses**: `201`, `400`, `403`, `404`, `409`
 
+## GET /v1/characters/{characterId}/experiments/{experimentName}/exposures
+
+List persona experiment exposures
+
+Admin-only. One experiment's exposure ledger in creation order.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+- `experimentName` in `path` (required)
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `403`, `404`
+
 ## GET /v1/characters/{characterId}/memories
 
 List relics
