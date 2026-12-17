@@ -1,10 +1,10 @@
-"""Deterministic fault injection for the model path (#65 / P61, slice 1).
+"""Deterministic fault injection for the model and repository paths (#65 / P61).
 
 A green chaos run must prove the fault landed: a scenario that never failed a
-call is a violation, not a pass. ``FaultyGateway`` refuses to build unless
-``LARES_CHAOS=1`` is set, so a fault cannot reach a deployment by accident. One
-seed reproduces one report: the fingerprint covers parameters and counters,
-never the wall clock.
+call is a violation, not a pass. ``FaultyGateway`` and ``FaultyRepository``
+refuse to build unless ``LARES_CHAOS=1`` is set, so a fault cannot reach a
+deployment by accident. One seed reproduces one report: the fingerprint covers
+parameters and counters, never the wall clock.
 """
 
 from __future__ import annotations
@@ -130,6 +130,84 @@ def fault_for_seed(seed: int) -> ModelFault:
 
     rng = random.Random(seed)
     return ModelFault(fail_calls=rng.randint(1, 2), latency_seconds=rng.uniform(0.005, 0.04))
+
+
+@dataclass(frozen=True)
+class RepositoryFault:
+    """Fail one repository method after a deterministic number of calls.
+
+    ``after_calls`` lets a scenario leave the first calls healthy, so a failure
+    can land *after* a turn was persisted. Raising before the wrapped method
+    runs is deliberate: a failed call must look like the database refused it,
+    not like a partially applied write.
+    """
+
+    method: str = "claim_outbox_events"
+    fail_calls: int = 1
+    after_calls: int = 0
+    latency_seconds: float = 0.0
+
+    def as_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+class FaultyRepository:
+    """A repository proxy that injects a seeded failure and counts the damage."""
+
+    def __init__(
+        self,
+        inner: Any,
+        fault: RepositoryFault,
+        *,
+        environ: Optional[Environ] = None,
+    ) -> None:
+        require_chaos(environ)
+        self.inner = inner
+        self.fault = fault
+        self.calls = 0
+        self.errors = 0
+        self.delays = 0
+
+    @property
+    def exercised(self) -> Dict[str, Any]:
+        return {
+            "db_calls": self.calls,
+            "db_errors": self.errors,
+            "db_delays": self.delays,
+        }
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self.inner, name)
+        if name != self.fault.method or not callable(attribute):
+            return attribute
+
+        def injected(*args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            if self.fault.latency_seconds > 0:
+                self.delays += 1
+                time.sleep(self.fault.latency_seconds)
+            first = self.fault.after_calls + 1
+            last = first + max(0, self.fault.fail_calls) - 1
+            if first <= self.calls <= last:
+                self.errors += 1
+                raise OSError(
+                    f"injected database failure in {name} on call {self.calls}"
+                )
+            return attribute(*args, **kwargs)
+
+        return injected
+
+
+def repository_fault_for_seed(seed: int) -> RepositoryFault:
+    """Alternate between the claim and the commit, so both halves are drilled."""
+
+    rng = random.Random(seed)
+    method = (
+        "claim_outbox_events"
+        if rng.randint(0, 1) == 0
+        else "complete_outbox_event"
+    )
+    return RepositoryFault(method=method, fail_calls=1)
 
 
 @dataclass
@@ -402,8 +480,140 @@ def model_timeout_no_duplicate_turn(
         )
 
 
+def db_failure_no_lost_event(
+    seed: int = 0,
+    *,
+    broken: bool = False,
+    environ: Optional[Environ] = None,
+) -> ScenarioReport:
+    """A repository failure must leave the outbox event pending, not consume it.
+
+    The first dispatch fails at the seeded point (claim or commit). The event is
+    then read back: it must still be pending, and the retry must deliver it
+    exactly once. With ``broken`` the failed row is marked published even though
+    the handler never ran, which is the lost-event regression the scenario has
+    to catch.
+    """
+
+    from .outbox import Dispatcher
+    from .repository import SqliteRepository
+
+    started = time.monotonic()
+    fault = repository_fault_for_seed(seed)
+    if broken:
+        # The lost-event twin is the claim failure: nothing was delivered and
+        # the row is dropped, so the retry has nothing to recover.
+        fault = RepositoryFault(method="claim_outbox_events", fail_calls=1)
+    violations: List[str] = []
+    pending_after_failure: List[Dict[str, Any]] = []
+    pending_after_retry: List[Dict[str, Any]] = []
+    delivered: List[str] = []
+    first_error = ""
+    retry_result = 0
+    recovery_seconds = 0.0
+    with tempfile.TemporaryDirectory(prefix="lares-chaos-") as root:
+        repo = SqliteRepository(os.path.join(root, "lares.db"))
+        proxy = FaultyRepository(repo, fault, environ=environ)
+
+        def handler(event: Dict[str, Any]) -> None:
+            delivered.append(str(event["id"]))
+
+        # A deterministic clock lets the retry outlive the first claim's lease
+        # without sleeping; the outbox row is stamped before it.
+        clock = {"now": 1000.0}
+        dispatcher = Dispatcher(
+            proxy,
+            {"chaos.event": handler},
+            tenant_id="chaos",
+            consumer="chaos",
+            backoff=0.0,
+            lease_seconds=60.0,
+            now=lambda: clock["now"],
+        )
+        try:
+            stored = repo.append_outbox_event(
+                {
+                    "type": "chaos.event",
+                    "tenant_id": "chaos",
+                    "occurred_at": 1.0,
+                    "payload": {"user_id": "u1"},
+                }
+            )
+            event_id = str(stored["id"])
+            try:
+                dispatcher.run_once()
+            except OSError as error:
+                first_error = str(error)
+            else:
+                violations.append("the injected database failure did not land")
+            pending_after_failure = repo.list_outbox_events(
+                tenant_id="chaos", limit=10
+            )
+            if not pending_after_failure:
+                violations.append("the failed event was consumed, not retried")
+            if broken:
+                # Test mutant: a live lease is marked published even though the
+                # handler never ran. The retry has nothing to deliver, so the
+                # scenario must go red on the lost event.
+                repo.claim_outbox_events(
+                    "chaos", 1, 60.0, now=clock["now"], tenant_id="chaos"
+                )
+                repo.complete_outbox_event("chaos", event_id, now=clock["now"])
+            clock["now"] += 120.0
+            retry_started = time.monotonic()
+            try:
+                retry_result = dispatcher.run_once()
+            except Exception as error:
+                violations.append(
+                    f"the retry raised {type(error).__name__}: {error}"
+                )
+            else:
+                recovery_seconds = max(0.0, time.monotonic() - retry_started)
+            pending_after_retry = repo.list_outbox_events(
+                tenant_id="chaos", limit=10
+            )
+            if pending_after_retry:
+                violations.append(
+                    f"{len(pending_after_retry)} outbox event(s) still pending"
+                )
+            if len(delivered) != 1:
+                violations.append(
+                    f"the event was delivered {len(delivered)} time(s), not once"
+                )
+        finally:
+            repo.close()
+    if proxy.calls < 1 or proxy.errors < 1:
+        violations.append(
+            f"the fault was not exercised ({proxy.calls} call(s), "
+            f"{proxy.errors} error(s))"
+        )
+    exercised = dict(
+        proxy.exercised,
+        outbox_events=1,
+        pending_after_failure=len(pending_after_failure),
+        pending_after_retry=len(pending_after_retry),
+        delivered=len(delivered),
+        delivery_calls=retry_result,
+        fault_point=fault.method,
+        first_error=first_error,
+    )
+    return ScenarioReport(
+        scenario="db_failure_no_lost_event",
+        seed=seed,
+        ok=not violations,
+        invariants=list(INVARIANTS)
+        + ["no_lost_outbox_event", "delivered_exactly_once"],
+        violations=violations,
+        exercised=exercised,
+        parameters=fault.as_dict(),
+        recovery_seconds=recovery_seconds,
+        duration_seconds=max(0.0, time.monotonic() - started),
+    )
+
+
 SCENARIOS: Dict[str, Callable[..., ScenarioReport]] = {
     "model_timeout_no_duplicate_turn": model_timeout_no_duplicate_turn,
+    "db_failure_no_lost_event": db_failure_no_lost_event,
 }
 
 

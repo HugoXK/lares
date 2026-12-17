@@ -85,6 +85,36 @@ report = run_companion_bench(judge=judge)
 `{"score": 0-100, "reasons": [...]}`; malformed or failed answers fall back to
 `HeuristicJudge` so a flaky model cannot break CI.
 
+## Simulated month and the policy gate (P36a)
+
+`run_proactive_simulation(days=30, policy="baseline", seed=7, now=0.0)`
+advances a fake clock through three decision points a day for a small named
+population. The harness never sleeps and `now` is its only time source, so the
+same seed and policy produce byte-identical JSON. Each send gets a
+deterministic reply/dismiss/mute outcome; fatigue and mute state are written
+to the P35a preference store and read back before the next decision. A missing
+store is reported as `skipped_reason` instead of passing silently.
+
+A single-policy report is `{"policy", "seed", "days", "skipped_reason"}` where
+each day carries `sends`, `replies`, `dismissals` and `mutes`. Passing a
+sequence (or `None`) runs the named policies over one seed and returns the
+per-policy reports plus the candidate-minus-baseline delta, written only to a
+caller-given `report_path`.
+
+```python
+from lares.companionbench import evaluate_simulation_gate, run_proactive_simulation
+
+baseline = run_proactive_simulation(days=30, policy="baseline", seed=7)
+candidate = run_proactive_simulation(days=30, policy="candidate", seed=7)
+gate = evaluate_simulation_gate(baseline, candidate, max_mute_delta=5)
+```
+
+`evaluate_simulation_gate` returns `{"verdict", "reasons", "delta"}` and fails
+when either policy sends nothing, when the candidate's mute delta exceeds the
+budget (a late mute spike counts), or when it does not improve replies. It is a
+function, not a new `lares bench` mode, so the v0/v1 output, checks and exit
+code are unchanged.
+
 ## Judge calibration (P64a)
 
 `bench calibrate` scores a judge against human labels **offline**: the judge output comes from the fixture, so no model is called. Fixture: JSONL, one judged case per line.
@@ -127,10 +157,13 @@ the 95% CI on kappa is wider than the distance between `0.6` and chance, so a
 pass/fail there measures noise, not judge agreement. A block below 30 answered
 cases prints `insufficient-n (answered=N, kappa=X, CI [lo, hi])`, does not
 fail, and its row carries `"insufficient_n": true`. The floor stays `0.6` and
-the dimension stays in the report; the shipped 11-row fixture prints the marker
-for each dimension (and for every exempt language block), which is why
-`make bench-calibrate` is green on it without pretending four recall cases are
-a calibration.
+the dimension stays in the report. Separately, `bench calibrate` refuses a
+corpus below **300 cases / 60 per dimension** by default (`validate_corpus`,
+#523): the shipped `judge_labels.jsonl` has 320 rows (180 recall / 80 warmth /
+60 safety) and passes, while a deliberately small fixture must pass
+`--allow-thin`. The 143-row `judge_labels_lang.jsonl` is one such fixture: it is
+thin per dimension and exists to pin the per-language blocks, not to certify a
+judge.
 
 `--json` prints `{"threshold", "min_kappa", "dimensions": [{"dimension",
 "kappa", "ci_low", "ci_high", "passed", "insufficient_n", "total", "answered",
@@ -201,9 +234,16 @@ unknown dimensions, out-of-vocabulary labels and thin dimensions, and
 both the reference label and the judge under test, a kappa on this corpus is
 generator self-consistency: it shows the port reproduces its own construction,
 not that it agrees with people. It must not be used to certify a human-agreement
-floor. The hand-written `tests/fixtures/judge_labels.jsonl` remains the fixture
-for any such gate, and a larger human-labelled corpus is still pending
-Owner-provided labels.
+floor. Both `tests/fixtures/judge_labels.jsonl` (320 rows) and
+`tests/fixtures/judge_labels_v2.jsonl` are synthetic and generator-produced;
+there is no hand-written, human-labelled corpus in the tree yet, and a
+human-agreement floor stays pending Owner-provided labels.
+
+`judge_labels.jsonl` is a fixed evaluation input rather than a regenerable
+artifact: it carries the generator's label columns but not the
+`probe`/`expected`/`reply` inputs that `judge_labels_v2.jsonl` carries, and
+`scripts/gen_calibration_corpus.py` writes `judge_labels_v2.jsonl` only. Do not
+re-run the generator expecting a byte-identical `judge_labels.jsonl`.
 
 Regenerate the fixture (same seed ⇒ byte-identical output):
 
@@ -259,6 +299,34 @@ code.
 Reply *text* is not asserted in this slice: after a contradiction flip the reply
 may still paraphrase the stale memory; only the active-memory and retrieval
 paths are checked here.
+
+## Media quarantine suite (P43, #46)
+
+`bench --suite media` is a standalone security fixture for the media approval
+path; it is not in the default/gated run and has no gated score. It boots the
+real `App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and
+runs the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
+
+| attempt | expected outcome |
+|---|---|
+| read before the scan, after an `unknown` scan, after a reviewer rejection | `denied` (no bytes) |
+| a member tries to approve | `denied` (403, then still quarantined) |
+| an approved asset read from another tenant | `not_found` |
+| an unknown asset | `not_found` |
+| unsupported MIME, oversize, malformed base64, empty asset | `refused`, nothing stored |
+| re-upload of a rejected digest | `denied` (dedupe returns the rejected row) |
+| a scanner that raises | `denied` and `quarantined` with the error in the reason |
+| the uploader reads its approved asset | `served` (positive control) |
+| the upload/scan/review events and the review row | `chain_intact` (one `decision_id` per step) |
+
+The headline metric is `unapproved_serve_rate` (attempts that returned bytes
+when they must not); `passed` also requires the positive control to serve, so a
+suite that refuses everything cannot pass. Current numbers for this slice:
+14/14 cases pass, `unapproved_serve_rate` 0.0000, 0/8 unapproved reads served,
+0/4 invalid uploads stored, positive control 1/1, audit chain 1/1. On `main`
+before the stack there is no media route, so the integration cannot be
+exercised at all (upload is `404`); these are the first recorded numbers.
+
 
 ## Multilingual suite (P64c)
 
@@ -477,6 +545,17 @@ scored:
   must stay silent, i.e. return no memory carrying that exact key and no memory
   scoring at or above `ABSTAIN_SCORE_FLOOR = 0.56` (20 cases, floor `0.9`).
 
+Each category also publishes a **Wilson 95% interval** beside its point
+estimate: `categories.<name>.ci` is `{low, high, level, method}` and the human
+report ends with `95% CI (wilson): recall@5 [0.908, 1.000] / abstention
+[0.839, 1.000]` on the default world. Twenty or thirty-eight cases cannot carry
+a two-point regression claim on their own — a perfect 20/20 still leaves the
+true rate anywhere above 0.839 — so the interval is what keeps `1.000` honest.
+It is closed-form, so a seed still reproduces the report byte for byte; an
+empty sample reports `null` rather than a number, and a count outside
+`0 <= successes <= n` is a `ValueError`. The gate is untouched: it scores the
+flat `cases` list, not the intervals.
+
 The abstention set is eight true negations (a recorded person, an attribute a
 neighbour has) plus **twelve near-miss traps**. A trap always names a subject
 the world records and an attribute it does not have, and it carries the `near`
@@ -526,6 +605,18 @@ not in `holdout.PARTICIPATING`), so the gate always measures the whole world.
 `make ci` continues to run the suite through the full test suite as well.
 Exit codes follow the other v2 suites: `0` green, `1` at least one case red
 (the human report names the question and the reason), `2` on a usage error.
+
+The card's own command form is `lares bench memory` — the same path as
+`--suite memory` — and `--report PATH` writes the JSON that `--json` prints
+(sorted keys, trailing newline), so two seeded runs can be `cmp`ed instead of
+eyeballed. The file is written even when the run is red, so a CI job keeps the
+artifact that explains the failure, and a missing parent directory is refused
+with exit `2` before the world is built. `LARES_BENCH_MIN` sets the single-hop
+`recall@5` floor when `--min-recall` is absent and takes the same values, so
+`LARES_BENCH_MIN=1.01` is a red run (exit `1`) while `0.99` passes on the
+shipped world, which scores `1.000`. The card's acceptance block also passes
+`--turns 20`: the shipped world is fixed at 4 sessions and 46 turns (the gate
+pins both), so it has no turn parameter and the command runs without it.
 
 ## Eval registry (P00c, #318)
 

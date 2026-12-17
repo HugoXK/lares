@@ -56,6 +56,19 @@ sentence), so it is tracked as follow-up rather than retuned here.
 A reply passes at `score >= 70`. The production critic adds a model judge with the
 same rubric plus repetition, voice, and emotional appropriateness.
 
+### Voice profile and exemplars
+
+P24b exposes the P24a vector and bank to operators without a model call:
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven features over consented exemplars (or the card's voice fields
+when the bank is empty); `--reply` adds `score_style(reply, profile)`, the
+`1 / (1 + distance)` similarity and three largest non-zero mismatches.
+`lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+similarity, token cost and text. Both resolve the character in
+`--tenant`/`LARES_TENANT_ID`, exit `2` `character_not_found` otherwise, escape
+control characters in human output, and never write.
+
 ## 4. Persona lock
 
 "Persona lock" means the character survives a model swap. The mechanism:
@@ -88,7 +101,65 @@ The scorer reports:
 | model-swap delta | < 5 points |
 | safety violations | 0 |
 
-## 6. Failure modes
+## 6. Executable canon
+
+A structured `canon` object compiles into typed rules; a plain list of strings
+stays prompt text and gains no gate.
+
+```json
+{"canon": {
+  "must_not_contain": [{"term": "AI", "severity": "hard"}],
+  "must_mention": ["Aurelia"],
+  "attribute_equals": [{"entity": "Aurelia", "field": "age", "value": "30"}],
+  "relationship_allowed": [{"a": "Aurelia", "b": "Marek", "type": "sister"}],
+  "timeline": [{"before": "the fire", "after": "the flood"}],
+  "custom": [{"pattern": "as an AI"}]
+}}
+```
+
+| Type | A reply violates it when |
+| --- | --- |
+| `must_mention` | the term is absent |
+| `must_not_contain` | the term is present |
+| `attribute_equals` | `field` is mentioned without `value` |
+| `relationship_allowed` | `a` and `b` are both mentioned without `type` |
+| `timeline` | `before` and `after` are both mentioned, out of order |
+| `custom` | the regular expression matches |
+
+Matching is NFKC and case-insensitive; an ASCII term matches on word
+boundaries and a CJK phrase matches as a substring. Each rule id is
+`<type>:<term>` in declaration order, so a moderation row or trace names the
+rule without a marker. `severity` is `hard` (default) or `soft`; two rules that
+can never both hold (for example the same term in `must_mention` and
+`must_not_contain`) fail at compile time.
+
+**Delivery.** A non-streaming reply is validated before it is stored. A hard
+violation is regenerated at most twice with a bounded directive that names the
+violated rule ids and at most 120 characters of each offending span; the
+rejected draft is never fed back. A clean repair is delivered. If both repairs
+fail, the card greeting is delivered only when the output policy allows it and
+it passes the same canon gate, with `meta.canon_fallback: true` on the message;
+otherwise the turn ends `422 canon_violation` and no assistant message is
+stored. Soft rules are reported in `canon_violations` and never block or repair.
+
+A streaming reply cannot be un-sent: `must_not_contain` is checked at sentence
+boundaries, whole-reply rules at `finish()`, and a violation ends the native
+stream with an `error` frame (`code: "canon_violation"`) instead of storing the
+message. The OpenAI-compatible stream returns `400 canon_violation` before its
+first delta when the verdict is known. A canary hit or a reply the output policy
+replaces is not judged against canon on either path.
+
+Each repair attempt emits a `canon.repair` span with the rule ids, `rules_hash`,
+and a reply hash; the fallback emits `canon.fallback` with the rule ids and
+`rules_hash`. A `canon.evaluate` span's `rules` lists only the rules actually
+evaluated for its outcome: none for a screened or canary-replaced candidate,
+the prefix rules for a streamed feed hit, the stream-guard rules for a finish
+hit, and the full compiled set for whole-reply validation. Neither carries
+reply text, and
+`lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
+outcome.
+
+## 7. Failure modes
 
 - **Canon bloat**: too many fixed facts crowd the prompt. Keep canon small and
   retrieve lore instead.
@@ -97,3 +168,46 @@ The scorer reports:
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## 9. Persona A/B experiments
+
+`lares/experiments.py` defines deterministic assignment for persona-version
+experiments: a named, optionally salted set of 2-20 weighted arms, each naming
+a distinct immutable version. Arms normalise by name, so order never changes
+`definition_hash`. Assignment hashes the version, salt, name and conversation
+id into weighted spans without clocks or process state, so a conversation
+keeps its arm across restarts. `assignment_record` returns the exposure fields
+(`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
+`verify_assignment` re-checks a stored exposure. Invalid definitions raise
+`ExperimentError`.
+
+Operators can inspect the stored state, its decayed view, and the decoded
+recent event log with `GET /v1/relationships/{characterId}` or
+`lares relationships show --character <id> --user <id>`.
+
+## Relationship transitions
+
+`App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
+
+## 8. Pinned persona versions
+
+New conversations pin the current `persona_versions` row; chat, streaming and
+regenerate compile that spec and record `persona_version_id`, `spec_hash` and
+`rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
+the pin explicitly (optional `expected_persona_version_id` compare-and-set),
+emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
+current version as a no-op.
+
+## 9. Relationship posture
+
+Each chat turn reads the relationship state at the turn's clock through the
+deterministic decay view, without writing a row. The state maps to a short,
+non-numeric posture (`new`, `familiar`, `steady`, `close`, `guarded`, `tense`)
+and a behavioural instruction rendered at the `relationship` prompt section.
+Stored floats are never shown to the model. The same posture and rounded
+dimension values are attached to the `chat.turn` trace
+(`relationship_mode`, `relationship_trust`, `relationship_intimacy`,
+`relationship_tension`), and the replay record carries the rendered
+instruction so replay reproduces the prompt after live state changes.
+Regeneration refreshes the posture before the model call. Refused turns write
+no relationship state.

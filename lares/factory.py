@@ -7,8 +7,16 @@ the same repository, gateway, and policy configuration.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
+from .age import AgeGate, load_matrix
+from .atrest import (
+    SealedApprovals,
+    SealedMemories,
+    SealedMessages,
+    SealedTraces,
+    build_at_rest,
+)
 from .budget import BudgetGuard
 from .config import Config
 from .embeddings import build_provider
@@ -44,20 +52,51 @@ def build_oidc_verifier(config: Config):
     )
 
 
-def build_repository(config: Optional[Config] = None) -> Repository:
+def build_raw_repository(
+    config: Optional[Config] = None, *, at_rest: Optional[Any] = None
+) -> Repository:
+    """The adapter without the sealing wrappers.
+
+    ``crypto check`` reads raw columns on purpose: it must count sealed bytes
+    without opening them, which keeps it usable after a key shred.
+    """
+
     config = config or Config.from_env()
     if config.is_postgres:
         from .postgres import PostgresRepository
 
-        return PostgresRepository(config.database_url)
-    return SqliteRepository(config.sqlite_path)
+        return PostgresRepository(config.database_url, at_rest=at_rest)
+    return SqliteRepository(config.sqlite_path, at_rest=at_rest)
+
+
+def build_repository(
+    config: Optional[Config] = None, *, metrics: Optional[Metrics] = None
+) -> Repository:
+    config = config or Config.from_env()
+    # The seam is built before the adapter because trace spans are sealed
+    # inside the adapter (their merge has to stay atomic), while message,
+    # memory, and trace-preview text are sealed by wrappers above it.
+    at_rest = build_at_rest(config, metrics=metrics)
+    seam = at_rest if at_rest.enabled else None
+    repository = build_raw_repository(config, at_rest=seam)
+    if not at_rest.enabled:
+        return repository
+    # Message text is sealed here, at the storage boundary, so every route --
+    # including a branch copy or a DSAR export added later -- sees plaintext
+    # and stores ciphertext (P46b-2a).
+    return SealedApprovals(
+        SealedTraces(
+            SealedMemories(SealedMessages(repository, at_rest), at_rest), at_rest
+        ),
+        at_rest,
+    )
 
 
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:
     config = config or Config.from_env()
     configure_redaction(config.trace_redact_patterns)
-    repository = build_repository(config)
     metrics = Metrics()
+    repository = build_repository(config, metrics=metrics)
     exporter = None
     if config.otlp_endpoint:
         try:
@@ -100,6 +139,16 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         if meter_usage
         else None
     )
+    # #628: an opt-in adult gate. Building it here means an invalid matrix
+    # fails startup instead of letting the first companion turn decide against
+    # a half-read policy.
+    age_gate = None
+    if config.age_gate_mode == "require":
+        age_gate = AgeGate(
+            repository,
+            matrix=load_matrix(config.age_matrix_path),
+            region=config.age_region,
+        )
     return App(
         token=config.token if token is None else token,
         auth_secret=config.auth_secret,
@@ -118,7 +167,15 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         openai_models=dict(config.openai_models),
         consolidation_min_age_days=config.consolidation_min_age_days,
         retention_days=config.retention_days,
+        tool_writes_per_turn=config.tool_writes_per_turn,
         embedding_provider=build_provider(config),
         policy_version=config.policy_version,
         model_version=config.model_name,
+        age_gate=age_gate,
+        model_required=config.model_required,
+        # The upload route refuses while this mode is ``seal``; pass the same
+        # config the repository seam was built from, so an embedder that
+        # constructs ``Config(at_rest_mode="seal")`` cannot slip past an env
+        # read that still says ``off``.
+        at_rest_mode=config.at_rest_mode,
     )
