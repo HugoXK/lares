@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import sqlite3
@@ -267,9 +268,13 @@ def _since_epoch(value: Optional[str]) -> Optional[float]:
     if value in (None, ""):
         return None
     try:
-        return float(value)
+        seconds = float(value)
     except (TypeError, ValueError):
         pass
+    else:
+        if not math.isfinite(seconds):
+            raise ValueError("--since must be epoch seconds or an ISO date (YYYY-MM-DD)")
+        return seconds
     from datetime import datetime, timezone
 
     try:
@@ -300,9 +305,10 @@ def proactive(args: argparse.Namespace) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     app = build_app(Config.from_env())
+    limit = 100000
     try:
         rows = app.repo.list_proactive_for_user(
-            str(args.user), since=since, limit=100000
+            str(args.user), since=since, limit=limit
         )
     finally:
         close = getattr(app.repo, "close", None)
@@ -310,6 +316,7 @@ def proactive(args: argparse.Namespace) -> int:
             close()
     report = audit(rows, user_id=str(args.user))
     report["since"] = since
+    report["truncated"] = len(rows) >= limit
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0
@@ -322,6 +329,8 @@ def proactive(args: argparse.Namespace) -> int:
             report["suppressed"],
         )
     )
+    if report["truncated"]:
+        print("  truncated at %d rows" % limit)
     for reason, count in report["reasons"].items():
         print("  %s %d" % (reason, count))
     for decision in report["decisions"]:

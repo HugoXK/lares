@@ -213,6 +213,16 @@ class ServiceRestraintTests(unittest.TestCase):
             [None, None, "daily_cap"],
         )
 
+    def test_a_deleted_conversation_does_not_reset_the_daily_cap(self):
+        self.assertEqual(len(self._decide([candidate()] * 3, cap=3)["selected"]), 3)
+        self.repo.conversations.clear()
+        second = self._decide([candidate()] * 3, cap=3)
+        self.assertEqual(second["selected"], [])
+        self.assertEqual(
+            [row["reason"] for row in second["restraint"]],
+            ["daily_cap"] * 3,
+        )
+
     def test_a_pre_restraint_row_blocks_a_type_cap(self):
         self.repo.append_proactive(
             {
@@ -263,6 +273,46 @@ class AuditTests(unittest.TestCase):
             (2, 1, 1),
         )
         self.assertEqual(report["reasons"], {"daily_cap": 1})
+
+
+    def test_audit_counts_legacy_sent_rows(self):
+        rows = [
+            {
+                "user_id": "u1",
+                "created_at": 900.0,
+                "payload": {"candidates": 1, "reason_code": "sent", "kind": "check_in"},
+            },
+            {
+                "user_id": "u1",
+                "created_at": 1000.0,
+                "payload": {
+                    "restraint_outcomes": [
+                        {"kind": "check_in", "outcome": "sent", "reason": None},
+                        {"kind": "check_in", "outcome": "sent", "reason": None},
+                        {"kind": "check_in", "outcome": "suppressed",
+                         "reason": "daily_cap"},
+                        {"kind": "check_in", "outcome": "suppressed",
+                         "reason": "daily_cap"},
+                        {"kind": "check_in", "outcome": "suppressed",
+                         "reason": "daily_cap"},
+                    ]
+                },
+            },
+        ]
+        report = audit(rows, user_id="u1")
+        self.assertEqual(
+            (report["candidates"], report["sent"], report["suppressed"]),
+            (6, 3, 3),
+        )
+        self.assertEqual(report["reasons"], {"daily_cap": 3})
+        self.assertEqual(
+            [d["created_at"] for d in report["decisions"]],
+            [900.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0],
+        )
+        self.assertEqual(
+            (report["decisions"][0]["kind"], report["decisions"][0]["outcome"]),
+            ("check_in", "sent"),
+        )
 
 
 class AuditCliTests(unittest.TestCase):
@@ -316,6 +366,100 @@ class AuditCliTests(unittest.TestCase):
                 code = main(["proactive", "audit", "--user", "u1"])
             self.assertEqual(code, 0)
             self.assertIn("5 candidates, 3 sent, 2 suppressed", stdout.getvalue())
+
+
+    def test_cli_audit_legacy_since_boundary_and_user_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            app = App(repository=SqliteRepository(path), clock=lambda: 1000.0)
+            character = app.create_character(
+                {"name": "Aurelia", "description": "An archivist.", "greeting": "Hi."}
+            )
+            for user in ("u1", "u2"):
+                app.create_conversation(
+                    {"character_id": character["id"], "user_id": user}
+                )
+            state = {
+                "quiet": [0, 0],
+                "max_per_day": 3,
+                "sent_today": 0,
+                "tz_offset_hours": 0.0,
+                "threshold": 0.0,
+                "opt_in": True,
+            }
+            try:
+                app.repo.append_proactive(
+                    {
+                        "id": "pro_legacy",
+                        "character_id": character["id"],
+                        "user_id": "u1",
+                        "kind": "decision",
+                        "payload": {
+                            "candidates": 1,
+                            "reason_code": "sent",
+                            "kind": "check_in",
+                        },
+                        "decision": {},
+                        "created_at": 900.0,
+                    }
+                )
+                for user, count in (("u1", 5), ("u2", 2)):
+                    app.decide_proactive(
+                        {
+                            "candidates": [
+                                asdict(candidate()) for _ in range(count)
+                            ],
+                            "state": dict(state),
+                            "character_id": character["id"],
+                            "user_id": user,
+                        },
+                        now=1000.0,
+                    )
+            finally:
+                app.repo.close()
+
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+
+            def run(*argv):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(
+                    stdout
+                ), contextlib.redirect_stderr(stderr):
+                    code = main(["proactive", "audit", *argv])
+                return code, stdout.getvalue(), stderr.getvalue()
+
+            code, out, err = run("--user", "u1", "--json")
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(
+                (report["candidates"], report["sent"], report["suppressed"]),
+                (6, 3, 3),
+            )
+            self.assertFalse(report["truncated"])
+            self.assertTrue(
+                any(d["created_at"] == 900.0 and d["outcome"] == "sent"
+                    for d in report["decisions"])
+            )
+
+            code, out, err = run("--user", "u1", "--since", "1000", "--json")
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(
+                (report["candidates"], report["sent"], report["suppressed"]),
+                (5, 2, 3),
+            )
+
+            code, out, err = run("--user", "u2", "--json")
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(
+                (report["candidates"], report["sent"], report["suppressed"]),
+                (2, 2, 0),
+            )
+
+            code, out, err = run("--user", "u1", "--since", "nan")
+            self.assertEqual(code, 2)
+            self.assertIn("error: --since", err)
 
 
 if __name__ == "__main__":

@@ -181,10 +181,25 @@ def audit(rows: Iterable[Dict[str, Any]], *, user_id: str) -> Dict[str, Any]:
     for row in rows:
         if str(row.get("user_id") or "") != user_id:
             continue
-        outcomes = (row.get("payload") or {}).get("restraint_outcomes")
-        if not isinstance(outcomes, list):
+        created_at = float(row.get("created_at") or 0.0)
+        payload = row.get("payload") or {}
+        outcomes = payload.get("restraint_outcomes")
+        if isinstance(outcomes, list) and outcomes:
+            items = outcomes
+        elif payload.get("reason_code") == SENT:
+            # Pre-restraint rows carried only reason_code; they still count as
+            # a sent candidate, exactly as entries_from_rows() treats them.
+            items = [
+                {
+                    "kind": payload.get("kind"),
+                    "utility": payload.get("utility"),
+                    "outcome": SENT,
+                    "reason": None,
+                }
+            ]
+        else:
             continue
-        for item in outcomes:
+        for item in items:
             if not isinstance(item, dict):
                 continue
             outcome = str(item.get("outcome") or "")
@@ -199,7 +214,7 @@ def audit(rows: Iterable[Dict[str, Any]], *, user_id: str) -> Dict[str, Any]:
                 continue
             decisions.append(
                 {
-                    "created_at": float(row.get("created_at") or 0.0),
+                    "created_at": created_at,
                     "kind": item.get("kind"),
                     "utility": item.get("utility"),
                     "outcome": outcome,
