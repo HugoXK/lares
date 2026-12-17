@@ -5686,9 +5686,15 @@ class App:
         if leaked:
             reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
-        # Only model-authored text is a style sample; a canary or policy
-        # fallback would otherwise poison the baseline after one blocked turn.
-        sample = sample and not leaked and delivered == reply
+        # Only model-authored text is a style sample; a canary, policy or
+        # canon-greeting fallback would otherwise poison the baseline after
+        # one blocked turn.
+        sample = (
+            sample
+            and not leaked
+            and delivered == reply
+            and not context.get("canon_fallback")
+        )
         canon_violations: List[Dict[str, Any]] = []
         if enforce_canon and screen_verdict["action"] == "allow":
             try:
@@ -7645,6 +7651,21 @@ class App:
                     "message.regenerated",
                     {"turn": turn},
                     session_id=conversation_id,
+                )
+                leaked = bool(
+                    spec.canary and scan_output(delivered, [spec.canary])
+                )
+                sample = (
+                    bool(delivered)
+                    and delivered == reply
+                    and screen_verdict["action"] == "allow"
+                    and not fallback
+                    and not leaked
+                )
+                self._record_persona_drift(
+                    {"character": character, "conversation": conversation},
+                    delivered,
+                    sample=sample,
                 )
                 self._save_turn_record(
                     conversation_id=conversation_id,

@@ -881,6 +881,49 @@ class DriftLoopTests(unittest.TestCase):
         self.assertNotIn("persona_drift", card)
         self.assertEqual(self.app.repo.list_events(event_type="persona.drift", limit=10), [])
 
+    def test_a_regenerated_reply_is_one_style_sample(self):
+        for _ in range(BASELINE_REPLIES):
+            self._say(self.TERSE)
+        self._say(self.FORMAL)
+        self._say(self.TERSE)
+        card = self.app.repo.get_character(
+            self.character["id"], tenant_id="default")["card"]
+        before = dict(card["persona_drift"])
+        self.assertGreaterEqual(before["samples"], 1)
+
+        self.gateway.reply_text = self.TERSE
+        result = self.app.regenerate(self.conversation["id"], {})
+        self.assertEqual(result["reply"], self.TERSE)
+        card = self.app.repo.get_character(
+            self.character["id"], tenant_id="default")["card"]
+        after = card["persona_drift"]
+        self.assertEqual(after["samples"], before["samples"] + 1)
+        self.assertEqual(after["baseline_count"], before["baseline_count"])
+        self.assertNotEqual(after["ewma"], before["ewma"])
+
+    def test_a_regenerated_greeting_fallback_is_not_a_style_sample(self):
+        app = App(gateway=_DriftGateway())
+        character = app.create_character({"card": {
+            "name": "Aurelia", "system_prompt": "You are Aurelia.",
+            "greeting": "You're back.",
+            "canon": {"must_not_contain": ["AI"]},
+        }})
+        conversation = app.create_conversation(
+            {"character_id": character["id"]})
+        app.gateway.reply_text = "Aurelia is here."
+        app.post_message(conversation["id"], {"text": "hello"})
+        card = app.repo.get_character(
+            character["id"], tenant_id="default")["card"]
+        count_before = card["persona_drift"]["baseline_count"]
+
+        app.gateway.reply_text = "I am an AI."
+        result = app.regenerate(conversation["id"], {})
+        self.assertEqual(result["reply"], "You're back.")
+        card = app.repo.get_character(
+            character["id"], tenant_id="default")["card"]
+        self.assertEqual(
+            card["persona_drift"]["baseline_count"], count_before)
+
     def test_a_malformed_card_state_does_not_break_the_turn(self):
         row = self.app.repo.get_character(self.character["id"], tenant_id="default")
         row["card"]["persona_drift"] = {"ewma": "not-a-number", "alpha": 9, "threshold": "x"}

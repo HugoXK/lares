@@ -1031,6 +1031,34 @@ class CanonRepairTests(unittest.TestCase):
         stored = app.list_messages(conversation["id"])[-1]
         self.assertTrue(stored["meta"]["canon_fallback"])
 
+    def test_a_greeting_fallback_is_not_a_style_sample(self):
+        app, conversation, _gateway = self._app(
+            "I am an AI.", greeting="Welcome friend.")
+        result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(result["reply"], "Welcome friend.")
+        character = app.repo.get_character(
+            conversation["character_id"], tenant_id="default")
+        self.assertNotIn("persona_drift", character["card"])
+        self.assertEqual(
+            app.repo.list_events(event_type="persona.drift", limit=10), [])
+
+    def test_a_compat_greeting_fallback_is_not_a_style_sample(self):
+        app, conversation, _gateway = self._app(
+            "I am an AI.", greeting="Welcome friend.")
+        body = {
+            "model": "lares:" + conversation["character_id"],
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"conversation_id": conversation["id"]},
+        }
+        result = app.chat_completions(body)
+        self.assertEqual(result["choices"][0]["message"]["content"],
+                         "Welcome friend.")
+        character = app.repo.get_character(
+            conversation["character_id"], tenant_id="default")
+        self.assertNotIn("persona_drift", character["card"])
+        self.assertEqual(
+            app.repo.list_events(event_type="persona.drift", limit=10), [])
+
     def test_regenerate_falls_back_to_a_clean_greeting(self):
         app, conversation, gateway = self._app(
             "Aurelia is here.", "I am an AI.", greeting="You're back.")
