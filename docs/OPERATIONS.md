@@ -357,6 +357,11 @@ stored only as a scrypt digest; after the deadline auth answers `401 key_expired
 --overlap 3600` stores the replacement first, then keeps the predecessor valid
 for one hour (`--overlap 0` revokes immediately).
 
+`world:read` is the scope for `GET /v1/worlds/:worldId/facts` (#30): a key that
+may chat does not inherit the operator's view of a world bible, whose rows
+include `private` and `secret` fact text. A session principal needs the `admin`
+role for the same route, and a world in another tenant answers `404`.
+
 **Who may mint keys: the CLI, and that is admin by construction.** There is no
 separate admin principal in v1 — `lares keys …` runs in the operator's own shell
 with the database credentials, so a `--user`-style check would be an `if` that
@@ -1667,6 +1672,22 @@ lares audit turn conv_abc:3
 lares audit turn conv_abc:3 --tenant acme --json
 ```
 
+### Persona
+
+`lares audit persona --turn <id> [--tenant T] [--json]` explains the canon
+gate for one turn from its stored trace: the rules evaluated, the rules hash,
+each candidate's outcome, violations and severities, regeneration attempts,
+and whether a greeting fallback was used. Only rule ids, hashes and counts are
+printed; reply text never appears. Traces predating `canon.evaluate` spans are
+marked `[legacy trace: violated rules only]` rather than claiming full rule
+coverage. `--tenant` defaults to `LARES_TENANT_ID` then `default`; a missing
+turn and another tenant's turn both exit `2` with the same message.
+
+```bash
+lares audit persona --turn conv_abc:3
+lares audit persona --turn conv_abc:3 --tenant acme --json
+```
+
 ### Cache
 
 `lares audit cache [--tenant T] [--json]` prints the embedding and retrieval
@@ -1716,6 +1737,31 @@ rows (5000) and the footer reports how many were scanned, so a capped scan is
 visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
+
+### Persona version operations
+
+`lares persona diff --from <version> --to <version> [--json]` prints the
+field-level changes between two immutable `persona_versions` rows.
+`lares persona rollback --character <id> --to <version> [--actor ACTOR]
+[--notes TEXT] [--tenant TENANT] [--json]` copies the target spec into a new
+append-only row (`notes=rollback:<source>`) and records a `persona_rollback`
+decision retrievable with `lares audit decisions --action persona_rollback`.
+`--tenant` (or `LARES_TENANT_ID`) pins the character lookup to that tenant and
+refuses a character outside it with `character_not_found`; without either the
+character's own tenant is used and recorded on the decision. Rollback never
+rewrites history; ongoing conversations keep their pins until explicitly
+upgraded.
+
+### Voice profile and exemplars
+
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven-feature vector over consented exemplars (card voice fields
+when empty) and, with `--reply`, the `score_style` similarity and top
+mismatches. `lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
+exit `2` `character_not_found` otherwise, escape control characters, and read
+only.
 
 ## Evidence bundles
 
@@ -2121,11 +2167,29 @@ lares audit memory --user u1 --json
 
 # Labelled-set gate: topic precision, undo, and pattern accuracy.
 lares bench --suite controls
+
+# Memory suite: seeded recall/abstention world; --report archives the JSON.
+lares bench memory --seed 7 --report /tmp/mem.json
 ```
 
 `memory_patterns` is a tenant/user row with a unique `(tenant_id, user_id,
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
+
+### Relationship audit
+
+`lares audit relationship --character <id> [--user keeper] [--tenant <id>]`
+renders the event log with each decoded delta and cumulative state after it (a
+replayed state curve from neutral, clamped to `[0, 1]` like `apply_event`),
+plus stored state and deterministic decay at `--now` / `--half-life`. `--limit`
+keeps newest rows (default 200, 0–5000) and reports `truncated`; `--json`
+returns the same structure. `--tenant` (or `LARES_TENANT_ID`) pins the lookup
+and refuses other tenants with `character_not_found`; the audit is read-only.
+
+```sh
+lares audit relationship --character chr_aurelia --user keeper --now 1700000000
+lares audit relationship --character chr_aurelia --limit 20 --json
+```
 
 A rule is enforced against the subject that wrote it, so a rule whose subject no
 longer stores anything is inert: stored, listed, and unable to match. The listing
@@ -2360,6 +2424,22 @@ A backup carries what the database carries: outbound webhook signing secrets
 key, not a verifier (ADR 0006). Encrypt backups and treat a restore target with
 the same care as the token store.
 
+## Relationship inspection
+
+`GET /v1/relationships/{characterId}?user_id=<id>&limit=<n>` returns the stored
+`trust`, `intimacy`, `tension`, and legacy affinity fields plus a deterministic
+`decayed` view computed at the server clock `as_of` and the newest decoded
+events (`events_total` counts the full log, `limit` defaults to 20 and is bounded
+to 0–200). The same read model is available to operators offline:
+
+```sh
+lares relationships show --character <id> [--user keeper] [--limit 20]
+lares relationships show --character <id> --now 1700000000 --json
+```
+
+`--tenant` verifies that the character belongs to the named tenant. The CLI
+reads without writing a relationship row; `--json` emits the exact API payload.
+
 ## Data subject requests (DSAR)
 
 `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are
@@ -2474,6 +2554,8 @@ answers `409 media_not_ready` for anything that is not `approved`.
   old chain out of view; `--limit N` (default 1000) bounds that read per type,
   and a full page is reported (`truncated   yes`, `"truncated": true`) rather
   than silently showing a shorter trail.
+- Run the refusal drill with `python3 -m lares bench --suite media`; a clean run
+  ends `14/14 cases, 0 unapproved read(s) served, positive control served`.
 
 ## Outbound webhooks
 

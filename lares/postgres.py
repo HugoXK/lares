@@ -1318,6 +1318,28 @@ class PostgresRepository(SqliteRepository):
         )
 
     # ------------------------------------------------------------ conversations
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET turn = ?, "
+            "persona_version_id = CASE WHEN persona_version_id IS NULL THEN ("
+            "SELECT id FROM persona_versions "
+            "WHERE character_id = conversations.character_id "
+            "ORDER BY created_at DESC, id DESC LIMIT 1) "
+            "ELSE persona_version_id END "
+            "WHERE id = ? AND tenant_id = ?",
+            (int(turn), conversation_id, str(tenant_id or "default")),
+        ) > 0
+
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET persona_version_id = ? "
+            "WHERE id = ? AND tenant_id = ? "
+            "AND persona_version_id IS NOT DISTINCT FROM ?",
+            (target, conversation_id, str(tenant_id or "default"), expected),
+        ) > 0
+
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         pin = self._resolve_conversation_pin(conversation)
         self._upsert(
@@ -1611,17 +1633,28 @@ class PostgresRepository(SqliteRepository):
         )
 
     def _lock_relationship(self, character_id: str, user_id: str) -> None:
-        self._execute(
-            "INSERT INTO relationships "
-            "(character_id, user_id, affinity, level, interactions) "
-            "VALUES (?, ?, 0.0, 0, 0) ON CONFLICT DO NOTHING",
-            (character_id, user_id),
-        )
+        # Subject lock first coordinates with DSAR erase (#664); the pair lock serialises applies.
+        self._lock_subject(user_id)
         self._fetchone(
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"relationship:{character_id}\x1f{user_id}",),
+        )
+
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        # #29/#664: DSAR hard_delete_user_data holds _lock_subject(user_id)
+        # before deleting relationship_events and relationships. Without the
+        # same advisory lock here, an erase that ran between the row lock and
+        # commit could miss the reset event and leave it orphaned after the
+        # relationship row was deleted.
+        self._lock_subject(user_id)
+        row = self._fetchone(
             "SELECT character_id FROM relationships "
             "WHERE character_id = ? AND user_id = ? FOR UPDATE",
             (character_id, user_id),
         )
+        return self.get_relationship(character_id, user_id) if row else None
 
     # ------------------------------------------------------------------- state
     def save_state(self, state: Any) -> None:

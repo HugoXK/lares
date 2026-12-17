@@ -244,6 +244,16 @@ Rollback to a turn
 
 **Responses**: `200`
 
+## POST /v1/conversations/{conversationId}/persona
+
+Switch conversation persona version
+
+**Parameters**
+
+- `conversationId` in `path` (required)
+
+**Responses**: `200`
+
 ## PATCH /v1/memories/{memoryId}
 
 Correct a relic
@@ -278,12 +288,13 @@ Returns the relic's kind, text and scope plus the turn that produced it: source_
 
 ## GET /v1/relationships/{characterId}
 
-Affinity and level
+Relationship state, decayed view, and recent events
 
 **Parameters**
 
 - `characterId` in `path` (required)
 - `user_id` in `query`
+- `limit` in `query`
 
 **Responses**: `200`
 
@@ -699,4 +710,14 @@ Forget a relic as an agent tool
 Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.
 
 **Responses**: `200`, `400`, `403`
+
+## GET /v1/worlds/{worldId}/facts
+
+One world's facts for the caller's tenant (operator read)
+
+**Parameters**
+
+- `worldId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
 
