@@ -25,11 +25,24 @@ Kinds: `check_in`, `memory_callback`, `event_invite`, `follow_up`, `celebration`
 ```text
 utility = 1.0 * relationship_gain
         + 1.0 * event_value
+        + 0.5 * trust
+        - 1.0 * tension
         - 1.5 * interruption_cost
         - 0.5 * cost
 ```
 
-Weights are configurable per character and per market.
+Weights are configurable per character and per market. When the request names
+both `character_id` and `user_id`, the service reads the pair's relationship
+state decayed to the decision clock `now`; the request body cannot supply or
+override `trust` or `tension`. Naming a `user_id` other than the caller's own
+requires an admin or service credential: an ordinary member gets a
+`subject_mismatch` refusal before any relationship read, and a request with no
+principal keeps the unauthenticated deployment's behavior. The posture is
+returned on the decision (and on its trace as `relationship_trust` /
+`relationship_tension`), and each `utilities` row reports its `relationship`
+contribution; selected candidate rows also carry the applied `trust` and
+`tension` values. Neutral state adds zero, so existing callers keep their
+scores.
 
 ## 4. Constraints
 

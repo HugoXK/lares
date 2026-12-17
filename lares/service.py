@@ -209,7 +209,7 @@ from .persona import (
 )
 from .pii import detect as detect_pii
 from .planner import plan as plan_proactive
-from .proactive import Candidate
+from .proactive import Candidate, relationship_utility
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
 from .promptguard import (
@@ -9383,6 +9383,23 @@ class App:
 
         character_id = payload.get("character_id")
         user_id = payload.get("user_id")
+        if character_id and current_principal():
+            self._require_character(str(character_id))
+        relationship = None
+        if (isinstance(character_id, str) and character_id
+                and isinstance(user_id, str) and user_id):
+            # The relationship read is user-scoped: naming another subject is
+            # a read admission decision, not a free lookup (#803 review B1).
+            if current_principal():
+                self._admission_subject(user_id)
+            decayed = self.repo.decayed_relationship(character_id, user_id, now)
+            relationship = {
+                "trust": round(float(decayed["trust"]), 6),
+                "tension": round(float(decayed["tension"]), 6),
+            }
+            for candidate in candidates:
+                candidate.trust = relationship["trust"]
+                candidate.tension = relationship["tension"]
 
         # The base policy already drops opt-outs, mute/snooze, quiet hours and
         # an explicit sent_today. Restraint is the second gate: it reads the
@@ -9478,7 +9495,11 @@ class App:
         result = {
             "selected": [asdict(candidate) for candidate in selected],
             "utilities": [
-                {"kind": candidate.kind, "utility": candidate_utility(candidate)}
+                {
+                    "kind": candidate.kind,
+                    "utility": candidate_utility(candidate),
+                    "relationship": relationship_utility(candidate),
+                }
                 for candidate in candidates
             ],
             "restraint": outcomes,
@@ -9508,11 +9529,12 @@ class App:
                     "min_gap": min_gap,
                     "opt_in": bool(state.get("opt_in", True)),
                     "quiet": [quiet_hours[0], quiet_hours[1]],
+                    "relationship_trust": relationship["trust"] if relationship else 0.0,
+                    "relationship_tension": relationship["tension"] if relationship else 0.0,
                 }
             )
-
-        if character_id and current_principal():
-            self._require_character(str(character_id))
+        if relationship is not None:
+            result["relationship"] = relationship
 
         # P34a: a selected send is composed from one relic the caller already
         # has, and the plan is recorded with the decision so the row explains
