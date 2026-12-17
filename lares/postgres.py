@@ -1292,6 +1292,12 @@ class PostgresRepository(SqliteRepository):
         "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT DO NOTHING"
     )
+    _PERSONA_EXPOSURE_INSERT_IGNORE = (
+        "INSERT INTO persona_exposures "
+        "(id, experiment_id, conversation_id, arm, persona_version_id, "
+        "algorithm, experiment_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
+    )
 
     def _lock_persona_character(self, character_id: str) -> None:
         # #28: a reviewed apply reads the current base, then inserts; two

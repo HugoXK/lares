@@ -45,7 +45,7 @@ from .audit import (
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
-from .experiments import parse_experiment
+from .experiments import assignment_record, parse_experiment
 from .extractor import evidence_error
 from .memory import (
     Memory,
@@ -345,6 +345,16 @@ class PersonaExperimentConflict(ValueError):
         super().__init__(
             f"persona experiment {name!r} already exists with a different "
             "definition"
+        )
+        self.name = name
+
+
+class PersonaExposureConflict(ValueError):
+    """A stored exposure disagrees with the deterministic assignment (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"stored persona exposure for {name!r} disagrees with assignment"
         )
         self.name = name
 
@@ -1606,6 +1616,10 @@ _PERSONA_EXPERIMENT_FIELDS = (
     "id", "character_id", "name", "definition_hash", "definition_json",
     "created_at", "created_by",
 )
+_PERSONA_EXPOSURE_FIELDS = (
+    "id", "experiment_id", "conversation_id", "arm",
+    "persona_version_id", "algorithm", "experiment_hash", "created_at",
+)
 
 
 def _persona_experiment_record(
@@ -1680,6 +1694,74 @@ class _PersonaExperimentStore:
     def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(
             self._experiment_rows(str(character_id or "")),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+    def record_persona_exposure(
+        self, *, character_id: str, name: str, conversation_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        experiment_row = self.get_persona_experiment(character_id, name)
+        experiment = parse_experiment(experiment_row["definition"])
+        if experiment.definition_hash != experiment_row["definition_hash"]:
+            raise PersonaExposureConflict(experiment_row["name"])
+        conversation = self.get_conversation(
+            str(conversation_id or ""), tenant_id=tenant_id
+        )
+        if (
+            conversation is None
+            or conversation["character_id"] != experiment_row["character_id"]
+        ):
+            raise BadRequest(
+                "conversation not found for this character and tenant"
+            )
+        stored = self._exposure_find(
+            experiment_row["id"], conversation["id"]
+        )
+        if stored is None:
+            assignment = assignment_record(experiment, conversation["id"])
+            record = {
+                "id": "pxp_" + uuid.uuid4().hex[:16],
+                "experiment_id": experiment_row["id"],
+                "conversation_id": conversation["id"],
+                "arm": assignment["arm"],
+                "persona_version_id": assignment["persona_version_id"],
+                "algorithm": assignment["algorithm"],
+                "experiment_hash": assignment["experiment_hash"],
+                "created_at": time.time(),
+            }
+            self._exposure_insert(record)
+            stored = self._exposure_find(
+                experiment_row["id"], conversation["id"]
+            )
+        if stored is None:
+            raise RuntimeError("persona exposure insert was ignored without a row")
+        expected = assignment_record(experiment, stored["conversation_id"])
+        if (
+            stored["algorithm"], stored["experiment_hash"],
+            stored["arm"], stored["persona_version_id"],
+        ) != (
+            expected["algorithm"], expected["experiment_hash"],
+            expected["arm"], expected["persona_version_id"],
+        ):
+            raise PersonaExposureConflict(experiment_row["name"])
+        return stored
+    def get_persona_exposure(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        return self._exposure_find(
+            str(experiment_id or ""), str(conversation_id or "")
+        )
+    def list_persona_exposures(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return sorted(
+            self._exposure_rows(str(experiment_id or "")),
             key=lambda row: (row["created_at"], row["id"]),
         )
 
@@ -2984,6 +3066,14 @@ class Repository(Protocol):
         self, character_id: str, name: str
     ) -> Dict[str, Any]: ...
     def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def record_persona_exposure(
+        self, *, character_id: str, name: str, conversation_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+    def get_persona_exposure(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_persona_exposures(self, experiment_id: str) -> List[Dict[str, Any]]: ...
     def diff_persona_versions(
         self, old_id: str, new_id: str
     ) -> List[Tuple[str, Any, Any]]: ...
@@ -4021,6 +4111,30 @@ class InMemoryRepository(
         ) is not None:
             return
         self.persona_experiments[record["id"]] = copy.deepcopy(record)
+
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_exposures.values():
+            if (
+                row["experiment_id"] == experiment_id
+                and row["conversation_id"] == conversation_id
+            ):
+                return copy.deepcopy(row)
+        return None
+
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return [
+            copy.deepcopy(row)
+            for row in self.persona_exposures.values()
+            if row["experiment_id"] == experiment_id
+        ]
+
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        if self._exposure_find(
+            record["experiment_id"], record["conversation_id"]
+        ) is None:
+            self.persona_exposures[record["id"]] = copy.deepcopy(record)
 
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
@@ -7805,6 +7919,12 @@ class SqliteRepository(
         "(id, character_id, name, definition_hash, definition_json, "
         "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)"
     )
+    _PERSONA_EXPOSURE_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_exposures "
+        "(id, experiment_id, conversation_id, arm, persona_version_id, "
+        "algorithm, experiment_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
 
     def save_character(self, character: Dict[str, Any]) -> None:
         self._execute(
@@ -8118,6 +8238,45 @@ class SqliteRepository(
         self._execute(
             self._PERSONA_EXPERIMENT_INSERT_IGNORE,
             tuple(record[field] for field in _PERSONA_EXPERIMENT_FIELDS),
+        )
+
+    @staticmethod
+    def _exposure_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "experiment_id": row["experiment_id"],
+            "conversation_id": row["conversation_id"],
+            "arm": row["arm"],
+            "persona_version_id": row["persona_version_id"],
+            "algorithm": row["algorithm"],
+            "experiment_hash": row["experiment_hash"],
+            "created_at": row["created_at"],
+        }
+
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_exposures "
+            "WHERE experiment_id = ? AND conversation_id = ?",
+            (experiment_id, conversation_id),
+        )
+        return self._exposure_from_row(row) if row else None
+
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._exposure_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_exposures WHERE experiment_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (experiment_id,),
+            )
+        ]
+
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_EXPOSURE_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_EXPOSURE_FIELDS),
         )
 
     def append_message(self, message: Dict[str, Any]) -> None:
