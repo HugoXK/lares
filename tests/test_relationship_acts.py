@@ -133,6 +133,15 @@ class DialogueActTests(unittest.TestCase):
             "I never said, \"He told me, \"I'm sorry.\"\"",
             '我没说:"他说:"我恨你。""',
             '我没说:"他说:"对不起。""',
+            # Nested same-style quotes may themselves be unclosed.
+            'I never said, "He said "I\'m sorry',
+            "我没说：“他说“对不起",
+            # Ordinary reporting-clause object words and ellipses keep the
+            # leading negation attached to the quoted object.
+            'I never told anyone, "I hate you."',
+            'I never said anything at all, "I hate you."',
+            'I never said a word, "I\'m sorry."',
+            'I never said... "I hate you."',
         ):
             with self.subTest(text=neutral):
                 self.assertIsNone(classify_dialogue_act(neutral))
@@ -313,9 +322,15 @@ class DialogueActServiceTests(unittest.TestCase):
             'I never said, "He said, "I hate you.""',
             'I never said: "He said: "I hate you.""',
             "I never said, \"He told me, \"I'm sorry.\"\"",
+            'I never said, "He said "I\'m sorry',
+            "我没说：“他说“对不起",
             "我没说：“他说“我恨你。””",
             '我没说:"他说:"我恨你。""',
             '我没说:"他说:"对不起。""',
+            'I never told anyone, "I hate you."',
+            'I never said anything at all, "I hate you."',
+            'I never said a word, "I\'m sorry."',
+            'I never said... "I hate you."',
         )
         for turn, text in enumerate(probes, start=2):
             with self.subTest(text=text):

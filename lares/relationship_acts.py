@@ -75,12 +75,17 @@ _QUOTE_PAIRS = (
 #: to split the negation's scope: ``I never said, "..."`` is one clause, while
 #: ``I'm not angry, "you're wrong."`` is two and must still yield ``conflict``.
 _REPORTING_TAIL = (
-    r"(?:\s+(?:(?:to|at|about|for|with|of)\s+(?:you|me|him|her|them|us)\b|"
-    r"that\b|this\b|it\b|so\b|anything\b|something\b|nothing\b|such\b|"
+    r"(?:\s+(?:(?:to|at|about|for|with|of)\s+"
+    r"(?:you|me|him|her|them|us|anyone|someone|everyone|nobody|no\s+one|"
+    r"people|anybody|somebody|everybody)\b|"
+    r"that\b|this\b|it\b|so\b|anything(?:\s+at\s+all)?\b|"
+    r"something(?:\s+like\s+that)?\b|nothing\b|such\b|"
+    r"at\s+all\b|a\s+(?:single\s+)?word\b|a\s+thing\b|"
     r"already\b|before\b|aloud\b|out\s+loud\b|the\s+words?\b))*"
 )
 _REPORTING_END = re.compile(
-    r"\b(?:said|says?|told(?:\s+(?:you|me|him|her|them|us))?|claimed?|"
+    r"\b(?:said|says?|told(?:\s+(?:you|me|him|her|them|us|anyone|someone|"
+    r"everyone|nobody|no\s+one|people|anybody|somebody|everybody))?|claimed?|"
     r"stated?|mentioned?|admitted?|implied|meant?|wrote|writes?)\b"
     + _REPORTING_TAIL + r"\s*$|"
     r"(?:说(?:过)?|讲(?:过)?|提到(?:过)?|表示(?:过)?|写道?)"
@@ -117,7 +122,7 @@ def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
         if opening == closing:
             # Same-style quotes can nest (``He said "I hate you."``). Pair them
             # with a stack and treat a quote after a reporting introducer as
-            # opening a nested quotation when another same-style quote remains.
+            # opening a nested quotation, including an unclosed nested quote.
             stack = []
             for index, char in enumerate(text):
                 if char != opening:
@@ -136,8 +141,7 @@ def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
                 inner = text[stack[-1] + 1:index]
                 next_char = text[index + 1] if index + 1 < len(text) else ""
                 nested = (
-                    text.find(opening, index + 1) >= 0
-                    and next_char != ""
+                    next_char != ""
                     and next_char not in _QUOTE_CLOSING_FOLLOW
                     and _reporting_introducer_ends(inner)
                 )
@@ -218,6 +222,11 @@ def _layer_negated(
     before = _list_tail_stripped(cleaned)
     if before != stripped and _REPORTING_END.search(before):
         return _negated_in_clause(before)
+    ellipsis = re.search(r"(?:\.{3,}|…)\s*$", cleaned)
+    if ellipsis is not None:
+        introducer = cleaned[:ellipsis.start()].rstrip()
+        if _REPORTING_END.search(introducer):
+            return _negated_in_clause(introducer)
     return _negated_in_clause(cleaned)
 
 
