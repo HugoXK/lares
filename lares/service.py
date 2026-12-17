@@ -3889,6 +3889,7 @@ class App:
             raise ApiError(400, "bad_request", str(error)) from error
         existing = None
         with self.repo.transaction():
+            self.repo.lock_persona_experiment(character_id, parsed.name)
             try:
                 existing = self.repo.get_persona_experiment(
                     character_id, parsed.name

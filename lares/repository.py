@@ -1547,6 +1547,15 @@ def _persona_experiment_record(
 class _PersonaExperimentStore:
     """Immutable experiment definitions shared by both adapters (#28)."""
 
+    def lock_persona_experiment(self, character_id: str, name: str) -> None:
+        """Serialise experiment definition creation per character and name.
+
+        The in-memory adapter is thread-unsafe and SQLite writes under BEGIN
+        IMMEDIATE; Postgres runs concurrent connections, so it overrides this
+        with a transaction-scoped advisory lock.
+        """
+        return None
+
     def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
         raise NotImplementedError
     def _experiment_find(
@@ -2949,6 +2958,7 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
     def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def lock_persona_experiment(self, character_id: str, name: str) -> None: ...
     def save_persona_experiment(
         self, *, character_id: str, payload: Mapping[str, Any],
         created_by: str = "system",
