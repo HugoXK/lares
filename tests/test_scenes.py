@@ -9,6 +9,7 @@ from test_chat import SpyGateway
 
 from lares.auth import reset_principal, set_principal
 from lares.budget import BudgetGuard
+from lares.errors import LaresError
 from lares.repository import SqliteRepository
 from lares.scenes import select_speaker
 from lares.service import INJECTION_REFUSAL, App
@@ -118,13 +119,22 @@ class SceneTurnTests(unittest.TestCase):
     def test_a_character_outside_the_cast_is_refused(self):
         for policy in ("round_robin", "user_directed"):
             self.app.repo.scenes["scene_1"]["turn_policy"] = policy
-            status, payload = self.app.dispatch(
-                "POST", f"/v1/scenes/{self.scene_id}/turns",
-                {"text": "Speak.", "character_id": "chr_outsider"},
-            )
+            with self.assertRaises(LaresError) as caught:
+                self.app.post_scene_turn(
+                    self.scene_id,
+                    {"text": "Speak.", "character_id": "chr_outsider"},
+                )
             self.assertEqual(
-                (status, payload["error"]["code"]), (400, "bad_request")
+                (caught.exception.status, caught.exception.code),
+                (400, "bad_request"),
             )
+        self.assertEqual(self.app.list_messages(self.conversation["id"]), [])
+
+    def test_the_turn_route_is_not_served_until_the_spec_lands(self):
+        status, payload = self.app.dispatch(
+            "POST", f"/v1/scenes/{self.scene_id}/turns", {"text": "Hello."}
+        )
+        self.assertEqual((status, payload["error"]["code"]), (404, "not_found"))
         self.assertEqual(self.app.list_messages(self.conversation["id"]), [])
 
     def test_a_scene_turn_writes_memory_for_one_character_only(self):
@@ -148,11 +158,13 @@ class SceneTurnTests(unittest.TestCase):
 
     def test_unknown_stored_policy_is_a_typed_400(self):
         self.app.repo.scenes["scene_1"]["turn_policy"] = "director"
-        status, payload = self.app.dispatch(
-            "POST", f"/v1/scenes/{self.scene_id}/turns", {"text": "Hello."}
+        with self.assertRaises(LaresError) as caught:
+            self.app.post_scene_turn(self.scene_id, {"text": "Hello."})
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (400, "bad_request"),
         )
-        self.assertEqual((status, payload["error"]["code"]), (400, "bad_request"))
-        self.assertIn("director", payload["error"]["message"])
+        self.assertIn("director", caught.exception.message)
 
 
 class SceneRestartTests(unittest.TestCase):
@@ -221,11 +233,10 @@ class SceneSafetyAndGuardTests(unittest.TestCase):
         _seed_spend(self.app.repo, self.character["id"])
         self._guard()
 
-        status, payload = self.app.dispatch(
-            "POST", f"/v1/scenes/{self.scene_id}/turns",
+        payload = self.app.post_scene_turn(
+            self.scene_id,
             {"text": "Hello.", "character_id": self.other["id"]},
         )
-        self.assertEqual(status, 200, payload)
         self.assertEqual(
             payload["speaker"]["character_id"], self.other["id"]
         )
@@ -235,12 +246,15 @@ class SceneSafetyAndGuardTests(unittest.TestCase):
         _seed_spend(self.app.repo, self.other["id"])
         self._guard()
 
-        status, payload = self.app.dispatch(
-            "POST", f"/v1/scenes/{self.scene_id}/turns",
-            {"text": "Hello.", "character_id": self.other["id"]},
+        with self.assertRaises(LaresError) as caught:
+            self.app.post_scene_turn(
+                self.scene_id,
+                {"text": "Hello.", "character_id": self.other["id"]},
+            )
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (402, "quota_exceeded"),
         )
-        self.assertEqual(status, 402)
-        self.assertEqual(payload["error"]["code"], "quota_exceeded")
         self.assertEqual(
             self.app.get_conversation(self.conversation["id"])["turn"], 0
         )
@@ -268,12 +282,15 @@ class SceneSafetyAndGuardTests(unittest.TestCase):
             self.scene_id, foreign["id"], "cast", 20.0
         )
 
-        status, payload = self.app.dispatch(
-            "POST", f"/v1/scenes/{self.scene_id}/turns",
-            {"text": "Hello.", "character_id": foreign["id"]},
+        with self.assertRaises(LaresError) as caught:
+            self.app.post_scene_turn(
+                self.scene_id,
+                {"text": "Hello.", "character_id": foreign["id"]},
+            )
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (404, "not_found"),
         )
-        self.assertEqual(status, 404)
-        self.assertEqual(payload["error"]["code"], "not_found")
         self.assertEqual(
             self.app.get_conversation(self.conversation["id"])["turn"], 0
         )
