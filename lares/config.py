@@ -220,6 +220,12 @@ class Config:
     age_gate_mode: str = "off"
     age_region: str = "US"
     age_matrix_path: Optional[str] = None
+    #: #30: the output-side knowledge guard. ``off`` never reads the hidden
+    #: set, ``audit`` records the decision and delivers, ``block`` withholds a
+    #: reply that states a fact the character may not know.
+    world_spoiler_guard: str = "block"
+    #: Upper bound on the hidden facts one reply is scanned against.
+    world_spoiler_max_facts: int = 500
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -264,6 +270,19 @@ class Config:
         if age_gate_mode not in ("off", "require"):
             raise ValueError("LARES_AGE_GATE must be off or require")
         age_region = os.getenv("LARES_AGE_REGION", "US").strip().upper()
+        # #30: an unknown mode must fail here, at startup, not on the first
+        # chat call -- a typo that silently reverted to ``off`` would turn the
+        # output-side knowledge guard into a comment.
+        world_spoiler_guard = os.getenv(
+            "LARES_WORLD_SPOILER_GUARD", "block"
+        ).strip().lower()
+        if world_spoiler_guard not in ("off", "audit", "block"):
+            raise ValueError(
+                "LARES_WORLD_SPOILER_GUARD must be off, audit, or block"
+            )
+        world_spoiler_max_facts = _env_int("LARES_WORLD_SPOILER_MAX_FACTS", 500)
+        if world_spoiler_max_facts < 1:
+            raise ValueError("LARES_WORLD_SPOILER_MAX_FACTS must be at least 1")
         return cls(
             host=os.getenv("LARES_HOST", "127.0.0.1"),
             port=_env_int("LARES_PORT", 8787),
@@ -364,6 +383,8 @@ class Config:
             age_gate_mode=age_gate_mode,
             age_region=age_region,
             age_matrix_path=os.getenv("LARES_AGE_MATRIX") or None,
+            world_spoiler_guard=world_spoiler_guard,
+            world_spoiler_max_facts=world_spoiler_max_facts,
         )
 
     @property

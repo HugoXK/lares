@@ -186,10 +186,22 @@ Two limits belong to the caller: a fact with fewer than two salient terms can
 only be caught verbatim, and a reply that echoes the user's own words is
 indistinguishable from a leak until the wiring compares the two.
 
-**This slice is the detector and the read contract only.** No generation path
-calls it, no reply is withheld and no decision is recorded; where a hit blocks
-or downgrades a reply, the `world_spoiler` decision and the operator knob are
-the next slice.
+**Wiring (P27g).** Every reply on the chat, regenerate and compat paths is
+scanned against the hidden set after the safety screen and before the turn is
+stored. `LARES_WORLD_SPOILER_GUARD` picks the behaviour: `block` (the default)
+withholds the reply and answers `422 world_spoiler` carrying the fact ids and
+scores only, `audit` records the decision and delivers, `off` never reads the
+hidden set at all. A tenant with no hidden facts pays nothing and records
+nothing. One `world_spoiler` decision is written per scanned reply — including a
+clean one — with `hidden_count`, `scanned_count`, `hit_count` and `max_score`,
+so an operator can answer "did the guard run on this turn" and not only "did it
+fire"; `lares audit` reads it like any other decision.
+
+Two limits are honest. The detector is lexical, so a paraphrase that replaces
+every content word with a synonym passes. And on the streaming path the text is
+already on the wire when the guard runs: the decision is recorded, the turn is
+left unstored and the payload reports the hits, but the leak cannot be un-sent —
+a pre-delivery streaming scan is the next slice.
 
 ## 8. Pinned persona versions
 
