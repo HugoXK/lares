@@ -5,6 +5,20 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Existing security events now feed the ledger, and operators can verify or
+  export it (#47)**: a `401` is chained as `auth.failure` under the explicit
+  `unauthenticated` tenant; every `append_moderation` caller goes through one
+  helper that chains `moderation.decision`; and the `billing.webhook` event is
+  projected by an allowlist. The projection carries ids, actions, labels and
+  hashes, never message text or the free-text moderation `reason`. An audit
+  failure fails a moderation or billing action rather than claiming success;
+  an authentication failure still returns `401` and logs the broken store.
+  `lares audit verify --from --to [--json]` names the exact first divergence,
+  and `lares audit export --from --to --out` writes a `0600` JSONL bundle plus
+  its manifest, re-reads the file from disk, and deletes it unless that copy
+  verifies. Signed anchors, partitioning, and the nightly verifier remain
+  follow-ups on the card.
+
 - **Media is quarantined until a scan and a reviewer approve it (#46)**: new
   `POST /v1/media` uploads are stored as `quarantined` and a `media_scan` job
   runs the scanner port. `GET /v1/media/{id}` refuses with `409` until the

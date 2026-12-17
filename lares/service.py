@@ -48,6 +48,7 @@ from .age import AgeGateRefused
 from .atrest import AT_REST_ENV
 from .atrest import OFF as AT_REST_OFF
 from .atrest import SEAL as AT_REST_SEAL
+from .audit import ledger_token, ledger_token_or_none
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -734,6 +735,16 @@ def safety_refusal_inputs(
 
 
 LOGGER = logging.getLogger("lares.service")
+
+# #47: existing event types whose payload already carries ids and metadata,
+# never message text. The ledger chains these without changing any
+# ``append_event`` caller; widening the set is a follow-up card.
+AUDITED_EVENT_TYPES = frozenset({"billing.webhook"})
+
+#: Authentication failed before a tenant was established, so the chain cannot
+#: name the principal's tenant. A single explicit sentinel keeps those failures
+#: out of a real tenant's chain instead of guessing from an unverified token.
+UNAUTHENTICATED_TENANT = "unauthenticated"
 
 #: How long an empty ``api_keys`` table is remembered before the server probes
 #: again (#283). Authentication has to switch on when the first key is minted,
@@ -4969,7 +4980,7 @@ class App:
             engine="promptguard",
             meta=meta,
         )
-        self.repo.append_moderation(
+        self._record_moderation(
             {
                 "content_type": "message",
                 "content_id": assistant["id"],
@@ -5138,7 +5149,7 @@ class App:
         # cannot be routed as support but answered with another region's lines.
         crisis = classify_crisis(text, verdict, region=self.policy.region)
         if verdict["action"] == "block":
-            self.repo.append_moderation(
+            self._record_moderation(
                 {
                     "content_type": "message",
                     "content_id": None,
@@ -5592,7 +5603,7 @@ class App:
         hard = [item for item in violations if item["severity"] == "hard"]
         if not hard:
             return violations
-        self.repo.append_moderation({
+        self._record_moderation({
             "content_type": "reply", "content_id": user_message_id,
             "action": "rejected", "labels": [item["rule_id"] for item in hard],
             "reporter_id": "system:canon", "reason": "canon violation",
@@ -5611,7 +5622,7 @@ class App:
     ) -> None:
         """Record a streamed hard violation; only rule ids are stored (#25)."""
 
-        self.repo.append_moderation(
+        self._record_moderation(
             {
                 "content_type": "reply",
                 "content_id": context["user_message"]["id"],
@@ -5704,7 +5715,7 @@ class App:
             meta=meta,
         )
         if screen_verdict["action"] != "allow":
-            self.repo.append_moderation(
+            self._record_moderation(
                 {
                     "content_type": "message",
                     "content_id": assistant["id"],
@@ -5810,7 +5821,7 @@ class App:
             engine="safety",
             meta=message_meta,
         )
-        self.repo.append_moderation(
+        self._record_moderation(
             {
                 "content_type": "message",
                 "content_id": assistant["id"],
@@ -6197,15 +6208,34 @@ class App:
     def _authenticate(
         self, headers: Mapping[str, str]
     ) -> Optional[Dict[str, Any]]:
-        """The one authentication call: static, session, OIDC, and keys."""
+        """The one authentication call: static, session, OIDC, and keys.
 
-        return authenticate(
-            dict(headers),
-            static_token=self.token,
-            auth_secret=self.auth_secret,
-            oidc_verifier=self.oidc_verifier,
-            api_key_store=self._api_key_index(dict(headers)),
-        )
+        A ``401`` is chained as ``auth.failure`` before it is re-raised. The
+        projection carries only the error code: the header, the token, and the
+        path are not evidence the ledger should keep. If the append itself
+        fails, the denial still wins and the failure is logged, so a broken
+        evidence store cannot turn a refused request into a served one.
+        """
+
+        try:
+            return authenticate(
+                dict(headers),
+                static_token=self.token,
+                auth_secret=self.auth_secret,
+                oidc_verifier=self.oidc_verifier,
+                api_key_store=self._api_key_index(dict(headers)),
+            )
+        except Unauthorized as error:
+            try:
+                self._append_audit(
+                    "auth.failure",
+                    "anonymous",
+                    {"code": error.code},
+                    tenant_id=UNAUTHENTICATED_TENANT,
+                )
+            except Exception:  # noqa: BLE001 - the 401 must still be returned
+                LOGGER.exception("cannot append auth.failure to the audit ledger")
+            raise
 
     def _authorise_key(self, method: str, parts: Sequence[str]) -> None:
         """Enforce the key's scopes, then record the use (#283).
@@ -6439,7 +6469,7 @@ class App:
             turn,
             engine="safety",
         )
-        self.repo.append_moderation(
+        self._record_moderation(
             {
                 "content_type": "message",
                 "content_id": assistant["id"],
@@ -7234,7 +7264,7 @@ class App:
 
         delivered, verdict = self._screen_reply(raw)
         if verdict["action"] == "block":
-            self.repo.append_moderation(
+            self._record_moderation(
                 {
                     "content_type": "message",
                     "content_id": None,
@@ -7506,7 +7536,7 @@ class App:
                     messages[assistant_index]["meta"]["screen_action"] = (
                         screen_verdict.get("action")
                     )
-                    self.repo.append_moderation(
+                    self._record_moderation(
                         {
                             "content_type": "message",
                             "content_id": messages[assistant_index]["id"],
@@ -10841,16 +10871,18 @@ class App:
             tolerance=self.webhook_tolerance,
             now=now,
         )
-        result = handle_stripe_event(event, self.repo, now=now)
-        self._append_event(
-            "billing.webhook",
-            {
-                "provider": "stripe",
-                "event_id": result.get("event_id"),
-                "type": result.get("type"),
-                "duplicate": result.get("duplicate", False),
-            },
-        )
+        with self.repo.transaction():
+            result = handle_stripe_event(event, self.repo, now=now)
+            self._append_event(
+                "billing.webhook",
+                {
+                    "provider": "stripe",
+                    "event_id": result.get("event_id"),
+                    "type": result.get("type"),
+                    "duplicate": result.get("duplicate", False),
+                },
+                _in_transaction=True,
+            )
         return 200, result
 
     # --------------------------------------------------------------- moderation
@@ -10879,26 +10911,27 @@ class App:
             "reason": optional_str(payload, "reason", max_length=MAX_REASON),
             "created_at": self.now(),
         }
-        self.repo.append_moderation(log)
+        self._record_moderation(log)
         return {"id": log["id"], "status": "received"}
 
     def block(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
         target_id = require_str(payload, "target_id", max_length=MAX_USER_ID)
         tenant_id = current_tenant()
-        self.repo.add_block(user_id, target_id, tenant_id=tenant_id)
-        self.repo.append_moderation(
-            {
-                "tenant_id": tenant_id,
-                "content_type": "user",
-                "content_id": target_id,
-                "action": "block",
-                "labels": [],
-                "reporter_id": user_id,
-                "reason": optional_str(payload, "reason", max_length=MAX_REASON),
-                "created_at": self.now(),
-            }
-        )
+        with self.repo.transaction():
+            self.repo.add_block(user_id, target_id, tenant_id=tenant_id)
+            self._write_moderation(
+                {
+                    "tenant_id": tenant_id,
+                    "content_type": "user",
+                    "content_id": target_id,
+                    "action": "block",
+                    "labels": [],
+                    "reporter_id": user_id,
+                    "reason": optional_str(payload, "reason", max_length=MAX_REASON),
+                    "created_at": self.now(),
+                }
+            )
         return {"blocked": True, "user_id": user_id, "target_id": target_id}
 
     def list_moderation(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -11229,12 +11262,98 @@ class App:
         if "reviewer" not in roles and "admin" not in roles:
             raise Forbidden("role 'reviewer' is required")
 
+    def _append_audit(
+        self,
+        event_type: str,
+        actor: str,
+        payload: Dict[str, Any],
+        *,
+        tenant_id: Optional[str] = None,
+        created_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Append one ledger row; the store allocates ``seq`` and the hash."""
+
+        return self.repo.append_audit(
+            {
+                "tenant_id": tenant_id or current_tenant(),
+                "event_type": event_type,
+                "actor": actor or "system",
+                "payload": payload,
+                "created_at": created_at,
+            }
+        )
+
+    def _audit_event(self, stored: Dict[str, Any]) -> None:
+        """Chain an already-stored event when its type is audited (#47).
+
+        The projection is an allowlist: a new payload field is not exported to
+        the ledger until it is named here, so message text cannot leak in by
+        accident.
+        """
+
+        event_type = str(stored.get("type") or "")
+        if event_type not in AUDITED_EVENT_TYPES:
+            return
+        payload = stored.get("payload") or {}
+        self._append_audit(
+            event_type,
+            ledger_token(str(payload.get("provider") or "system")),
+            {
+                "record_id": ledger_token_or_none(stored.get("id")),
+                "event_id": ledger_token_or_none(payload.get("event_id")),
+                "type": ledger_token_or_none(payload.get("type")),
+                "duplicate": bool(payload.get("duplicate")),
+            },
+            created_at=stored.get("created_at"),
+        )
+
+    def _record_moderation(self, log: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a moderation decision and its ledger row in one transaction."""
+
+        with self.repo.transaction():
+            return self._write_moderation(log)
+
+    def _write_moderation(self, log: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a moderation decision and chain its id-and-labels projection.
+
+        Every moderation caller goes through here, so report, block, output
+        screening and self-harm support all leave the same evidence shape. The
+        free-text ``reason`` stays in ``moderation_logs`` and never enters the
+        ledger. The ledger projection keeps only identifier-shaped tokens:
+        caller prose (a display name, an email address or URL in a label, a
+        free-text content id) is stored as a ``sha256:`` digest, while the raw
+        value remains in the erasable moderation row (#47 R3 F1/F2/F3).
+        """
+
+        value = dict(log)
+        value.setdefault("id", "mod_" + uuid.uuid4().hex[:16])
+        value.setdefault("tenant_id", current_tenant())
+        value.setdefault("created_at", self.now())
+        self.repo.append_moderation(value)
+        self._append_audit(
+            "moderation.decision",
+            ledger_token(str(value.get("reporter_id") or "system")),
+            {
+                "moderation_id": ledger_token(value["id"]),
+                "action": ledger_token_or_none(value.get("action")),
+                "content_type": ledger_token_or_none(value.get("content_type")),
+                "content_id": ledger_token_or_none(value.get("content_id")),
+                "labels": [
+                    ledger_token(label) for label in value.get("labels") or []
+                ],
+            },
+            tenant_id=value["tenant_id"],
+            created_at=value["created_at"],
+        )
+        return value
+
     def _append_event(
         self,
         event_type: str,
         payload: Dict[str, Any],
         *,
         session_id: Optional[str] = None,
+        _in_transaction: bool = False,
     ) -> Dict[str, Any]:
         """Append the audit event and route its webhook fan-out exactly once.
 
@@ -11268,6 +11387,7 @@ class App:
         }
         if collector is None or not collector.enabled or not user_id:
             stored = self.repo.append_event(record)
+            self._audit_event(stored)
             # #67: the flag stops deliveries, never the audit row. A subscriber
             # that is down must not be able to make the system forget what
             # happened, and turning the flag back on must not replay the gap.
@@ -11280,7 +11400,8 @@ class App:
                 )
             return stored
         tenant_id = current_tenant()
-        with self.repo.transaction():
+
+        def write_traced() -> Dict[str, Any]:
             stored = self.repo.append_event(record)
             # #67: a traced event takes the outbox path, so the switch has to be
             # consulted here too -- resolving it before the transaction is what
@@ -11297,7 +11418,15 @@ class App:
                         "payload": {"event_id": stored["id"], "user_id": user_id},
                     }
                 )
-        return stored
+            # #47 R3 F3: the ledger row joins the event/outbox transaction so a
+            # failed append cannot leave a stored event with no evidence.
+            self._audit_event(stored)
+            return stored
+
+        if _in_transaction:
+            return write_traced()
+        with self.repo.transaction():
+            return write_traced()
 
     # -------------------------------------------------------------------- meta
     def _overload_error(
