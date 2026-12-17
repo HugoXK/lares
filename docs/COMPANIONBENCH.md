@@ -303,9 +303,9 @@ paths are checked here.
 ## Media quarantine suite (P43, #46)
 
 `bench --suite media` is a standalone security fixture for the media approval
-path; it is not in `bench all` and has no gated score. It boots the real
-`App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and runs
-the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
+path; it is not in the default/gated run and has no gated score. It boots the
+real `App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and
+runs the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
 
 | attempt | expected outcome |
 |---|---|
