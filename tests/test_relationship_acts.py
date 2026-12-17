@@ -88,6 +88,19 @@ class DialogueActTests(unittest.TestCase):
         self.assertEqual(classify_dialogue_act("I don't hate you, but I'm sorry.").name, "apology")
         self.assertEqual(classify_dialogue_act("I'm not angry, you're wrong.").name, "conflict")
 
+    def test_quoted_cues_after_negated_reporting_verbs_and_chinese_milestone(self):
+        for neutral in (
+            'I never said: "I\'m sorry."',
+            'I never said, "I hate you."',
+            "我们做到了。",
+            "我们做到了！",
+        ):
+            with self.subTest(text=neutral):
+                self.assertIsNone(classify_dialogue_act(neutral))
+        self.assertEqual(classify_dialogue_act('I said, "I\'m sorry."').name, "apology")
+        self.assertEqual(classify_dialogue_act('I said: "I hate you."').name, "boundary_violation")
+        self.assertEqual(classify_dialogue_act("纪念日快乐！").name, "milestone")
+
     def test_invalid_input_is_rejected_and_length_is_bounded(self):
         for bad in (None, 7, ["sorry"]):
             with self.subTest(bad=bad):

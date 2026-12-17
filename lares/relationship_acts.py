@@ -62,6 +62,7 @@ _LEADING_NEGATION = re.compile(
     r"haven't|hasn't|hadn't|shouldn't|couldn't|mustn't|mightn't|ain't)\b|"
     r"(?:不|没|未|别|莫|勿|无|非)"
 )
+_QUOTE_OPENERS = ("\"", "'", "\u201c", "\u2018", "\u300c", "\u300e")
 
 
 def _negated_before(normalized: str, start: int) -> bool:
@@ -69,6 +70,12 @@ def _negated_before(normalized: str, start: int) -> bool:
     prefix = normalized[:start]
     cut = 0
     for separator in _CLAUSE_SEPARATORS.finditer(prefix):
+        # A comma/colon that introduces a quotation ("I never said: \"sorry\"")
+        # does not start a new clause: the quote is the object of the negated
+        # reporting verb, so the cue inside it stays negated.
+        if separator.group(0) in (",", ":") and \
+                prefix[separator.end():].lstrip().startswith(_QUOTE_OPENERS):
+            continue
         cut = separator.end()
     return bool(_LEADING_NEGATION.search(prefix[cut:]))
 
@@ -115,7 +122,7 @@ DIALOGUE_ACT_RULES: Tuple[DialogueActRule, ...] = (
         "milestone", "milestone", 30,
         _compile(
             r"\b(?:happy anniversary|our anniversary|our first (?:date|meeting|kiss)|thank you for (?:everything|being there|staying|always being there)|i(?:'ll| will) never forget (?:this|tonight|today)|i love you)\b",
-            r"(?:纪念日快乐|我们的纪念日|谢谢你(?:一直)?(?:陪着我|为我做的一切|在我身边)|我不会忘记(?:今天|今晚|这一刻)|我们做到了|我爱你|认识你真好)",
+            r"(?:纪念日快乐|我们的纪念日|谢谢你(?:一直)?(?:陪着我|为我做的一切|在我身边)|我不会忘记(?:今天|今晚|这一刻)|我爱你|认识你真好)",
         ),
     ),
     DialogueActRule(
