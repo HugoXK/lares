@@ -5,6 +5,17 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Multi-character scenes (#33)**: migration v26 adds `scenes`, v27 adds the
+  `scene_members` cast, both forward-only and mirrored in SQLite, Postgres and
+  the in-memory store. `round_robin` selects the next speaker deterministically
+  after the most recent assistant speaker (if that member left the cast the walk
+  restarts at the first current member; a later joiner is appended);
+  `user_directed` requires an explicit cast member.
+  `POST /v1/scenes/{sceneId}/turns` returns the reply with `speaker` and
+  `participants`, stores `meta.speaker` on every transcript row, and retrieves
+  and writes memory only under the speaking character. An unknown policy, an
+  empty cast or an outsider is a typed 400 before any write, and the DSAR erase
+  drops scenes and cast rows with their conversation.
 - **Existing security events now feed the ledger, and operators can verify or
   export it (#47)**: a `401` is chained as `auth.failure` under the explicit
   `unauthenticated` tenant; every `append_moderation` caller goes through one
@@ -18,7 +29,6 @@ record.
   its manifest, re-reads the file from disk, and deletes it unless that copy
   verifies. Signed anchors, partitioning, and the nightly verifier remain
   follow-ups on the card.
-
 - **Media is quarantined until a scan and a reviewer approve it (#46)**: new
   `POST /v1/media` uploads are stored as `quarantined` and a `media_scan` job
   runs the scanner port. `GET /v1/media/{id}` refuses with `409` until the

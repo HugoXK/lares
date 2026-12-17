@@ -782,3 +782,15 @@ One world's facts for the caller's tenant (operator read)
 
 **Responses**: `200`, `403`, `404`
 
+## POST /v1/scenes/{sceneId}/turns
+
+Run a scene turn
+
+Selects the next speaker with the scene turn policy and runs one turn. The reply carries the selected speaker, the participant list and the scene turn policy; the shared transcript stores the speaker on every message.
+
+**Parameters**
+
+- `sceneId` in `path` (required)
+
+**Responses**: `200`, `400`, `402`, `403`, `404`
+
