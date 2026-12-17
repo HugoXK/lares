@@ -72,6 +72,7 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .relationship_policy import plan_transition
 from .runtime import LarState
 from .store import _is_unique_violation
 from .tracing import merge_trace_records
@@ -1645,6 +1646,41 @@ class _RelationshipStore:
             )
         return copy.deepcopy(state)
 
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Plan and apply one transition under the same relationship lock."""
+        turn = int(source_turn)
+        stamp = time.time() if now is None else float(now)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id})
+            transition = plan_transition(
+                event_type, state,
+                self.list_relationship_events(character_id, user_id),
+                now=stamp, source_turn=turn, conversation_id=conversation_id,
+            )
+            if not transition.applied:
+                return transition, copy.deepcopy(state)
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(transition.delta.get(dimension) or 0.0)
+                )
+            state["updated_at"] = stamp
+            self.save_relationship(state)
+            self._insert_relationship_event({
+                "id": "rev_" + uuid.uuid4().hex[:16],
+                "character_id": character_id, "user_id": user_id,
+                "type": event_type,
+                "delta_json": json.dumps(transition.delta, sort_keys=True, separators=(",", ":")),
+                "source_turn": turn, "conversation_id": conversation_id,
+                "created_at": stamp,
+            })
+        return transition, copy.deepcopy(state)
+
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]:
@@ -2823,6 +2859,11 @@ class Repository(Protocol):
         delta: Dict[str, Any], source_turn: int,
         conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]: ...
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]: ...
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...
@@ -6719,19 +6760,23 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         block raises. The event list joined the journal with P01b-2b: a traced
         turn writes its audit row and outbox pointer in one transaction, and an
         adapter cannot claim that pair is atomic while only half of it rolls
-        back. Other InMemoryRepository writes (characters, conversations,
-        memories, ...) are still outside this journal.
+        back. Relationship rows and transition events share the journal too;
+        other InMemoryRepository writes remain outside it.
         """
 
         with self._outbox_lock:
             events = copy.deepcopy(self.events)
             outbox = copy.deepcopy(self.outbox)
             offsets = copy.deepcopy(self.outbox_consumers)
+            relationships = copy.deepcopy(self.relationships)
+            relationship_events = copy.deepcopy(self.relationship_events)
             try:
                 yield self
             except BaseException:
                 self.events = events
                 self.outbox, self.outbox_consumers = outbox, offsets
+                self.relationships, self.relationship_events = (
+                    relationships, relationship_events)
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:

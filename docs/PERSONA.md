@@ -171,6 +171,10 @@ keeps its arm across restarts. `assignment_record` returns the exposure fields
 Operators can inspect the stored state, its decayed view, and the decoded recent
 event log with `GET /v1/relationships/{characterId}`.
 
+## Relationship transitions
+
+`App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
+
 ## 8. Pinned persona versions
 
 New conversations pin the current `persona_versions` row; chat, streaming and
