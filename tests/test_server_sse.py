@@ -9,6 +9,7 @@ replay.
 import http.client
 import json
 import threading
+import time
 import unittest
 
 from lares.app import App
@@ -225,6 +226,75 @@ class StreamIdTests(unittest.TestCase):
         self.assertEqual(json.loads(replay)["error"]["code"], "unknown_turn")
         self.assertNotIn("event:", replay)
 
+    def test_an_erased_conversation_leaves_no_frames_in_the_window(self):
+        status, body, _ = self._stream("I prefer tea.")
+        self.assertEqual(status, 200)
+        frames = parse_frames(body)
+        turn_id = turn_key(self.conversation["id"], 1)
+        replay = self.server.stream_replay
+        # Until the erase the window still holds the ended turn.
+        self.assertEqual(replay.resume("default", turn_id, 0)["status"], "frames")
+
+        status, _, _ = self._request(
+            "POST", f"/v1/dsar/{self.conversation['user_id']}/erase", {}
+        )
+        self.assertEqual(status, 200)
+
+        # The bytes are gone, not merely unreachable: "unknown" means nothing is
+        # held. "evicted" would be a tombstone still naming the erased turn.
+        self.assertEqual(replay.resume("default", turn_id, 0)["status"], "unknown")
+        # And the route still refuses, for the load reason (asserted apart).
+        status, replay_body, _ = self._stream(
+            "ignored", headers={"Last-Event-ID": frames[1]["id"]}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(replay_body)["error"]["code"], "unknown_turn")
+
+    def test_a_dropped_window_answers_404_before_the_conversation_is_gone(self):
+        status, body, _ = self._stream("I prefer tea.")
+        self.assertEqual(status, 200)
+        frames = parse_frames(body)
+
+        dropped = self.server.stream_replay.drop(
+            "default", self.conversation["id"]
+        )
+        self.assertEqual(dropped, 1)
+        # The conversation still loads, so a 404 here can only come from the
+        # window: "nothing held" is pinned apart from "cannot load".
+        self.assertIsNotNone(
+            self.server.app.repo.get_conversation(self.conversation["id"])
+        )
+        status, replay_body, _ = self._stream(
+            "ignored", headers={"Last-Event-ID": frames[1]["id"]}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(replay_body)["error"]["code"], "unknown_turn")
+
+    def test_a_drop_clears_one_tenant_and_conversation_only(self):
+        from lares.server import StreamReplay
+
+        replay = StreamReplay(max_turns=2)
+        replay.open("default", "conv_a:1")
+        replay.append("default", "conv_a:1", "meta", {})
+        replay.open("default", "conv_b:1")
+        replay.append("default", "conv_b:1", "meta", {})
+        # Evicts ``conv_a:1`` into the tombstones, so the drop has to clear
+        # ``_gone`` as well as ``_turns``.
+        replay.open("t2", "conv_a:1")
+        self.assertEqual(
+            replay.resume("default", "conv_a:1", 0)["status"], "evicted"
+        )
+
+        self.assertEqual(replay.drop("default", "conv_a"), 1)
+        self.assertEqual(
+            replay.resume("default", "conv_a:1", 0)["status"], "unknown"
+        )
+        self.assertEqual(
+            replay.resume("default", "conv_b:1", 0)["status"], "frames"
+        )
+        # The same turn id under another tenant is a different turn.
+        self.assertEqual(replay.resume("t2", "conv_a:1", 0)["status"], "frames")
+
     def test_an_unknown_turn_id_is_404(self):
         ghost = f"{self.conversation['id']}:7"
         status, body, _ = self._stream(
@@ -233,6 +303,123 @@ class StreamIdTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "unknown_turn")
         self.assertEqual(self._messages(), [])
+
+
+class SlowGateway:
+    """A provider that thinks for a while before its first token."""
+
+    name = "slow"
+    provider = "reference"
+
+    def __init__(self, delay=0.3):
+        self.delay = delay
+
+    def reply(self, spec, memories, user_text, history=()):
+        time.sleep(self.delay)
+        return "A slow but finished answer."
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        time.sleep(self.delay)
+        yield "A slow "
+        yield "answer."
+
+
+class KeepaliveTests(unittest.TestCase):
+    """P07d-4: silence while the provider thinks is not a dead stream."""
+
+    def setUp(self):
+        import lares.server as server_module
+
+        self.module = server_module
+        self.original_interval = server_module.SSE_KEEPALIVE_SECONDS
+        server_module.SSE_KEEPALIVE_SECONDS = 0.05
+        self.addCleanup(
+            setattr, server_module, "SSE_KEEPALIVE_SECONDS", self.original_interval
+        )
+        self.server = LaresServer(App(gateway=SlowGateway()), port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+        self.character = json.loads(
+            self._request("POST", "/v1/characters", CHARACTER)[1]
+        )
+        self.server.app.openai_models["companion"] = self.character["id"]
+        self.conversation = json.loads(
+            self._request(
+                "POST",
+                "/v1/conversations",
+                {"character_id": self.character["id"]},
+            )[1]
+        )
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, method, path, body=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection.request(
+            method,
+            path,
+            body=json.dumps(body) if body is not None else None,
+            headers={"Content-Type": "application/json"} if body is not None else {},
+        )
+        response = connection.getresponse()
+        raw = response.read().decode("utf-8")
+        status = response.status
+        connection.close()
+        return status, raw
+
+    def _stream_text(self, path, body):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection.request(
+            "POST",
+            path,
+            body=json.dumps(body),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            },
+        )
+        response = connection.getresponse()
+        chunks = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            line = response.fp.readline().decode("utf-8")
+            if not line:
+                break
+            chunks.append(line)
+        connection.close()
+        return response.status, "".join(chunks)
+
+    def test_the_native_stream_keeps_the_socket_alive(self):
+        status, text = self._stream_text(
+            f"/v1/conversations/{self.conversation['id']}/messages?stream=1",
+            {"text": "Hello."},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(": keepalive\n", text)
+        self.assertIn("event: chunk", text)
+        self.assertIn("event: done", text)
+
+    def test_the_compat_stream_still_finishes(self):
+        # The compat arm buffers the reply for screening before the first
+        # frame, so there is no provider wait after the headers; the keepalive
+        # thread must not corrupt the payload it does write.
+        status, text = self._stream_text(
+            "/v1/chat/completions",
+            {
+                "model": "companion",
+                "stream": True,
+                "messages": [{"role": "user", "content": "Hello."}],
+                "metadata": {"conversation_id": self.conversation["id"]},
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIn('"finish_reason": "stop"', text)
+        self.assertIn("data: [DONE]", text)
+        self.assertNotIn("\x00", text)
 
 
 if __name__ == "__main__":

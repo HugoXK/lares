@@ -1,4 +1,4 @@
-"""The model-timeout scenario, its broken twin, and the counters (#65, slice 1).
+"""The model and database scenarios, their broken twins, and the counters (#65).
 
 A chaos scenario earns its place only if a green run cannot come from the fault
 never landing, so every assertion here is paired with a counter or a negative
@@ -134,6 +134,76 @@ class ModelTimeoutScenarioTests(ChaosEnvironment, unittest.TestCase):
         self.assertEqual(after - before, set())
 
 
+class DatabaseFailureScenarioTests(ChaosEnvironment, unittest.TestCase):
+    def test_db_failure_no_lost_event_holds(self):
+        for seed in (0, 1):
+            report = chaos.db_failure_no_lost_event(seed=seed)
+
+            self.assertTrue(report.ok, report.violations)
+            self.assertEqual(report.scenario, "db_failure_no_lost_event")
+            self.assertIn("no_lost_outbox_event", report.invariants)
+            self.assertGreaterEqual(report.exercised["db_errors"], 1)
+            self.assertEqual(report.exercised["pending_after_failure"], 1)
+            self.assertEqual(report.exercised["pending_after_retry"], 0)
+            self.assertEqual(report.exercised["delivered"], 1)
+            self.assertIn(
+                report.parameters["method"],
+                {"claim_outbox_events", "complete_outbox_event"},
+            )
+            self.assertGreater(report.recovery_seconds, 0.0)
+
+    def test_db_failure_fails_when_the_event_is_lost(self):
+        report = chaos.db_failure_no_lost_event(seed=1, broken=True)
+
+        self.assertFalse(
+            report.ok, "the lost-event twin passed, so the check is vacuous"
+        )
+        self.assertTrue(
+            any("delivered 0 time(s)" in item for item in report.violations),
+            report.violations,
+        )
+        self.assertEqual(report.exercised["pending_after_retry"], 0)
+
+    def test_the_repository_fault_point_follows_the_seed(self):
+        first = chaos.repository_fault_for_seed(0)
+        second = chaos.repository_fault_for_seed(1)
+
+        self.assertNotEqual(first.method, second.method)
+
+    def test_a_failure_lands_after_the_healthy_calls(self):
+        class Tiny:
+            def read(self):
+                return "ok"
+
+        proxy = chaos.FaultyRepository(
+            Tiny(),
+            chaos.RepositoryFault(method="read", after_calls=1, fail_calls=1),
+        )
+
+        self.assertEqual(proxy.read(), "ok")
+        with self.assertRaises(OSError):
+            proxy.read()
+        self.assertEqual(proxy.read(), "ok")
+        self.assertEqual(proxy.exercised["db_calls"], 3)
+        self.assertEqual(proxy.exercised["db_errors"], 1)
+
+    def test_a_repository_fault_requires_the_guard(self):
+        saved = os.environ.pop(CHAOS_ENV, None)
+        try:
+            with self.assertRaises(ChaosGuardError):
+                chaos.FaultyRepository(object(), chaos.RepositoryFault())
+        finally:
+            if saved is not None:
+                os.environ[CHAOS_ENV] = saved
+
+    def test_a_full_run_covers_every_scenario(self):
+        document = report_document(run(seed=3), seed=3)
+
+        self.assertTrue(document["ok"], document)
+        names = {item["scenario"] for item in document["scenarios"]}
+        self.assertEqual(names, set(chaos.SCENARIOS))
+
+
 class DeterminismTests(ChaosEnvironment, unittest.TestCase):
     def test_a_fixed_seed_reproduces_an_identical_report(self):
         first = run("model_timeout_no_duplicate_turn", seed=11)[0]
@@ -185,6 +255,12 @@ class GuardTests(ChaosEnvironment, unittest.TestCase):
         finally:
             if saved is not None:
                 os.environ[CHAOS_ENV] = saved
+
+    def test_serve_refuses_with_the_chaos_guard(self):
+        from lares.cli import main
+
+        # ``setUp`` owns LARES_CHAOS=1: a server must not start with it armed.
+        self.assertEqual(main(["serve", "--port", "0"]), 2)
 
     def test_an_unknown_scenario_is_refused(self):
         with self.assertRaises(chaos.ChaosViolation):

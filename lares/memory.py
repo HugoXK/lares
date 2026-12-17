@@ -8,7 +8,9 @@ scoring deterministic and dependency-free so it can be replayed.
 from __future__ import annotations
 
 import copy
+import json
 import math
+import os
 import re
 import time
 import uuid
@@ -43,10 +45,67 @@ SCOPES = ("user_profile", "character", "conversation", "world")
 SCOPE_ORDER = ("conversation", "character", "user_profile", "world")
 SCOPE_WEIGHTS = {
     "conversation": 1.0,
-    "character": 0.9,
+    "character": 1.0,
     "user_profile": 0.8,
     "world": 0.6,
 }
+
+# The operator knob for the order (#618), read once at construction: a weight
+# that could change mid-request would make the reported ranking unreproducible.
+SCOPE_WEIGHTS_ENV = "LARES_SCOPE_WEIGHTS"
+SOURCE_ENV = SCOPE_WEIGHTS_ENV
+
+
+def resolve_scope_weights(
+    override: Optional[Mapping[str, float]] = None,
+    source: Optional[str] = None,
+) -> Dict[str, float]:
+    """``SCOPE_WEIGHTS`` overlaid by an operator mapping, validated here rather
+    than at ranking time so a typo refuses to start instead of quietly ranking
+    with the defaults.
+
+    ``source`` names the mapping in the error text: the same validation guards
+    an environment read, an ``App(scope_weights=...)`` argument and a direct
+    ``rank_candidates`` call, and an operator log should say which one was
+    wrong.
+    """
+
+    weights = dict(SCOPE_WEIGHTS)
+    if override is None:
+        source = SOURCE_ENV
+        text = os.environ.get(SOURCE_ENV)
+        if not text or not text.strip():
+            return weights
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "%s is not valid JSON: %s" % (SOURCE_ENV, exc.msg)
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                "%s must be a JSON object of scope -> weight" % SOURCE_ENV
+            )
+        override = parsed
+    if source is None:
+        source = "scope weights"
+    if not isinstance(override, Mapping):
+        raise ValueError("scope weights must be a mapping of scope -> weight")
+    for name, weight in override.items():
+        if name not in SCOPES:
+            raise ValueError(
+                "unknown scope %r in %s (known: %s)"
+                % (name, source, ", ".join(SCOPES))
+            )
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise ValueError("weight for scope %r must be a number" % name)
+        if not 0 < float(weight) <= 1:
+            raise ValueError(
+                "weight for scope %r in %s must satisfy 0 < w <= 1, got %r"
+                % (name, source, weight)
+            )
+        weights[name] = float(weight)
+    return weights
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
 # write can be reversed inside a bounded window without a new column: it keeps
@@ -657,6 +716,414 @@ def score_components(
     return components
 
 
+# P15a-1: Okapi BM25 and reciprocal-rank fusion. The constants are part of the
+# receipt: a stored citation names the fusion it was ranked under, so a later
+# tuning change is visible instead of silently rewriting history.
+BM25_K1 = 1.2
+BM25_B = 0.75
+# P15a-2 (#624): a reranker scores only the fused head, bounded by count and
+# wall-clock. Off by default: an LLM reranker is the operator's choice, and a
+# deterministic baseline must not change the reference arithmetic unless asked.
+RERANK_ENV = "LARES_RERANK"
+RERANK_OFF = "off"
+RERANK_LEXICAL = "lexical"
+RERANK_VERSION = 1
+RERANK_TOP_N = 20
+RERANK_TIMEOUT = 0.25
+
+# P15a-3 (#624): maximal marginal relevance reorders the head so the prompt is
+# not five paraphrases of one fact. ``lambda=1`` is pure relevance (a no-op),
+# ``lambda=0`` is pure diversity. Off by default; the operator opts in.
+MMR_ENV = "LARES_MMR_LAMBDA"
+MMR_VERSION = 1
+MMR_TOP_N = 32
+
+RRF_K = 60
+# ``quality`` carries the non-lexical signals (importance, recency, trust and
+# scope); lexical and dense carry the two relevance views. Weighting quality
+# lower keeps RRF from counting the same overlap twice, because the legacy
+# composite already folds relevance in through Jaccard.
+FUSION_WEIGHTS = {"quality": 0.3, "lexical": 1.0, "dense": 1.0}
+FUSION_VERSION = "rrf-1"
+
+
+def bm25_scores(
+    documents: Mapping[str, Sequence[str]],
+    query_tokens: Iterable[str],
+    *,
+    k1: float = BM25_K1,
+    b: float = BM25_B,
+) -> Dict[str, float]:
+    """Okapi BM25 over the turn's own pool.
+
+    Document frequencies come from the pool this reader may see, so idf never
+    counts another tenant's relics. A token in no document scores zero; the
+    caller ranks only positive rows, so no spurious lexical rank is created.
+    """
+
+    terms = {token for token in query_tokens if token}
+    if not terms or not documents:
+        return {memory_id: 0.0 for memory_id in documents}
+    total = len(documents)
+    lengths = {memory_id: len(doc) for memory_id, doc in documents.items()}
+    average = (sum(lengths.values()) / total) if total else 0.0
+    if average <= 0:
+        return {memory_id: 0.0 for memory_id in documents}
+    frequency: Dict[str, int] = {term: 0 for term in terms}
+    for doc in documents.values():
+        seen = set(doc)
+        for term in terms:
+            if term in seen:
+                frequency[term] += 1
+    idf = {
+        term: math.log(1.0 + (total - frequency[term] + 0.5) / (frequency[term] + 0.5))
+        for term in terms
+    }
+    scores: Dict[str, float] = {}
+    for memory_id, doc in documents.items():
+        length = lengths[memory_id]
+        norm = k1 * (1.0 - b + b * (length / average))
+        score = 0.0
+        for term in terms:
+            tf = doc.count(term)
+            if not tf:
+                continue
+            score += idf[term] * (tf * (k1 + 1.0)) / (tf + norm)
+        scores[memory_id] = score
+    return scores
+
+
+def _fuse_rankings(
+    rows: List[Dict[str, Any]],
+    *,
+    rrf_k: int,
+    weights: Mapping[str, float],
+) -> None:
+    """Reciprocal-rank fusion with deterministic tie-breaks.
+
+    ``quality`` (importance/recency/trust/scope), ``lexical`` (BM25) and
+    ``dense`` (cosine) have different scales, so RRF combines positions rather
+    than raw scores. Every sort falls through to ``created_at``, the declared
+    scope order and finally the memory id, so replicas over the same pool agree
+    byte for byte and a tie does not hand the order to an arbitrary id.
+    """
+
+    def positions(value) -> Dict[str, int]:
+        eligible = [row for row in rows if value(row) is not None]
+        eligible.sort(
+            key=lambda row: (
+                -float(value(row)),
+                -row["created_at"],
+                # Without the scope term two identical relics inside one table
+                # are ordered by id, and the id decides the fused rank too --
+                # so `conversation` lost to `character` on every exact tie.
+                # Ascending here, unlike the legacy path: this sort is not
+                # reversed, so the earlier scope must carry the smaller index.
+                _scope_order_index(row["scope"]),
+                row["memory"].id,
+            )
+        )
+        return {
+            row["memory"].id: index + 1 for index, row in enumerate(eligible)
+        }
+
+    # The operator's scope weight multiplies every table, not only ``quality``:
+    # lexical and dense are otherwise scale-free with respect to scopes, so a
+    # tuned weight would move the composite score and leave the fused order
+    # untouched -- the exact "silently ignored" failure #618 is about. A pool of
+    # one scope multiplies every value by the same constant and ranks as before.
+    scales = {row["memory"].id: float(row.get("scope_weight") or 1.0) for row in rows}
+
+    def scaled(row, value):
+        return None if value is None else float(value) * scales[row["memory"].id]
+
+    tables = {
+        "quality": positions(lambda row: scaled(row, row["quality_score"])),
+        "lexical": positions(
+            lambda row: scaled(row, row["bm25"]) if row["bm25"] > 0.0 else None
+        ),
+        "dense": positions(
+            lambda row: scaled(row, row["components"].get("dense"))
+        ),
+    }
+    for row in rows:
+        memory_id = row["memory"].id
+        ranks: Dict[str, Optional[int]] = {}
+        contributions: Dict[str, float] = {}
+        total = 0.0
+        for name, table in tables.items():
+            position = table.get(memory_id)
+            ranks[name] = position
+            weight = float(weights.get(name, 0.0))
+            if position is None or weight <= 0.0:
+                continue
+            contribution = weight / (rrf_k + position)
+            contributions[name] = contribution
+            total += contribution
+        row["ranks"] = ranks
+        row["rrf"] = total
+        row["rrf_components"] = contributions
+    rows.sort(
+        key=lambda row: (
+            -row["rrf"],
+            -row["rank_score"],
+            -row["created_at"],
+            # The fused path is the prompt path, so the declared order has to
+            # survive a tie here too (#22): without this term two relics of
+            # equal text and score are ordered by memory id, which is arbitrary.
+            _scope_order_index(row["scope"]),
+            row["memory"].id,
+        )
+    )
+
+
+@dataclass(frozen=True)
+class RerankOutcome:
+    """One bounded rerank call: a score per text, plus what it cost."""
+
+    scores: Tuple[float, ...]
+    cost_micros: int = 0
+    model: str = "lexical-overlap"
+
+
+class RerankError(Exception):
+    """A reranker answered a shape the caller cannot use."""
+
+
+class LexicalReranker:
+    """Deterministic, zero-cost cross-encoder stand-in.
+
+    It scores query-document relevance rather than position: term coverage,
+    CJK bigram presence and an exact-phrase bonus. It is deliberately simple
+    and local, so the port, the timeout path and the receipt can be exercised
+    without a provider; an LLM reranker implements the same ``rerank`` method.
+    """
+
+    name = "lexical-overlap"
+
+    def rerank(
+        self,
+        query: str,
+        texts: Sequence[str],
+        *,
+        timeout: float = RERANK_TIMEOUT,
+    ) -> RerankOutcome:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        query_terms = _token_set(query)
+        bigrams = _query_bigrams(query)
+        phrase = str(query or "").strip().lower()
+        scores: List[float] = []
+        for text in texts:
+            if time.monotonic() > deadline:
+                raise TimeoutError("rerank deadline exceeded")
+            lowered = str(text or "").lower()
+            document = _token_set(lowered)
+            coverage = (
+                len(query_terms & document) / len(query_terms)
+                if query_terms
+                else 0.0
+            )
+            score = coverage
+            if bigrams and any(bigram in lowered for bigram in bigrams):
+                score += 0.5
+            if len(phrase) >= 2 and phrase in lowered:
+                score += 1.0
+            scores.append(score)
+        return RerankOutcome(tuple(scores), 0, self.name)
+
+
+def build_reranker(mode: Optional[str]) -> Optional[Any]:
+    """The configured reranker, or ``None``; an unknown value refuses to start."""
+
+    value = str(mode or RERANK_OFF).strip().lower()
+    if value in ("", RERANK_OFF):
+        return None
+    if value == RERANK_LEXICAL:
+        return LexicalReranker()
+    raise ValueError(
+        f"{RERANK_ENV} must be {RERANK_OFF} or {RERANK_LEXICAL}, not {value!r}"
+    )
+
+
+def _apply_rerank(
+    rows: List[Dict[str, Any]],
+    query: str,
+    reranker: Any,
+    *,
+    top_n: int,
+    timeout: float,
+) -> Dict[str, Any]:
+    """Reorder the fused head, or restore it on any failure.
+
+    A provider error, a timeout, a wrong-length answer or a non-finite score
+    leaves the fused order exactly as it was: a failed rerank can cost latency
+    but never a result. Every row still receives a receipt.
+    """
+
+    limit = max(0, min(int(top_n), len(rows)))
+    model = str(getattr(reranker, "name", type(reranker).__name__))
+    receipt: Dict[str, Any] = {
+        "version": RERANK_VERSION,
+        "model": model,
+        "top_n": limit,
+        "status": "empty" if limit == 0 else "ok",
+    }
+    head = rows[:limit]
+    tail = rows[limit:]
+    if limit == 0:
+        return receipt
+    started = time.monotonic()
+    try:
+        outcome = reranker.rerank(
+            query, [row["memory"].text or "" for row in head], timeout=timeout
+        )
+        elapsed = time.monotonic() - started
+        scores = [float(score) for score in outcome.scores]
+        if len(scores) != len(head):
+            raise RerankError(
+                f"reranker returned {len(scores)} scores for {len(head)} texts"
+            )
+        if not all(math.isfinite(score) for score in scores):
+            raise RerankError("reranker returned a non-finite score")
+        if elapsed > max(0.0, float(timeout)):
+            raise TimeoutError(
+                f"reranker took {elapsed:.3f}s over its {float(timeout):.3f}s budget"
+            )
+    except Exception as error:  # provider failure, timeout, bad shape
+        reason = "%s: %s" % (type(error).__name__, error)
+        for index, row in enumerate(head):
+            row["rerank"] = dict(
+                receipt, status="fallback", score=None, rank=index + 1,
+                reason=reason, cost_micros=0,
+            )
+        for row in tail:
+            row["rerank"] = dict(receipt, status="outside_window", score=None,
+                                 rank=None, cost_micros=0)
+        receipt.update(status="fallback", reason=reason, cost_micros=0)
+        return receipt
+
+    ordered = sorted(range(limit), key=lambda index: (-scores[index], index))
+    rank_of = {id(head[index]): position + 1
+               for position, index in enumerate(ordered)}
+    rows[:limit] = [head[index] for index in ordered]
+    for index, row in enumerate(head):
+        row["rerank"] = dict(
+            receipt, status="reranked", score=round(scores[index], 6),
+            rank=rank_of[id(row)], cost_micros=int(outcome.cost_micros),
+        )
+    for row in tail:
+        row["rerank"] = dict(receipt, status="outside_window", score=None,
+                             rank=None, cost_micros=int(outcome.cost_micros))
+    receipt["cost_micros"] = int(outcome.cost_micros)
+    return receipt
+
+
+def resolve_mmr_lambda(value: Optional[str]) -> Optional[float]:
+    """The configured MMR balance, or ``None``; out-of-range refuses to start."""
+
+    text = str(value).strip().lower() if value is not None else ""
+    if text in ("", "off"):
+        return None
+    try:
+        weight = float(text)
+    except ValueError as error:
+        raise ValueError(f"{MMR_ENV} must be a number in [0, 1]") from error
+    if not math.isfinite(weight) or weight < 0.0 or weight > 1.0:
+        raise ValueError(f"{MMR_ENV} must be a number in [0, 1]")
+    return weight
+
+
+def _mmr_similarity(
+    left: Set[str],
+    right: Set[str],
+    left_vector: Optional[Sequence[float]],
+    right_vector: Optional[Sequence[float]],
+) -> float:
+    """Cosine when both vectors exist, token Jaccard otherwise."""
+
+    if left_vector is not None and right_vector is not None:
+        try:
+            dot = sum(float(a) * float(b) for a, b in zip(left_vector, right_vector))
+            norm_left = math.sqrt(sum(float(a) * float(a) for a in left_vector))
+            norm_right = math.sqrt(sum(float(b) * float(b) for b in right_vector))
+        except (TypeError, ValueError):
+            return 0.0
+        if norm_left <= 0.0 or norm_right <= 0.0:
+            return 0.0
+        return max(0.0, min(1.0, dot / (norm_left * norm_right)))
+    if not left and not right:
+        return 1.0
+    union = left | right
+    return len(left & right) / len(union) if union else 0.0
+
+
+def _apply_mmr(
+    rows: List[Dict[str, Any]],
+    *,
+    weight: float,
+    top_n: int,
+    embeddings: Optional[Mapping[str, Sequence[float]]],
+) -> Optional[Dict[str, Any]]:
+    """Greedy maximal marginal relevance over the head, in place.
+
+    Relevance is the fused RRF score normalised to the head's maximum; a
+    candidate with no fusion score falls back to its position. Redundancy is
+    the highest similarity to anything already chosen. Every pick records its
+    own relevance, redundancy and combined score, so the order is explainable
+    without re-running the algorithm.
+    """
+
+    limit = max(0, min(int(top_n), len(rows)))
+    if limit == 0:
+        return None
+    head = rows[:limit]
+    ceiling = max((max(0.0, float(row.get("rrf") or 0.0)) for row in head), default=0.0)
+    relevance = [
+        (max(0.0, float(row.get("rrf") or 0.0)) / ceiling)
+        if ceiling > 0.0
+        else 1.0 - index / max(1, limit)
+        for index, row in enumerate(head)
+    ]
+    terms = [_token_set(row["memory"].text or "") for row in head]
+    vectors: List[Optional[Sequence[float]]] = []
+    for row in head:
+        vector = None
+        if embeddings is not None:
+            vector = embeddings.get(row["memory"].id)
+        vectors.append(vector)
+    remaining = list(range(limit))
+    ordered: List[int] = []
+    receipt = {"version": MMR_VERSION, "lambda": round(weight, 6), "top_n": limit}
+    while remaining:
+        best_index: Optional[int] = None
+        best_score = 0.0
+        best_redundancy = 0.0
+        for index in remaining:
+            redundancy = max(
+                (
+                    _mmr_similarity(
+                        terms[index], terms[chosen], vectors[index], vectors[chosen]
+                    )
+                    for chosen in ordered
+                ),
+                default=0.0,
+            )
+            score = weight * relevance[index] - (1.0 - weight) * redundancy
+            if best_index is None or score > best_score:
+                best_index, best_score, best_redundancy = index, score, redundancy
+        ordered.append(best_index)
+        remaining.remove(best_index)
+        head[best_index]["mmr"] = dict(
+            receipt,
+            relevance=round(relevance[best_index], 6),
+            redundancy=round(best_redundancy, 6),
+            score=round(best_score, 6),
+            rank=len(ordered),
+        )
+    rows[:limit] = [head[index] for index in ordered]
+    return receipt
+
+
 def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> str:
     parts: List[str] = []
     if matched:
@@ -674,6 +1141,13 @@ def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> s
     return "; ".join(parts)
 
 
+def _scope_order_index(scope: Any) -> int:
+    """Where a scope sits in ``SCOPE_ORDER``, last for anything unknown."""
+
+    name = str(scope or "")
+    return SCOPE_ORDER.index(name) if name in SCOPE_ORDER else len(SCOPE_ORDER)
+
+
 def rank_candidates(
     memories: Iterable[Memory],
     query: str,
@@ -689,6 +1163,14 @@ def rank_candidates(
     candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
     as_of: Optional[float] = None,
     scope_weights: Optional[Mapping[str, float]] = None,
+    fusion: bool = False,
+    rrf_k: int = RRF_K,
+    fusion_weights: Optional[Mapping[str, float]] = None,
+    rerank: Optional[Any] = None,
+    rerank_top_n: int = RERANK_TOP_N,
+    rerank_timeout: float = RERANK_TIMEOUT,
+    mmr_lambda: Optional[float] = None,
+    mmr_top_n: int = MMR_TOP_N,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -697,6 +1179,23 @@ def rank_candidates(
     that would overflow ``max_chars`` once something is selected, and stop at
     ``k``. The returned rows are the inspection payload; selected memories are
     touched exactly as before.
+
+    ``fusion`` opts into P15a-1: BM25 over the same pool is fused with the
+    dense ranking and the quality score by reciprocal-rank fusion. The default
+    keeps the reference arithmetic, so ``score()``, the parity tests and a
+    replay of an older snapshot keep their exact order. The service turns it
+    on for prompt retrieval, where hybrid evidence matters.
+
+    ``mmr_lambda`` opts into P15a-3: greedy maximal marginal relevance over the
+    head, balancing fused relevance against redundancy with everything already
+    chosen. ``1.0`` is a no-op (pure relevance); ``None`` leaves the order and
+    the payload untouched.
+
+    ``rerank`` opts into P15a-2: a bounded reranker scores only the fused head
+    (``rerank_top_n``), and a provider error, a timeout or a malformed answer
+    restores the fused order. ``None`` keeps every existing caller on the
+    fusion order, and each row carries its rerank receipt only when the port
+    was supplied.
 
     With ``as_of`` the pool is read as the store saw it at that instant: a
     relic is eligible when its validity window covers ``as_of`` (so a relic
@@ -736,7 +1235,21 @@ def rank_candidates(
         pool.append(memory)
     query_tokens = _token_set(query)
     query_bigrams = _query_bigrams(query)
-    weights_for_scope = SCOPE_WEIGHTS if scope_weights is None else scope_weights
+    # A caller may hand over a partial mapping ({"world": 0.1}); merge it over the
+    # defaults so an unspecified scope keeps its documented weight rather than
+    # silently jumping to 1.0.
+    weights_for_scope = resolve_scope_weights(scope_weights, source="scope_weights")
+    bm25 = (
+        bm25_scores(
+            {
+                memory.id: tuple(tokens(memory.text)) + tuple(memory.keywords)
+                for memory in pool
+            },
+            query_tokens,
+        )
+        if fusion
+        else {}
+    )
     rows: List[Dict[str, Any]] = []
     for memory in pool:
         scope = memory_scope(memory)
@@ -765,16 +1278,62 @@ def rank_candidates(
                 # pool that is all one scope, so an existing store ranks
                 # exactly as it did; only a mixed pool re-orders.
                 "rank_score": raw_score * scope_weight,
+                # P15a-1: non-lexical half of the legacy composite, so fusion
+                # does not count term overlap twice.
+                # The scope weight is applied by whoever consumes this: the
+                # legacy path multiplies ``rank_score`` and fusion multiplies
+                # each table, so carrying it here too would square it on the
+                # quality table only.
+                "quality_score": (
+                    weights[1] * importance(memory)
+                    + weights[2] * recency(memory, now, half_life)
+                )
+                * trust_factor(memory),
                 "scope": scope,
                 "scope_weight": scope_weight,
                 "components": components,
                 "matched": _matched_terms_from_tokens(
                     query_tokens, memory_tokens
                 ),
+                "bm25": bm25.get(memory.id, 0.0),
                 "created_at": memory.created_at,
             }
         )
-    rows.sort(key=lambda row: (row["rank_score"], row["created_at"]), reverse=True)
+    if fusion:
+        _fuse_rankings(
+            rows,
+            rrf_k=max(1, int(rrf_k)),
+            weights=FUSION_WEIGHTS if fusion_weights is None else fusion_weights,
+        )
+    else:
+        # ``conversation`` and ``character`` carry the same default weight (#22),
+        # so a tie is expected rather than exceptional: the declared order breaks
+        # it, which is what makes "what was said here outranks what the character
+        # knows" true even when both score the same text.
+        rows.sort(
+            key=lambda row: (
+                row["rank_score"],
+                row["created_at"],
+                -_scope_order_index(row["scope"]),
+            ),
+            reverse=True,
+        )
+
+    if rerank is not None:
+        _apply_rerank(
+            rows,
+            query,
+            rerank,
+            top_n=rerank_top_n,
+            timeout=rerank_timeout,
+        )
+    if mmr_lambda is not None:
+        _apply_mmr(
+            rows,
+            weight=float(mmr_lambda),
+            top_n=mmr_top_n,
+            embeddings=embeddings,
+        )
 
     window = rows[: max(0, int(k) * 4)]
     for row in rows[len(window):]:
@@ -810,6 +1369,13 @@ def rank_candidates(
         ]
 
     candidates: List[Dict[str, Any]] = []
+    fusion_receipt = {
+        "version": FUSION_VERSION,
+        "k": max(1, int(rrf_k)),
+        "weights": dict(
+            FUSION_WEIGHTS if fusion_weights is None else fusion_weights
+        ),
+    }
     for row in payload_rows:
         memory = row["memory"]
         matched = row["matched"]
@@ -842,6 +1408,29 @@ def rank_candidates(
                 "components": dict(row["components"]),
                 "matched_terms": matched,
                 "reason": _citation_reason(row["components"], matched),
+                # P15a-1: per-signal receipt; ``None`` on the legacy path so an
+                # old snapshot keeps its shape.
+                # P15a-3: the diversity receipt; ``None`` when MMR is off.
+                "mmr": None if mmr_lambda is None else dict(row.get("mmr") or {}),
+                # P15a-2: the rerank receipt, including the fallback reason
+                # and the batch cost. ``None`` when no reranker was supplied.
+                "rerank": (
+                    None if rerank is None else dict(row.get("rerank") or {})
+                ),
+                "fusion": (
+                    None
+                    if not fusion
+                    else dict(
+                        fusion_receipt,
+                        bm25=round(row["bm25"], 6),
+                        rrf=round(row["rrf"], 6),
+                        ranks=row["ranks"],
+                        signals={
+                            name: round(value, 9)
+                            for name, value in row["rrf_components"].items()
+                        },
+                    )
+                ),
             }
         )
     return candidates
@@ -867,6 +1456,15 @@ def retrieve_with_candidates(
     user_id: Optional[str] = None,
     shared_ids: Optional[Iterable[str]] = None,
     pool_out: Optional[List[Memory]] = None,
+    fusion: bool = False,
+    rrf_k: int = RRF_K,
+    fusion_weights: Optional[Mapping[str, float]] = None,
+    scope_weights: Optional[Mapping[str, float]] = None,
+    rerank: Optional[Any] = None,
+    rerank_top_n: int = RERANK_TOP_N,
+    rerank_timeout: float = RERANK_TIMEOUT,
+    mmr_lambda: Optional[float] = None,
+    mmr_top_n: int = MMR_TOP_N,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -909,6 +1507,15 @@ def retrieve_with_candidates(
         embeddings=embeddings,
         candidate_limit=candidate_limit,
         as_of=as_of,
+        fusion=fusion,
+        rrf_k=rrf_k,
+        fusion_weights=fusion_weights,
+        scope_weights=scope_weights,
+        rerank=rerank,
+        rerank_top_n=rerank_top_n,
+        rerank_timeout=rerank_timeout,
+        mmr_lambda=mmr_lambda,
+        mmr_top_n=mmr_top_n,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [
@@ -1166,15 +1773,29 @@ def fork(
     memories: Iterable[Memory],
     from_branch: str,
     to_branch: str,
+    *,
+    user_id: str,
 ) -> List[Memory]:
-    """Copy active memories into a new branch (copy-on-write)."""
+    """Copy one owner's active memories into a new branch (copy-on-write).
+
+    ``main`` is shared by every conversation on a character, so a branch filter
+    alone would copy another owner's private text into the caller's child
+    branch (#621). A branch is a per-user history, not a per-character bucket.
+    """
 
     if not from_branch or not to_branch or from_branch == to_branch:
         raise ValueError("fork requires two distinct branch ids")
+    owner = str(user_id or "")
+    if not owner:
+        raise ValueError("fork requires an owner")
 
     clones: List[Memory] = []
     for memory in memories:
-        if memory.branch_id != from_branch or memory.status != "active":
+        if (
+            memory.branch_id != from_branch
+            or memory.status != "active"
+            or str(memory.meta.get("user_id") or "") != owner
+        ):
             continue
         clones.append(
             Memory(
@@ -1203,16 +1824,40 @@ def rollback(
     branch: str,
     to_turn: int,
     *,
+    user_id: str,
+    source_ids: Optional[Iterable[str]] = None,
     reason: str = "branch rollback",
 ) -> List[Memory]:
-    """Tombstone memories on ``branch`` written after ``to_turn``."""
+    """Tombstone one owner's memories on ``branch`` written after ``to_turn``.
 
+    ``source_ids`` names the messages this rollback removes. A branch is shared
+    by every conversation on the character, and one person may hold several
+    conversations there, so the turn number alone cannot separate them: two
+    conversations both have a turn 3. When the caller passes the removed
+    message ids, a relic that names a different source is kept, which stops a
+    rollback to conversation A from undoing conversation B (#621). A relic
+    without a source id (legacy or manually seeded) has no conversation to
+    distinguish, so the turn-only rule still applies to it. ``None`` keeps the
+    turn-only rule for callers that are not scoped to one conversation, such as
+    a child branch that only one conversation can hold.
+    """
+
+    owner = str(user_id or "")
+    if not owner:
+        raise ValueError("rollback requires an owner")
+    removed = None if source_ids is None else {str(value) for value in source_ids}
     changed: List[Memory] = []
     for memory in memories:
         if (
             memory.branch_id == branch
             and memory.status == "active"
+            and str(memory.meta.get("user_id") or "") == owner
             and memory.source_turn > to_turn
+            and (
+                removed is None
+                or not memory.source_id
+                or str(memory.source_id) in removed
+            )
         ):
             memory.status = "tombstoned"
             memory.meta["tombstone_reason"] = reason

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "min_confidence": 0.8,
+  "surfaces": {
+    "logs": {
+      "mode": "drop",
+      "keep": 0
+    },
+    "traces": {
+      "mode": "tail",
+      "keep": 4
+    },
+    "exports": {
+      "mode": "keep",
+      "keep": 0
+    }
+  }
+}

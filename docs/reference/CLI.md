@@ -45,6 +45,37 @@ Lares — agent-native companions that remember.
 - `--report`: path the drill artifact is written to (JSON)
 - `--json`
 
+## lares probe
+
+- `-h, --help`: show this help message and exit
+- `--base-url`
+- `--token`: probe-tenant bearer token; prefer LARES_PROBE_TOKEN
+- `--timeout`
+- `--json`
+
+## lares slo
+
+- `-h, --help`: show this help message and exit
+
+## lares slo report
+
+- `-h, --help`: show this help message and exit
+- `--tier`
+- `--window`: evaluation window; the spec's window is the only supported one
+- `--metrics-file`: read a saved Prometheus exposition instead of scraping
+- `--base-url`
+- `--json`
+
+## lares slo check
+
+- `-h, --help`: show this help message and exit
+- `--tier`
+- `--window`: evaluation window; the spec's window is the only supported one
+- `--metrics-file`: read a saved Prometheus exposition instead of scraping
+- `--base-url`
+- `--json`
+- `--fail-on-burn`: exit 1 when an SLI is burning or has no data
+
 ## lares chaos
 
 - `-h, --help`: show this help message and exit
@@ -69,10 +100,16 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate}`
+- `{calibrate,all,verify,leaderboard,gate,security,recall,memory}`
+- `--redteam`: bench security: run the committed prompt-injection corpus
+- `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
 - `--baseline`
 - `--current`
+- `--report`: memory suite: write the report JSON to PATH (overwrites)
+- `--labels`: recall: labelled-neighbour fixture (default: tests/fixtures/recall_labels.json)
+- `--repeats`: recall: timed repetitions per query (default: 7)
+- `--write-baseline`: recall: write the current measurement as the pinned baseline
 - `--suite`
 - `--cases`: override the adversarial registry
 - `--fixtures`
@@ -80,6 +117,7 @@ Lares — agent-native companions that remember.
 - `--min-recall`: memory suite: minimum single-hop recall@5 (0..1)
 - `--threshold`
 - `--min-kappa`
+- `--allow-thin`: calibrate: accept a corpus below the 300-row / 60-per-dimension floor (for small-sample fixtures, not for certifying a judge)
 - `--holdout`: withhold this fraction of id-bearing benchmark cases (adversarial, multilingual, memory)
 - `--seed`: world/partition seed: the memory suite's world, or the holdout partition (required with --holdout)
 
@@ -110,19 +148,46 @@ Lares — agent-native companions that remember.
 - `--quiet-start`
 - `--quiet-end`
 - `--tz-offset`
+- `--timezone`: IANA zone for quiet hours; it wins over --tz-offset
 - `--lease-ttl`: seconds one tick may hold its claim (default: twice --interval)
 
 ## lares db
 
 - `-h, --help`: show this help message and exit
-- `{check,migrate,plan,repair}`: check: report schema facts; migrate: apply pending steps; plan: list the pending steps and write nothing (exit 3 when any); repair: report fixable drift and write nothing (exit 3 when any), with --apply apply only the safe repairs
+- `{check,migrate,plan,repair,reindex}`: check: report schema facts; migrate: apply pending steps; plan: list the pending steps and write nothing (exit 3 when any); repair: report fixable drift and write nothing (exit 3 when any), with --apply apply only the safe repairs; reindex: re-embed relics for the active embedding model
 - `--apply`: with repair: apply the safe fixes instead of only reporting them
-- `--json`: print a single JSON document on stdout (check, plan)
+- `--tenant`: with reindex: only re-embed relics in this tenant
+- `--batch`: with reindex: relics per embedding call (default: 32)
+- `--dry-run`: with reindex: report the work that would run, write nothing
+- `--index`: with reindex: also create the ANN index for the embedding dimension
+- `--index-kind`: with --index: pgvector index kind (default: hnsw)
+- `--index-lists`: with --index-kind ivfflat: the lists hint (default: 100)
+- `--json`: print a single JSON document on stdout (check, plan, reindex)
+
+## lares embeddings
+
+- `-h, --help`: show this help message and exit
+
+## lares embeddings verify
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--sample`
+- `--k`
+- `--min-recall`
+- `--json`
 
 ## lares doctor
 
 - `-h, --help`: show this help message and exit
 - `--json`: print one JSON document instead of one line per check
+
+## lares model
+
+- `-h, --help`: show this help message and exit
+- `{check}`: check: send one short completion and report what the provider did
+- `--json`: print one JSON document instead of a health line
+- `--timeout`: call timeout (default: min(LARES_MODEL_TIMEOUT, 30))
 
 ## lares worker
 
@@ -155,6 +220,24 @@ Lares — agent-native companions that remember.
 - `--dead`: required: replay refuses to touch jobs that are still alive
 - `--tenant`
 - `--limit`
+- `--json`
+
+## lares crisis
+
+- `-h, --help`: show this help message and exit
+
+## lares crisis list
+
+- `-h, --help`: show this help message and exit
+- `--limit`
+- `--all`: include acknowledged escalations
+- `--json`
+
+## lares crisis acknowledge
+
+- `-h, --help`: show this help message and exit
+- `id`
+- `--actor`
 - `--json`
 
 ## lares events
@@ -249,10 +332,34 @@ Preview a bulk patch or delete of explicit ids. The preview writes nothing and p
 
 ## lares memory why
 
-Print the provenance of one memory: its kind and text, the turn that wrote it, the conversation and model that turn belongs to, and the fixture digest when the turn recorded one. A memory with no source turn reports `manual`. The document is the same one the HTTP `/v1/memories/{id}/provenance` route returns, so the two cannot drift. Exit 2 `not_found` when the id does not exist in this tenant.
+Print the provenance of one memory: its kind and text, the turn that wrote it, and the conversation and model that turn belongs to. A memory with no source turn reports `manual`. The document is the same one the HTTP `/v1/memories/{id}/provenance` route returns, so the two cannot drift. Exit 2 `not_found` when the id does not exist in this tenant.
 
 - `-h, --help`: show this help message and exit
 - `memory_id`: the memory id to explain
+- `--json`
+
+## lares memory shares
+
+- `-h, --help`: show this help message and exit
+
+## lares memory shares list
+
+- `-h, --help`: show this help message and exit
+- `--user`
+- `--json`
+
+## lares memory shares grant
+
+- `-h, --help`: show this help message and exit
+- `--memory`
+- `--character`
+- `--json`
+
+## lares memory shares revoke
+
+- `-h, --help`: show this help message and exit
+- `--memory`
+- `--character`
 - `--json`
 
 ## lares usage
@@ -348,6 +455,36 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--tenant`: tenant whose turn to read (default: default)
 - `--json`
 
+## lares audit persona
+
+- `-h, --help`: show this help message and exit
+- `--turn`: turn id (<conversation>:<turn>)
+- `--tenant`: tenant whose turn to read (default: LARES_TENANT_ID or default)
+- `--json`
+
+## lares audit cache
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--json`
+
+## lares audit replay
+
+- `-h, --help`: show this help message and exit
+- `--tenant`: tenant to audit (default: all tenants)
+- `--conversation`: limit the audit to one conversation
+- `--limit`: page size (default 1000, max 10000); --verify costs one reconstruction per row
+- `--verify`: rebuild each prompt from live state
+- `--json`
+
+## lares audit tools
+
+- `-h, --help`: show this help message and exit
+- `--turn`
+- `--limit`: rows to print (default 1000)
+- `--since`
+- `--json`
+
 ## lares audit memory
 
 - `-h, --help`: show this help message and exit
@@ -355,11 +492,30 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--limit`
 - `--json`
 
+## lares audit relationship
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--tenant`: verify the character belongs to this tenant (default: any)
+- `--limit`: event rows to show from the newest end (0-5000, default: 200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--half-life`: decay half-life in seconds (default: 604800)
+- `--json`
+
+## lares audit media
+
+- `-h, --help`: show this help message and exit
+- `--asset`
+- `--tenant`: only resolve the asset in this tenant (default: any tenant)
+- `--limit`: events read per media type before the trail is truncated (default: 1000)
+- `--json`
+
 ## lares audit decisions
 
 - `-h, --help`: show this help message and exit
 - `--tenant`: exact tenant id on the record
-- `--action`: decision action (memory_write, retrieval, safety_refusal)
+- `--action`: decision action (memory_write, retrieval, safety_refusal, world_knowledge)
 - `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
 - `--limit`
 - `--turn`: every decision of one turn (<conversation>:<n>)
@@ -417,6 +573,23 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--signature-only`: check the signature but not the tree binding (explicit opt-out)
 - `--json`
 
+## lares compliance
+
+- `-h, --help`: show this help message and exit
+
+## lares compliance build
+
+- `-h, --help`: show this help message and exit
+- `--out`
+- `--require`: comma-separated artifacts that must be present (default: all)
+- `--commit`: expected commit (defaults to git HEAD)
+
+## lares compliance verify
+
+- `-h, --help`: show this help message and exit
+- `directory`
+- `--commit`: expected commit (defaults to git HEAD)
+
 ## lares episodes
 
 - `-h, --help`: show this help message and exit
@@ -448,6 +621,53 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `-h, --help`: show this help message and exit
 - `--json`
 
+## lares drift
+
+- `-h, --help`: show this help message and exit
+
+## lares drift report
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--tenant`
+- `--json`
+
+## lares relationships
+
+- `-h, --help`: show this help message and exit
+
+## lares relationships show
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--limit`: recent events to show (0-200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--tenant`
+- `--json`
+
+## lares voice
+
+- `-h, --help`: show this help message and exit
+
+## lares voice profile
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--reply`: also score this reply against the character's profile
+- `--tenant`
+- `--json`
+
+## lares voice exemplars
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--scene`
+- `--k`
+- `--token-budget`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit
@@ -470,6 +690,47 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `-h, --help`: show this help message and exit
 - `path`
 - `--out`
+- `--json`
+
+## lares persona
+
+- `-h, --help`: show this help message and exit
+
+## lares persona diff
+
+- `-h, --help`: show this help message and exit
+- `--from`: older persona version id
+- `--to`: newer persona version id
+- `--json`
+
+## lares persona rollback
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--to`
+- `--actor`
+- `--notes`
+- `--tenant`
+- `--json`
+
+## lares crypto
+
+- `-h, --help`: show this help message and exit
+
+## lares crypto check
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--json`
+- `--require-sealed`: exit 1 if any payload row is still plaintext
+- `--require-shredded`: exit 1 unless the key is absent and no plaintext row remains
+
+## lares crypto backfill
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--batch`
+- `--dry-run`
 - `--json`
 
 ## lares keys
@@ -506,9 +767,65 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--tenant`
 - `--json`
 
+## lares keys check
+
+- `-h, --help`: show this help message and exit
+- `--no-database`: check key files only; do not list tenants that own data
+- `--json`
+
+## lares keys shred
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--confirm`: repeat --tenant exactly; typing it twice is the confirmation
+- `--json`
+
 ## lares replay
 
 - `-h, --help`: show this help message and exit
-- `--fixtures`: JSONL case file
+- `--fixtures`: JSONL judge case file
 - `--strict`: exit 1 on a mismatch
+
+## lares replay show
+
+- `-h, --help`: show this help message and exit
+- `conversation_id`
+- `turn`
+- `--tenant`: tenant whose turn to read (default: default)
+- `--json`
+
+## lares replay diff
+
+- `-h, --help`: show this help message and exit
+- `left`: CONVERSATION_ID:TURN
+- `right`: CONVERSATION_ID:TURN
+- `--tenant`: tenant whose turns to read (default: default)
+- `--json`
+
+## lares replay run
+
+- `-h, --help`: show this help message and exit
+- `conversation_id`
+- `turn`
+- `--model`
+- `--dry-run`
+- `--commit`: the only path that writes
+- `--tenant`: tenant whose turn to read (default: default)
+- `--json`
+
+## lares replay bundle
+
+- `-h, --help`: show this help message and exit
+- `conversation_id`
+- `turn`
+- `--out`: target directory
+- `--tenant`
+- `--force`
+- `--json`
+
+## lares replay verify
+
+- `-h, --help`: show this help message and exit
+- `directory`
+- `--json`
 

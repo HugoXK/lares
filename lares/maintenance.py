@@ -51,8 +51,10 @@ class MaintenanceReport:
     events_pruned: int = 0
     jobs_pruned: int = 0
     traces_pruned: int = 0
+    records_pruned: int = 0
     idempotency_pruned: int = 0
     retrievals_pruned: int = 0
+    approvals_expired: int = 0
     tombstones_purged: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -120,6 +122,10 @@ def _purge_expired_tombstones(app: Any, now: float) -> int:
     delete = getattr(app.repo, "delete_memory", None)
     if delete is None:
         return 0
+    # The event is the only surviving record of a row that was just destroyed,
+    # so it is written with the delete, not after a batch of them: a crash that
+    # loses the loop must not leave the audit trail behind the data.
+    append = getattr(app.repo, "append_event", None)
     purged = 0
     for memory in app.repo.list_memories(include_all=True):
         if memory.status != "tombstoned":
@@ -133,8 +139,27 @@ def _purge_expired_tombstones(app: Any, now: float) -> int:
             continue
         if age < UNDO_WINDOW_SECONDS:
             continue
-        if delete(memory.id):
-            purged += 1
+        if not delete(memory.id):
+            continue
+        purged += 1
+        if append is None:
+            continue
+        append(
+            {
+                "type": "memory.tombstone_purged",
+                "payload": {
+                    "memory_id": memory.id,
+                    # The owner whose data this was: `list_events(owner_id=...)`,
+                    # the activity feed and DSAR erase all key on it.
+                    "user_id": memory.meta.get("user_id"),
+                    "character_id": memory.meta.get("character_id"),
+                    "deleted_at": deleted_at,
+                    "purged_at": now,
+                },
+                "session_id": None,
+                "created_at": now,
+            }
+        )
     return purged
 
 
@@ -147,7 +172,14 @@ def _backfill_embeddings(app: Any, memories: List[Memory], report: MaintenanceRe
     if embed is None or provider is None or save is None or not memories:
         return
 
-    existing = set(app.repo.get_embeddings([memory.id for memory in memories]))
+    # #623 F1: ask for the missing ``(relic, model)`` pairs, not the missing
+    # relic ids. A relic embedded under another provider still needs a vector
+    # in the active model's space, so keying by id alone would skip it forever.
+    existing = set(
+        app.repo.get_embeddings(
+            [memory.id for memory in memories], model=provider.name
+        )
+    )
     missing = [memory for memory in memories if memory.id not in existing]
     for start in range(0, len(missing), EMBEDDING_BATCH):
         batch = missing[start : start + EMBEDDING_BATCH]
@@ -159,6 +191,93 @@ def _backfill_embeddings(app: Any, memories: List[Memory], report: MaintenanceRe
             report.embeddings_backfilled += 1
 
 
+def reindex_embeddings(
+    app: Any,
+    *,
+    tenant_id: Optional[str] = None,
+    batch: int = EMBEDDING_BATCH,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Embed every active relic for the provider's current model, in batches.
+
+    A model swap leaves the old rows in place for rollback, but a reader must
+    never compare them against a query from the new model. This is the explicit
+    rebuild (``lares db reindex``): it re-embeds only the relics that have no
+    vector for ``app.embedding_provider.name`` and commits one batch at a time,
+    so scans keep being served while it runs. The old model's rows are kept.
+    """
+
+    provider = getattr(app, "embedding_provider", None)
+    if provider is None:
+        raise ApiError(
+            500, "no_embedding_provider", "an embedding provider is required"
+        )
+    repo = app.repo
+    memories = repo.list_memories(include_all=False, tenant_id=tenant_id)
+    ids = [memory.id for memory in memories]
+    existing = set(repo.get_embeddings(ids, model=provider.name))
+    missing = [memory for memory in memories if memory.id not in existing]
+    report: Dict[str, Any] = {
+        "model": provider.name,
+        "tenant_id": tenant_id,
+        "total": len(memories),
+        "already": len(memories) - len(missing),
+        "reindexed": 0,
+        "dry_run": bool(dry_run),
+    }
+    if dry_run:
+        return report
+    limit = max(1, int(batch))
+    for start in range(0, len(missing), limit):
+        chunk = missing[start : start + limit]
+        vectors = provider.embed([memory.text for memory in chunk])
+        if len(vectors) != len(chunk):
+            raise ApiError(
+                502,
+                "embedding_response_mismatch",
+                "provider returned the wrong number of vectors",
+            )
+        for memory, vector in zip(chunk, vectors):
+            repo.save_embedding(memory.id, provider.name, vector)
+            report["reindexed"] += 1
+    return report
+
+
+def ensure_embedding_index(
+    app: Any,
+    dimension: int,
+    *,
+    kind: str = "hnsw",
+    lists: int = 100,
+    concurrent: bool = True,
+) -> Dict[str, Any]:
+    """Create the ANN index for ``dimension`` through the adapter's port.
+
+    The adapter owns the plan: SQLite and the in-memory store scan exactly and
+    report that, while Postgres creates a pgvector HNSW/IVFFlat partial index
+    when the extension is installed. The report always names the mode and the
+    dimension, so an operator can tell "created" from "this server has no ANN".
+    """
+
+    repo = app.repo
+    ensure = getattr(repo, "ensure_embedding_index", None)
+    if ensure is None:
+        result: Dict[str, Any] = {
+            "mode": "unknown",
+            "kind": str(kind).lower(),
+            "dimension": int(dimension),
+            "index": None,
+            "created": False,
+            "rebuilt": False,
+            "reason": "adapter has no ANN index",
+        }
+    else:
+        result = ensure(dimension, kind=kind, lists=lists, concurrent=concurrent)
+    provider = getattr(app, "embedding_provider", None)
+    result["model"] = getattr(provider, "name", None)
+    return result
+
+
 def _prune(
     app: Any,
     now: float,
@@ -166,8 +285,13 @@ def _prune(
     report: MaintenanceReport,
     idempotency_ttl: float,
 ) -> None:
-    """Drop old events, finished jobs and expired idempotency rows."""
+    """Drop old events, finished jobs, expired idempotency rows and approvals."""
 
+    # #55: an approval window is the promise the person saw, so it lapses on
+    # time rather than waiting for a request to notice it is late.
+    expire_approvals = getattr(app.repo, "expire_memory_approvals", None)
+    if expire_approvals is not None:
+        report.approvals_expired = int(expire_approvals(now) or 0)
     # #235: the idempotency window is its own TTL, so it is pruned even when
     # the event-retention window is switched off.
     prune_idempotency = getattr(app.repo, "prune_idempotency", None)
@@ -181,6 +305,7 @@ def _prune(
     prune_events = getattr(app.repo, "prune_events", None)
     prune_jobs = getattr(app.repo, "prune_jobs", None)
     prune_traces = getattr(app.repo, "prune_turn_traces", None)
+    prune_records = getattr(app.repo, "prune_turn_records", None)
     prune_retrievals = getattr(app.repo, "prune_turn_retrievals", None)
     if prune_events is not None:
         report.events_pruned = int(
@@ -190,6 +315,8 @@ def _prune(
         report.jobs_pruned = int(prune_jobs(cutoff) or 0)
     if prune_traces is not None:
         report.traces_pruned = int(prune_traces(cutoff) or 0)
+    if prune_records is not None:
+        report.records_pruned = int(prune_records(cutoff) or 0)
     if prune_retrievals is not None:
         report.retrievals_pruned = int(prune_retrievals(cutoff) or 0)
 
@@ -308,6 +435,7 @@ def run_maintenance(
         or report.jobs_pruned
         or report.tombstones_purged
         or report.idempotency_pruned
+        or report.approvals_expired
     ):
         app.repo.append_event(
             {

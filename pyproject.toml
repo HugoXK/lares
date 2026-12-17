@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lares"
-version = "0.1.0"
+version = "0.2.0"
 description = "Agent-native AI companions that remember, live, and stay themselves."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,8 +29,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["ruff>=0.17.6", "coverage>=7.18.0", "openai>=3.62.2"]
-postgres = ["psycopg[binary]>=3.3.9"]
+dev = ["ruff>=0.17.6", "coverage>=7.18.0", "openai>=3.66.0", "cryptography>=51.0.1"]
+crypto = ["cryptography>=51.0.1"]
+postgres = ["psycopg[binary]>=3.3.10"]
 oidc = ["PyJWT[crypto]>=2.15.1"]
 
 [project.scripts]
@@ -59,6 +60,7 @@ lares = [
     "py.typed",
     "openapi.json",
     "adversarial_cases.json",
+    "media_cases.json",
     "policies/*.json",
     "resources/*.json",
     "web/*.html",
