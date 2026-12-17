@@ -36,13 +36,35 @@ def _version(value: Any, label: str) -> int:
     return value
 
 
+def _schema_version_raw(spec: Mapping) -> Any:
+    """Read the version marker from the spec or a legacy card wrapper."""
+
+    current: Any = spec
+    seen = set()
+    while isinstance(current, Mapping) and id(current) not in seen:
+        seen.add(id(current))
+        if "schema_version" in current:
+            return current["schema_version"]
+        nested = None
+        for key in ("spec", "data"):
+            candidate = current.get(key)
+            if isinstance(candidate, Mapping):
+                nested = candidate
+                break
+        current = nested
+    return CURRENT_SPEC_SCHEMA
+
+
 def spec_schema_version(spec: Any) -> int:
-    """Schema version of a stored spec; an unversioned spec is current."""
+    """Schema version of a stored spec; an unversioned spec is current.
+
+    Legacy cards may carry the marker inside a ``spec`` or ``data`` wrapper;
+    those wrappers are inspected so the marker is not silently ignored.
+    """
 
     if not isinstance(spec, Mapping):
         raise PersonaSpecMigrationError("persona spec must be an object")
-    raw = spec.get("schema_version", CURRENT_SPEC_SCHEMA)
-    return _version(raw, "schema_version")
+    return _version(_schema_version_raw(spec), "schema_version")
 
 
 def _v0_to_v1(spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -75,7 +97,8 @@ def upcast_persona_spec(
     The input mapping and its nested values are never mutated. Every step must
     return a mapping; canon is compiled when present so an upcast cannot hide a
     contradiction, and the result is round-tripped through the canonical spec
-    encoder so non-finite or non-JSON values fail as typed migration errors.
+    encoder so non-finite or non-JSON values fail as typed migration errors and
+    the returned value is canonical (for example tuples become lists).
     """
 
     if not isinstance(spec, Mapping):
@@ -87,7 +110,12 @@ def upcast_persona_spec(
             f"cannot downgrade persona spec schema v{source} to v{target}"
         )
     chain = UPCASTERS if upcasters is None else upcasters
-    working = copy.deepcopy(dict(spec))
+    try:
+        working = copy.deepcopy(dict(spec))
+    except RecursionError:
+        raise PersonaSpecMigrationError(
+            "persona spec is too deeply nested or cyclic to copy"
+        ) from None
     version = source
     while version < target:
         step = chain.get(version)
@@ -99,6 +127,10 @@ def upcast_persona_spec(
             migrated = step(copy.deepcopy(working))
         except PersonaSpecMigrationError:
             raise
+        except RecursionError:
+            raise PersonaSpecMigrationError(
+                f"persona spec upcaster v{version} exceeded recursion depth"
+            ) from None
         except Exception as error:
             raise PersonaSpecMigrationError(
                 f"persona spec upcaster v{version} failed: {type(error).__name__}"
@@ -107,7 +139,12 @@ def upcast_persona_spec(
             raise PersonaSpecMigrationError(
                 f"persona spec upcaster v{version} must return an object"
             )
-        working = copy.deepcopy(dict(migrated))
+        try:
+            working = copy.deepcopy(dict(migrated))
+        except RecursionError:
+            raise PersonaSpecMigrationError(
+                f"persona spec upcaster v{version} result is too deeply nested or cyclic"
+            ) from None
         version += 1
         working["schema_version"] = version
     working["schema_version"] = target
@@ -116,17 +153,25 @@ def upcast_persona_spec(
 
         try:
             compile_canon(working)
+        except RecursionError:
+            raise PersonaSpecMigrationError(
+                f"persona spec v{target} canon is too deeply nested or cyclic"
+            ) from None
         except ValueError as error:
             raise PersonaSpecMigrationError(
                 f"persona spec v{target} has invalid canon: {error}"
             ) from None
     try:
-        canonical_spec_json(working)
+        canonical = canonical_spec_json(working)
+    except RecursionError:
+        raise PersonaSpecMigrationError(
+            f"persona spec v{target} is too deeply nested or cyclic"
+        ) from None
     except (TypeError, ValueError) as error:
         raise PersonaSpecMigrationError(
             f"persona spec v{target} is not JSON-serializable: {error}"
         ) from None
-    return working
+    return json.loads(canonical)
 
 
 def upcast_stored_spec_json(
@@ -142,8 +187,20 @@ def upcast_stored_spec_json(
         raise PersonaSpecMigrationError("stored persona spec must be JSON text")
     try:
         parsed = json.loads(raw_json)
+    except RecursionError:
+        raise PersonaSpecMigrationError(
+            "stored persona spec is too deeply nested"
+        ) from None
     except ValueError:
         raise PersonaSpecMigrationError("stored persona spec is not valid JSON") from None
-    return canonical_spec_json(
-        upcast_persona_spec(parsed, target_version=target_version)
-    )
+    result = upcast_persona_spec(parsed, target_version=target_version)
+    try:
+        return canonical_spec_json(result)
+    except RecursionError:
+        raise PersonaSpecMigrationError(
+            "stored persona spec is too deeply nested or cyclic"
+        ) from None
+    except (TypeError, ValueError) as error:
+        raise PersonaSpecMigrationError(
+            f"stored persona spec is not JSON-serializable: {error}"
+        ) from None

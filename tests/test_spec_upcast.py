@@ -141,6 +141,63 @@ class SpecUpcastTests(unittest.TestCase):
         with self.assertRaises(PersonaSpecMigrationError):
             upcast_stored_spec_json('{"schema_version": 0, "x": NaN}')
 
+    def test_deep_nesting_and_cyclic_values_are_typed_migration_errors(self):
+        raw = '{"schema_version": 0, "x":' + "[" * 500 + "]" * 500 + "}"
+        with self.assertRaises(PersonaSpecMigrationError):
+            upcast_stored_spec_json(raw)
+        nested = []
+        cursor = nested
+        for _ in range(500):
+            child = []
+            cursor.append(child)
+            cursor = child
+        with self.assertRaises(PersonaSpecMigrationError):
+            upcast_persona_spec({"schema_version": 0, "x": nested})
+        cyclic = {"name": "Aurelia"}
+        cyclic["self"] = cyclic
+        with self.assertRaises(PersonaSpecMigrationError):
+            upcast_persona_spec(
+                {"schema_version": 0}, upcasters={0: lambda _spec: cyclic})
+        cyclic_input = {"schema_version": 0, "name": "Aurelia"}
+        cyclic_input["self"] = cyclic_input
+        with self.assertRaises(PersonaSpecMigrationError):
+            upcast_persona_spec(cyclic_input)
+
+    def test_nested_wrapper_schema_version_is_not_ignored(self):
+        wrapped = {
+            "spec": {"schema_version": 0, "data": {"name": "Aurelia"}},
+        }
+        self.assertEqual(spec_schema_version(wrapped), 0)
+        self.assertEqual(
+            upcast_persona_spec(wrapped),
+            {"name": "Aurelia", "schema_version": 1},
+        )
+        nested_data = {
+            "spec": {"data": {"schema_version": 0, "name": "Aurelia"}},
+        }
+        self.assertEqual(spec_schema_version(nested_data), 0)
+        self.assertEqual(
+            upcast_persona_spec(nested_data),
+            {"name": "Aurelia", "schema_version": 1},
+        )
+
+    def test_upcast_result_is_canonicalised(self):
+        result = upcast_persona_spec({
+            "schema_version": 0,
+            "name": "Aurelia",
+            "canon": ("must_mention: Aurelia",),
+            "voice": {"tone": "dry"},
+            "temperature": 2.0,
+        })
+        self.assertIsInstance(result["canon"], list)
+        self.assertEqual(result["canon"], ["must_mention: Aurelia"])
+        self.assertEqual(result["temperature"], 2)
+        self.assertEqual(
+            json.dumps(result, sort_keys=True, separators=(",", ":")),
+            '{"canon":["must_mention: Aurelia"],"name":"Aurelia",'
+            '"schema_version":1,"temperature":2,"voice":{"tone":"dry"}}',
+        )
+
     def test_stored_json_matches_canonical_encoder_for_nested_data(self):
         raw = '{"b": 2, "schema_version": 0, "a": {"d": 4, "c": 3}}'
         result = upcast_stored_spec_json(raw)
