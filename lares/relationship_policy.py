@@ -40,11 +40,7 @@ class Transition:
     multiplier: float = 1.0
 
     def decision_scores(self) -> Dict[str, float]:
-        return {
-            "multiplier": float(self.multiplier),
-            **{f"delta_{key}": float(value)
-               for key, value in sorted(self.delta.items())},
-        }
+        return {"multiplier": float(self.multiplier)} | {f"delta_{key}": float(value) for key, value in sorted(self.delta.items())}
 
 
 def _beneficial(dimension: str, value: float) -> bool:
@@ -56,17 +52,16 @@ def _at(event: Mapping[str, Any]) -> float:
 
 
 def _repair_ready(events: list, now: float, repair_window: float) -> bool:
-    latest = max(
-        (index for index, event in enumerate(events)
-         if event.get("type") in REPAIR_TRIGGERS),
-        default=None,
-    )
-    if latest is None:
+    recent = [index for index, event in enumerate(events)
+              if event.get("type") in REPAIR_TRIGGERS and _at(event) <= now]
+    if not recent:
         return False
+    latest = recent[-1]
     age = now - _at(events[latest])
     if age < 0.0 or age > repair_window:
         return False
-    return not any(event.get("type") == "repair" for event in events[latest + 1:])
+    return not any(event.get("type") == "repair" and _at(event) <= now
+                   for event in events[latest + 1:])
 
 
 def plan_transition(
@@ -86,39 +81,29 @@ def plan_transition(
     base = TRANSITION_DELTAS.get(event_type)
     if base is None:
         raise ValueError(f"unknown relationship event type: {event_type}")
-    ordered = [dict(event) for event in events]
-    for event in ordered:
-        if (
-            int(event.get("source_turn", -1)) == source_turn
-            and event.get("conversation_id") == conversation_id
-        ):
+    ordered = sorted((dict(event) for event in events),
+                     key=lambda event: (_at(event), str(event.get("id") or "")))
+    for prior in ordered:
+        # A reset event uses the sentinel source_turn=0/conversation_id=None
+        # for replay bookkeeping; it must not shadow a real turn-zero event.
+        if (prior.get("type") != "reset"
+                and int(prior.get("source_turn", -1)) == source_turn
+                and prior.get("conversation_id") == conversation_id):
             return Transition(event_type, {}, False, "duplicate", 0.0)
     if event_type == "repair":
         tension = float((state or {}).get("tension") or 0.0)
-        if tension <= 0.0 or not _repair_ready(
-            ordered, float(now), float(repair_window)
-        ):
-            return Transition(
-                event_type, {}, False, "repair_not_applicable", 0.0
-            )
-    last_same = None
-    for event in ordered:
-        if event.get("type") == event_type and _at(event) <= float(now):
-            if last_same is None or _at(event) > last_same:
-                last_same = _at(event)
+        if tension <= 0.0 or not _repair_ready(ordered, float(now), float(repair_window)):
+            return Transition(event_type, {}, False, "repair_not_applicable", 0.0)
+    last_same = max((_at(prior) for prior in ordered
+                     if prior.get("type") == event_type and _at(prior) <= float(now)),
+                    default=None)
     if last_same is not None and float(now) - last_same < float(min_interval):
         return Transition(event_type, {}, False, "min_interval", 0.0)
     prior_today = sum(
-        1
-        for event in ordered
-        if event.get("type") == event_type
-        and float(now) - float(day_seconds) <= _at(event) <= float(now)
-    )
+        1 for prior in ordered if prior.get("type") == event_type
+        and float(now) - float(day_seconds) <= _at(prior) <= float(now))
     multiplier = max(DIMINISHING_FLOOR, 0.5 ** prior_today)
     delta = {
-        dimension: round(
-            amount * multiplier if _beneficial(dimension, amount) else amount, 6
-        )
-        for dimension, amount in base.items()
-    }
+        dimension: round(amount * multiplier if _beneficial(dimension, amount) else amount, 6)
+        for dimension, amount in base.items()}
     return Transition(event_type, delta, True, "applied", round(multiplier, 6))

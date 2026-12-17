@@ -398,6 +398,10 @@ def reconstruct_turn(
         and not (message.get("meta") or {}).get("injection_blocked")
     ]
     spec = PersonaSpec.from_card(character["card"])
+    params = record.get("params")
+    if isinstance(params, Mapping):
+        # #29: the relationship posture is part of the prompt, not live state.
+        spec.relationship_state = str(params.get("relationship_state") or "")
     # The stored prompt keeps the per-turn marker as ``[canary]`` (or omits it).
     # Reconstructing with the same literal is what makes the hash comparable.
     spec.canary = "[canary]" if record.get("redacted") else ""

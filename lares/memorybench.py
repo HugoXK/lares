@@ -27,7 +27,9 @@ Everything is deterministic and offline: the only randomness is an explicit
 splitmix64 step (not ``random``, whose sequence is not part of its contract),
 the clock is frozen, no socket is opened and no model is called — ``model`` is
 ``none`` everywhere in the report. Seeds change the world, never the shape, and
-the same seed reproduces the same report byte for byte.
+the same seed reproduces the same report byte for byte. Each category also
+carries a Wilson interval (``ci``) beside its point estimate, so a reader sees
+what 38 or 20 cases can and cannot support.
 
 Every case carries a stable id so a failing row can be cited rather than
 quoted: ``single-hop-<subject-slug>-<attribute-slug>`` for the single-hop
@@ -44,7 +46,9 @@ decision, and the gate wants the whole world as its regression floor.
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
+from statistics import NormalDist
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .holdout import ALGORITHM as HOLDOUT_ALGORITHM
@@ -60,6 +64,8 @@ DEFAULT_MIN_ABSTENTION = 0.9
 #: with margin between the observed absent cap (~0.51) and the observed present
 #: floor (~0.62) on the seeded world; the report prints both numbers.
 ABSTAIN_SCORE_FLOOR = 0.56
+#: The level every category interval is reported at.
+CI_LEVEL = 0.95
 NOW = 1_800_000_000.0
 MODEL = "none"
 HOUR = 3600.0
@@ -368,10 +374,37 @@ def _abstention_cases(world: Dict[str, Any], k: int) -> List[Dict[str, Any]]:
     return cases
 
 
+def wilson_interval(successes: int, n: int,
+                    level: float = CI_LEVEL) -> Optional[Dict[str, Any]]:
+    """The Wilson score interval for ``successes`` out of ``n``.
+
+    A suite of 20-38 cases cannot carry a two-point regression claim on its
+    own: 20 of 20 still leaves the true rate anywhere above 0.839, so a bare
+    ``1.000`` would read as certainty the sample never earned. Closed form, so
+    the report stays byte-identical for a seed -- no resampling, no extra
+    randomness. ``None`` for an empty sample: no cases, no interval.
+    """
+
+    if n < 0 or successes < 0 or successes > n:
+        raise ValueError("need 0 <= successes <= n and n >= 0")
+    if not 0.0 < level < 1.0:
+        raise ValueError("level must be strictly between 0 and 1")
+    if n == 0:
+        return None
+    z = NormalDist().inv_cdf(0.5 + level / 2.0)
+    share, z2 = successes / n, z * z
+    spread = 1.0 + z2 / n
+    centre = (share + z2 / (2.0 * n)) / spread
+    half = z * math.sqrt(share * (1.0 - share) / n + z2 / (4.0 * n * n)) / spread
+    return {"low": round(max(0.0, centre - half), 6),
+            "high": round(min(1.0, centre + half), 6),
+            "level": level, "method": "wilson"}
+
+
 def _single_hop_summary(cases: Sequence[Dict[str, Any]], k: int) -> Dict[str, Any]:
     hits = sum(1 for case in cases if case["passed"])
     return {"n": len(cases), "k": k, "recall_at_5": hits / len(cases) if cases else 0.0,
-            "cases": list(cases)}
+            "ci": wilson_interval(hits, len(cases)), "cases": list(cases)}
 
 
 def _abstention_summary(cases: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -379,7 +412,7 @@ def _abstention_summary(cases: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return {"n": len(cases), "accuracy": correct / len(cases) if cases else 0.0,
             "floor": ABSTAIN_SCORE_FLOOR,
             "max_top_score": max((case["top_score"] for case in cases), default=0.0),
-            "cases": list(cases)}
+            "ci": wilson_interval(correct, len(cases)), "cases": list(cases)}
 
 
 def _single_hop(world: Dict[str, Any], k: int) -> Dict[str, Any]:
@@ -472,4 +505,10 @@ def format_memory(report: Dict[str, Any]) -> str:
     lines.append("recall@5 %.3f (n=%d) / abstention %.3f (n=%d), %d checks, %d failed"
                  % (single["recall_at_5"], single["n"], absent["accuracy"], absent["n"],
                     single["n"] + absent["n"], failed))
+    lines.append("%d%% CI (wilson): recall@5 %s / abstention %s"
+                 % (round(100 * CI_LEVEL), _span(single["ci"]), _span(absent["ci"])))
     return "\n".join(lines)
+
+
+def _span(ci: Optional[Dict[str, Any]]) -> str:
+    return "n/a" if ci is None else "[%.3f, %.3f]" % (ci["low"], ci["high"])
