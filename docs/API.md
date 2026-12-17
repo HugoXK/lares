@@ -37,6 +37,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
 | GET | `/v1/characters/:id` | character summary + persona detail |
+| PATCH | `/v1/characters/:id` | edit a Lar; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
@@ -56,6 +57,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
 | POST | `/v1/conversations/:id/persona` | switch persona version (compare-and-set, audited) |
+| POST | `/v1/characters/:id/persona/upgrade` | preview or apply a bulk persona upgrade with a signed token |
 | PATCH | `/v1/memories/:id` | correct a relic (supersede) |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |

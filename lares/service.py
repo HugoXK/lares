@@ -141,6 +141,8 @@ from .llm import (
     DeterministicGateway,
     ModelGateway,
     voice_exemplar_cost,
+    world_fact_cost,
+    world_fact_header_cost,
 )
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
@@ -206,6 +208,7 @@ from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import (
     MAX_CANON_REPAIRS,
     MAX_REPAIR_RULES,
+    CanonConflict,
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
@@ -474,6 +477,9 @@ BULK_PREVIEW_DIFFS = 50
 BULK_CONFIRM_TTL = 300
 BULK_PATCH_FIELDS = ("text", "importance", "pinned")
 BULK_OPERATIONS = ("patch", "delete")
+CHARACTER_EDIT_POLICY = "character-edit"
+CHARACTER_EDIT_POLICY_VERSION = "character-edit/1"
+PERSONA_BULK_MAX = 200
 
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
@@ -504,6 +510,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "characters", "{character_id}", "persona", "upgrade"),
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
@@ -730,6 +737,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "media"), "media:write"),
     ("GET", ("v1", "media", "*"), "media:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
+    ("POST", ("v1", "characters", "*", "persona", "upgrade"), "chat:write"),
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
@@ -944,6 +952,7 @@ class App:
         media_scanner: Optional[Any] = None,
         media_policy: Optional[MediaPolicy] = None,
         at_rest_mode: Optional[str] = None,
+        world_fact_max_tokens: int = 512,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -1086,6 +1095,9 @@ class App:
             or getattr(self.gateway, "name", None)
             or type(self.gateway).__name__
         )
+        # #30 P27b: the token budget one turn's world knowledge may spend; ``0``
+        # turns the section off, the default fits a few dozen short facts.
+        self.world_fact_max_tokens = max(0, int(world_fact_max_tokens))
         attach = getattr(self.gateway, "attach_metrics", None)
         if attach is not None:
             attach(self.metrics)
@@ -3780,6 +3792,8 @@ class App:
             }
 
         spec = PersonaSpec.from_card(card)
+        if payload.get("card") is None:
+            self._check_canon_or_conflict(spec)
         character = {
             "id": "lar_" + uuid.uuid4().hex[:12],
             "name": spec.name,
@@ -3790,6 +3804,99 @@ class App:
         self.repo.save_character(character)
         self.repo.save_state(LarState(lar_id=character["id"]))
         return self._character_summary(character)
+
+    def update_character(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Edit a Lar's native fields as a new persona version.
+
+        Refuses contradictory canon before any write with 422
+        ``canon_conflict`` and the conflicting rule ids so a client (including
+        the console) can resolve it. Existing conversations keep their pin.
+        """
+
+        character = self._require_character(character_id)
+        payload = payload if isinstance(payload, dict) else {}
+        fields = ("name", "description", "personality", "system_prompt",
+                  "greeting", "canon")
+        unknown = sorted(set(payload) - set(fields))
+        if unknown:
+            raise ApiError(400, "bad_request",
+                           "unknown character field(s): " + ", ".join(unknown))
+        if not payload:
+            raise ApiError(400, "bad_request",
+                           "at least one character field is required")
+        card = copy.deepcopy(character.get("card") or {})
+        node = card.get("spec") if isinstance(card.get("spec"), dict) else card
+        data = node.get("data") if isinstance(node.get("data"), dict) else node
+        existing_spec = PersonaSpec.from_card(character.get("card") or {})
+        structured_canon = bool(existing_spec.canon_rules)
+        changed: List[str] = []
+        if "name" in payload:
+            data["name"] = require_str(payload, "name", max_length=MAX_NAME)
+            changed.append("name")
+        for key, limit in (("description", MAX_DESCRIPTION),
+                           ("personality", MAX_PROMPT),
+                           ("system_prompt", MAX_PROMPT)):
+            if key in payload:
+                data[key] = optional_str(payload, key, max_length=limit) or ""
+                changed.append(key)
+        if "greeting" in payload:
+            field = "greeting" if "greeting" in data and "first_mes" not in data else "first_mes"
+            data[field] = optional_str(payload, "greeting", max_length=MAX_TEXT) or ""
+            changed.append("greeting")
+        if "canon" in payload:
+            requested = validate_canon(payload.get("canon"))
+            if structured_canon and not requested:
+                # The console editor only renders legacy string canon. Saving
+                # its empty textarea must not discard structured rules; only a
+                # non-empty canon explicitly replaces the structured form.
+                pass
+            else:
+                data["canon"] = requested
+                data.pop("canon_rules", None)
+                changed.append("canon")
+        spec = PersonaSpec.from_card(card)
+        if not changed:
+            return self.get_character(character_id)
+        self._check_canon_or_conflict(spec)
+        updated = copy.deepcopy(character)
+        updated["name"] = spec.name
+        updated["card"] = card
+        with self.repo.transaction():
+            self.repo.save_character(updated)
+            record_decision(self.repo, DecisionRecord.build(
+                tenant_id=current_tenant(),
+                actor=str(current_principal().get("sub") or "operator"),
+                action="character_updated", subject=character_id,
+                inputs={"character_id": character_id, "fields": changed,
+                        "rules_hash": spec.rules_hash},
+                policy_version=CHARACTER_EDIT_POLICY_VERSION,
+                model_version=CHARACTER_EDIT_POLICY,
+                scores={"fields": float(len(changed)),
+                        "canon_items": float(
+                            len(spec.canon)
+                            + sum(len(items) for items in spec.canon_rules.values())
+                        )},
+                outcome="updated",
+                trace_id=current_trace_id() or new_request_id(),
+                created_at=self.now(),
+            ))
+        return self.get_character(character_id)
+
+    def _check_canon_or_conflict(self, spec: PersonaSpec) -> None:
+        """Refuse a canon that cannot compile, naming conflicting rules."""
+        try:
+            compile_canon(spec)
+        except CanonConflict as error:
+            raise ApiError(
+                422, "canon_conflict", str(error),
+                extra={"canon_error": str(error),
+                       "rule_ids": list(error.rule_ids)},
+            ) from error
+        except ValueError as error:
+            raise ApiError(422, "canon_invalid", str(error),
+                           extra={"canon_error": str(error)}) from error
 
     def list_characters(self) -> List[Dict[str, Any]]:
         return [
@@ -3810,6 +3917,7 @@ class App:
             "system_prompt": str(spec.voice.get("system_prompt") or ""),
             "greeting": spec.greeting,
             "canon": list(spec.canon),
+            "canon_rules": copy.deepcopy(spec.canon_rules),
             "sections": spec.sections(),
             "rendered": spec.render_system_prompt(),
             "issues": spec.validate(),
@@ -3959,24 +4067,115 @@ class App:
     def _conversation_persona(
         self, conversation: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], PersonaSpec, Optional[Dict[str, Any]]]:
-        """Compile the pinned version; legacy unpinned rows use the current card."""
+        """Compile the pinned version; legacy unpinned rows use the current card.
+
+        World facts are attached separately once a turn has passed validation,
+        screening, admission and budget checks (#30 P27b), so a refused request
+        cannot write a ``world_knowledge`` decision.
+        """
+
         character = self._require_character(conversation["character_id"])
         version_id = conversation.get("persona_version_id")
-        if not version_id:
-            return character, PersonaSpec.from_card(character["card"]), None
-        try:
-            version = self.repo.get_persona_version(str(version_id))
-        except PersonaVersionNotFound:
-            raise ApiError(
-                409, "persona_version_missing",
-                "conversation pins a persona version that no longer exists",
-            ) from None
-        if version["character_id"] != conversation["character_id"]:
-            raise ApiError(
-                409, "persona_version_mismatch",
-                "persona version belongs to another character",
-            )
-        return character, PersonaSpec.from_card(version["spec"]), version
+        version = None
+        if version_id:
+            try:
+                version = self.repo.get_persona_version(str(version_id))
+            except PersonaVersionNotFound:
+                raise ApiError(
+                    409, "persona_version_missing",
+                    "conversation pins a persona version that no longer exists",
+                ) from None
+            if version["character_id"] != conversation["character_id"]:
+                raise ApiError(
+                    409, "persona_version_mismatch",
+                    "persona version belongs to another character",
+                )
+        spec = PersonaSpec.from_card(version["spec"] if version else character["card"])
+        return character, spec, version
+
+    def _attach_world_facts(
+        self,
+        spec: PersonaSpec,
+        character_id: str,
+        *,
+        now: float,
+        conversation_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Attach only the world facts this character may know right now (#30).
+
+        ``world_facts_for`` is the retrieval contract; the per-fact ``can_know``
+        re-check at this boundary keeps a wrong adapter from crossing the
+        knowledge line, as the exemplar path re-checks consent. One audited
+        decision carries the input hash and the scores, never the fact text.
+        """
+
+        tenant_id = current_tenant()
+        rows = self.repo.world_facts_for(character_id, now, tenant_id=tenant_id)
+        if not rows:
+            return []
+        candidates: List[List[str]] = []
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            candidates.append([
+                fact_id,
+                hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            ])
+        candidates.sort()
+        candidates_hash = hashlib.sha256(
+            json.dumps(candidates, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        header_cost = world_fact_header_cost()
+        selected: List[Dict[str, str]] = []
+        used, dropped, rejected = 0, 0, 0
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            if not self.repo.can_know(character_id, fact_id, now, tenant_id=tenant_id):
+                rejected += 1
+                continue
+            cost = world_fact_cost(text)
+            # The shared block header (and its untrusted-data rule) is paid
+            # once, by the first selected fact, and counts against the cap.
+            overhead = 0 if selected else header_cost
+            if self.world_fact_max_tokens <= 0 or used + overhead + cost > self.world_fact_max_tokens:
+                dropped += 1
+                continue
+            selected.append({"id": fact_id, "text": text})
+            used += cost + overhead
+        spec.world_facts = selected
+        selected_tokens = used
+        collector = current_collector()
+        decision = DecisionRecord.build(
+            tenant_id=str(getattr(collector, "tenant_id", None) or tenant_id or "default"),
+            actor="system",
+            action="world_knowledge",
+            subject=character_id,
+            inputs={
+                "script": "world_knowledge", "character_id": character_id,
+                "conversation_id": conversation_id, "as_of": float(now),
+                "token_budget": self.world_fact_max_tokens,
+                "candidates_hash": candidates_hash,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "candidate_count": float(len(rows)), "selected_count": float(len(selected)),
+                "selected_tokens": float(selected_tokens),
+                "header_tokens": float(header_cost if selected else 0),
+                "token_budget": float(self.world_fact_max_tokens),
+                "dropped_count": float(dropped), "rejected_count": float(rejected),
+            },
+            outcome="attached" if selected else "empty",
+            trace_id=getattr(collector, "trace_id", None) or new_request_id(),
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
+        return selected
 
     @staticmethod
     def _persona_trace_attributes(
@@ -4060,6 +4259,156 @@ class App:
             "decision_id": decision_id,
             "changed": True,
         }
+
+    def bulk_upgrade_character_persona(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Preview or apply a bulk persona upgrade for a character (#28).
+
+        A preview signs the affected conversation ids and their current pins;
+        apply re-checks every pin atomically and rolls the whole batch back if
+        any conversation moved. Nothing is written by a preview.
+        """
+        character = self._require_character(character_id)
+        tenant = current_tenant()
+        if payload.get("token") is None:
+            target_id = require_str(payload, "persona_version_id", max_length=128)
+            try:
+                target = self.repo.get_persona_version(target_id)
+            except PersonaVersionNotFound:
+                raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+            if target["character_id"] != character["id"]:
+                raise ApiError(404, "persona_version_not_found", "persona version not found")
+            affected = sorted(
+                (item for item in self.repo.list_conversations(character_id, tenant_id=tenant)
+                 if item.get("persona_version_id") != target_id),
+                key=lambda item: item["id"],
+            )
+            if len(affected) > PERSONA_BULK_MAX:
+                raise ApiError(
+                    422, "too_many_conversations",
+                    "bulk persona upgrade supports at most {} conversations".format(PERSONA_BULK_MAX),
+                )
+            by_current: Dict[str, int] = {}
+            for item in affected:
+                key = str(item.get("persona_version_id") or "unpinned")
+                by_current[key] = by_current.get(key, 0) + 1
+            claims = {
+                "op": "persona_bulk_upgrade",
+                "character_id": character_id,
+                "to": target_id,
+                "pins": [[item["id"], item.get("persona_version_id")] for item in affected],
+                "tid": tenant,
+                "sub": str(current_principal().get("sub") or ""),
+            }
+            token, expires_at = sign_control(
+                claims, self._bulk_secret(), ttl=BULK_CONFIRM_TTL, now=self.now()
+            )
+            return {
+                "dry_run": True,
+                "character_id": character_id,
+                "persona_version_id": target_id,
+                "semver": target["semver"],
+                "matched": len(affected),
+                "by_current_version": by_current,
+                "samples": [
+                    {"id": item["id"],
+                     "persona_version_id": item.get("persona_version_id"),
+                     "user_id": item.get("user_id")}
+                    for item in affected[:BULK_PREVIEW_SAMPLES]
+                ],
+                "token": token,
+                "expires_at": expires_at,
+            }
+        token = require_str(payload, "token", max_length=500000)
+        try:
+            claims = verify_control(token, self._bulk_secret(), now=self.now())
+        except ControlTokenExpired as error:
+            raise ApiError(410, "preview_expired", str(error))
+        except Exception as error:
+            raise ApiError(403, "invalid_token", str(error))
+        if claims.get("op") != "persona_bulk_upgrade":
+            raise ApiError(403, "invalid_token", "token was minted for another operation")
+        if claims.get("character_id") != character_id:
+            raise ApiError(403, "invalid_token", "token was minted for another character")
+        if claims.get("tid") != tenant:
+            raise ApiError(403, "invalid_token", "token was minted for another tenant")
+        if str(claims.get("sub") or "") != str(current_principal().get("sub") or ""):
+            raise ApiError(403, "invalid_token", "token was minted for another principal")
+        target_id = str(claims.get("to") or "")
+        try:
+            target = self.repo.get_persona_version(target_id)
+        except PersonaVersionNotFound:
+            raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+        if target["character_id"] != character_id:
+            raise ApiError(404, "persona_version_not_found", "persona version not found")
+        raw_pins = claims.get("pins")
+        if not isinstance(raw_pins, list) or len(raw_pins) > PERSONA_BULK_MAX:
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        expected: Dict[str, Optional[str]] = {}
+        for item in raw_pins:
+            if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            pin = item[1]
+            if pin is not None and not isinstance(pin, str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            expected[item[0]] = pin
+        if len(expected) != len(raw_pins):
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        if expected and not self.repo.bulk_upgrade_conversation_persona(
+            character_id, tenant_id=tenant, expected=expected, target=target_id
+        ):
+            stale = []
+            for conversation_id, pin in expected.items():
+                row = self.repo.get_conversation(conversation_id, tenant_id=tenant)
+                if (row is None or row.get("character_id") != character_id
+                        or row.get("persona_version_id") != pin):
+                    stale.append(conversation_id)
+            stale.sort()
+            raise ApiError(
+                409, "preview_stale",
+                "the preview is stale for: " + ", ".join(stale),
+                extra={"ids": stale},
+            )
+        result: Dict[str, Any] = {
+            "dry_run": False,
+            "character_id": character_id,
+            "persona_version_id": target_id,
+            "semver": target["semver"],
+            "spec_hash": target["spec_hash"],
+            "rules_hash": target["rules_hash"],
+            "changed": len(expected),
+            "conversation_ids": sorted(expected),
+            "decision_id": None,
+        }
+        if not expected:
+            return result
+        actor = str(current_principal().get("sub") or "operator")
+        decision = DecisionRecord.build(
+            tenant_id=tenant, actor=actor, action="persona_bulk_upgrade",
+            subject=character_id,
+            inputs={"character_id": character_id,
+                    "conversation_ids": sorted(expected),
+                    "to_persona_version_id": target_id,
+                    "from_persona_version_ids": sorted({
+                        str(pin) for pin in expected.values() if pin is not None
+                    })},
+            policy_version=self.policy_version, model_version=self.model_version,
+            scores={"conversations": len(expected)}, outcome="upgraded",
+            trace_id=current_trace_id() or new_request_id(), created_at=self.now())
+        decision_id = record_decision(self.repo, decision) or decision.decision_id
+        for conversation_id in sorted(expected):
+            self._append_event(
+                "conversation.persona.upgraded",
+                {"actor": actor, "tenant_id": tenant, "decision_id": decision_id,
+                 "target": conversation_id, "character_id": character_id,
+                 "before": expected[conversation_id], "after": target_id,
+                 "semver": target["semver"], "spec_hash": target["spec_hash"],
+                 "rules_hash": target["rules_hash"], "bulk": True},
+                session_id=conversation_id,
+            )
+        result["decision_id"] = decision_id
+        return result
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         self._require_conversation(conversation_id)
@@ -4652,6 +5001,18 @@ class App:
             if verdict["action"] == "support"
             else self._injection_verdict(conversation, history, text)
         )
+        # Attach world facts only when this accepted turn will actually build a
+        # prompt. Refused (4xx/policy) and support/injection-refusal turns write
+        # no ``world_knowledge`` decision (#30 P27b).
+        if verdict["action"] != "support" and not (
+            injection and injection["blocked"]
+        ):
+            self._attach_world_facts(
+                spec,
+                conversation["character_id"],
+                now=now,
+                conversation_id=conversation.get("id"),
+            )
 
         turn = int(conversation["turn"]) + 1
         if not self.repo.save_conversation_turn(
@@ -5625,6 +5986,13 @@ class App:
             trace.finish()
             return handle
 
+        try:
+            rules = self._canon_rules(context["spec"])
+        except LaresError:
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise
+
         with capture_trace(trace):
             self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, context["turn"], now)
@@ -5672,6 +6040,7 @@ class App:
                     used,
                     streamer,
                     engine,
+                    rules=rules,
                     extraction=extraction,
                     trace=trace,
                     candidates=candidates,
@@ -5761,6 +6130,7 @@ class App:
         streamer: Callable[..., Iterator[str]],
         engine: str,
         *,
+        rules: Any,
         extraction: Optional[Dict[str, Any]] = None,
         trace: Optional[Any] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
@@ -5771,6 +6141,7 @@ class App:
                 used,
                 streamer,
                 engine,
+                rules=rules,
                 extraction=extraction,
                 candidates=candidates,
             )
@@ -5782,6 +6153,7 @@ class App:
                     used,
                     streamer,
                     engine,
+                    rules=rules,
                     extraction=extraction,
                     candidates=candidates,
                 )
@@ -5828,6 +6200,7 @@ class App:
         streamer: Callable[..., Iterator[str]],
         engine: str,
         *,
+        rules: Any,
         extraction: Optional[Dict[str, Any]] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[Dict[str, Any]]:
@@ -5852,7 +6225,6 @@ class App:
             canary = str(context.get("canary") or "")
             pending = ""
             leaked = False
-            rules = compile_canon(context["spec"])
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
             canon_evaluated: Optional[Sequence[Any]] = None
@@ -6526,7 +6898,12 @@ class App:
                 extra={"labels": verdict["labels"]},
             )
 
-        rules = compile_canon(context["spec"])
+        try:
+            rules = self._canon_rules(context["spec"])
+        except LaresError as error:
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(error, remap_policy=True) from None
         hard = (
             [
                 item
@@ -6690,6 +7067,12 @@ class App:
             character,
             self.now(),
             turn_id=str(turn),
+        )
+        self._attach_world_facts(
+            spec,
+            conversation["character_id"],
+            now=self.now(),
+            conversation_id=conversation_id,
         )
         trace = start_turn_trace(
             self.repo,
@@ -9393,6 +9776,28 @@ class App:
         self.repo.save_relationship(relationship)
         return relationship
 
+    def reset_relationship(
+        self, character_id: str, user_id: str = "keeper", *,
+        confirm: Any = "", reason: Any = "", actor: Any = "operator",
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Reset a relationship to neutral after explicit confirmation (#29)."""
+
+        from . import relationship_reset
+
+        character = self._require_character(character_id)
+        try:
+            return relationship_reset.reset_relationship(
+                self.repo, character_id, user_id, confirm=confirm,
+                reason=reason, actor=actor,
+                tenant_id=str(character.get("tenant_id") or current_tenant()),
+                policy_version=self.policy_version,
+                model_version=self.model_version,
+                now=self.now() if now is None else now,
+                trace_id=current_trace_id() or new_request_id())
+        except relationship_reset.RelationshipResetError as error:
+            raise ApiError(error.status, error.code, str(error)) from error
+
     def get_world_facts(self, world_id: str) -> Dict[str, Any]:
         """One world's facts for the caller's tenant (#30 P27d).
 
@@ -11673,6 +12078,17 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
                 return 200, self.get_character(parts[2])
+
+            if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
+                return 200, self.update_character(parts[2], body)
+
+            if (
+                method == "POST"
+                and len(parts) == 5
+                and parts[:2] == ["v1", "characters"]
+                and parts[3:] == ["persona", "upgrade"]
+            ):
+                return 200, self.bulk_upgrade_character_persona(parts[2], body)
 
             if (
                 method == "POST"

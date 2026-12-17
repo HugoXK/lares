@@ -3144,6 +3144,91 @@ def _persona(args: argparse.Namespace) -> int:
         repository.close()
 
 
+def _world(args: argparse.Namespace) -> int:
+    """Show one world, its facts, and who may know them (#30 P27c)."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    def fail(message: str, code: str) -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    tenant = args.tenant or os.environ.get("LARES_TENANT_ID") or "default"
+    as_of = time.time() if args.as_of is None else float(args.as_of)
+    if not float("-inf") < as_of < float("inf"):
+        # ``nan`` makes every window comparison false, which would read as
+        # "knows everything"; refuse it instead of printing a wrong verdict.
+        return fail("--as-of must be a finite epoch", "bad_as_of")
+    repository = build_repository(Config.from_env())
+    try:
+        world = repository.get_world(args.world_id, tenant_id=tenant)
+        if world is None:
+            # A world in another tenant is indistinguishable from one that
+            # never existed, so the id cannot probe across tenants.
+            return fail("world not found", "world_not_found")
+        edges: Dict[str, Dict[str, Any]] = {}
+        if args.character:
+            if repository.get_character(args.character, tenant_id=tenant) is None:
+                return fail("character not found", "character_not_found")
+            edges = {
+                str(row["fact_id"]): row
+                for row in repository.list_character_knowledge(args.character)
+            }
+        facts: List[Dict[str, Any]] = []
+        for row in repository.list_world_facts(args.world_id, tenant_id=tenant):
+            item: Dict[str, Any] = {
+                "id": row["id"],
+                "fact": row["fact"],
+                "visibility": row["visibility"],
+                "valid_from": row.get("valid_from"),
+                "valid_to": row.get("valid_to"),
+            }
+            if args.character:
+                edge = edges.get(str(row["id"]))
+                item["may_know"] = repository.can_know(
+                    args.character, row["id"], as_of, tenant_id=tenant
+                )
+                item["edge"] = (
+                    None if edge is None
+                    else {"knows": bool(edge["knows"]), "source": edge["source"]}
+                )
+            facts.append(item)
+        document = {
+            "world": world,
+            "tenant_id": tenant,
+            "as_of": as_of,
+            "character_id": args.character,
+            "facts": facts,
+        }
+        if args.json:
+            print(json.dumps(document, ensure_ascii=False, sort_keys=True))
+            return 0
+        print("world {}  tenant={}  name={}".format(
+            world["id"], tenant, world["name"]))
+        print("facts: {}  as_of={}".format(len(facts), as_of))
+        for item in facts:
+            window = "{}..{}".format(
+                "-" if item["valid_from"] is None else item["valid_from"],
+                "-" if item["valid_to"] is None else item["valid_to"],
+            )
+            line = "{}  {:<8} {}".format(item["id"], item["visibility"], window)
+            if args.character:
+                edge = item["edge"]
+                line += "  may_know={}".format("yes" if item["may_know"] else "no")
+                if edge is not None:
+                    line += "  edge={} source={}".format(
+                        "knows" if edge["knows"] else "revoked", edge["source"])
+            print("{}  {}".format(line, item["fact"]))
+        return 0
+    finally:
+        repository.close()
+
+
 def _memory_undo(args: argparse.Namespace) -> int:
     """Undo the most recent memory write inside the 24h window (#300)."""
 
@@ -4969,7 +5054,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--action",
         dest="decision_action",
         default=None,
-        help="decision action (memory_write, retrieval, safety_refusal)",
+        help="decision action (memory_write, retrieval, safety_refusal, world_knowledge)",
     )
     audit_decisions_parser.add_argument(
         "--since", default=None,
@@ -5221,6 +5306,23 @@ def build_parser() -> argparse.ArgumentParser:
     persona_rollback.add_argument("--notes", default="")
     persona_rollback.add_argument("--tenant", default=None)
     persona_rollback.add_argument("--json", action="store_true")
+
+    world_parser = subparsers.add_parser(
+        "world", help="inspect world facts and who may know them"
+    )
+    world_sub = world_parser.add_subparsers(dest="action")
+    world_show = world_sub.add_parser(
+        "show", help="print one world, its facts, and who may know them"
+    )
+    world_show.add_argument("--world", dest="world_id", required=True,
+                            help="world id")
+    world_show.add_argument("--character", dest="character", default=None,
+                            help="also resolve this character's knowledge")
+    world_show.add_argument("--as-of", dest="as_of", type=float, default=None,
+                            help="epoch seconds for the knowledge check "
+                                 "(default: now)")
+    world_show.add_argument("--tenant", default=None)
+    world_show.add_argument("--json", action="store_true")
 
     crypto_parser = subparsers.add_parser(
         "crypto", help="inspect tenant-payload sealing (no decryption)"
@@ -5896,6 +5998,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.action in ("diff", "rollback"):
             return _persona(args)
         _subparser(parser, "persona").print_help()
+        return 2
+
+    if args.command == "world":
+        if args.action == "show":
+            return _world(args)
+        _subparser(parser, "world").print_help()
         return 2
 
     if args.command == "voice":

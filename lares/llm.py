@@ -115,6 +115,40 @@ def voice_exemplar_snapshot(spec: PersonaSpec) -> List[Dict[str, str]]:
     ]
 
 
+def world_fact_snapshot(spec: PersonaSpec) -> List[Dict[str, str]]:
+    """The replayable ``[{"id", "text"}]`` snapshot of a turn's world facts."""
+
+    return [
+        {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")}
+        for item in getattr(spec, "world_facts", None) or ()
+        if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+    ]
+
+
+def world_fact_content(text: str) -> str:
+    """One clearly delimited world fact, labelled untrusted data (#30 P27b)."""
+
+    return wrap_retrieved("world_fact", str(text or ""))
+
+
+def world_fact_block(facts: Sequence[Mapping[str, str]]) -> str:
+    """The turn's world knowledge: a header, the data rule, then the facts."""
+
+    return "## World knowledge\n" + _untrusted_section([world_fact_content(item["text"]) for item in facts])
+
+
+def world_fact_cost(text: str) -> int:
+    """Context-budget tokens one rendered world fact charges."""
+
+    return estimate_context_tokens(world_fact_content(text))
+
+
+def world_fact_header_cost() -> int:
+    """Context-budget tokens the shared world-knowledge header charges once."""
+
+    return estimate_context_tokens("## World knowledge\n" + _untrusted_section([]))
+
+
 def fit_history(
     history: Sequence[Mapping[str, Any]],
     max_chars: int = DEFAULT_MAX_HISTORY_CHARS,
@@ -166,6 +200,11 @@ def _legacy_messages(
     system = spec.render_system_prompt()
     if memories:
         system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
+    facts = world_fact_snapshot(spec)
+    if facts:
+        # #30 P27b: world knowledge rides in the system message, cached with the
+        # persona and never reordered away.
+        system = f"{system}\n\n{world_fact_block(facts)}"
     messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
     messages.extend(
         {"role": "assistant", "content": voice_exemplar_content(item["text"])}
@@ -198,8 +237,14 @@ def _budgeted_messages(
     turns = _history_turns(history)
     relics = list(memories or ())
     exemplars = voice_exemplar_snapshot(spec)
+    system_prompt = spec.render_system_prompt()
+    facts = world_fact_snapshot(spec)
+    if facts:
+        # #30 P27b: already capped at its own token budget by the service, so it
+        # is pinned with the persona rather than dropped silently.
+        system_prompt = f"{system_prompt}\n\n{world_fact_block(facts)}"
     sections = [
-        BudgetSection(name="system", text=spec.render_system_prompt(), droppable=False)
+        BudgetSection(name="system", text=system_prompt, droppable=False)
     ]
     for index, item in enumerate(exemplars):
         sections.append(
@@ -345,6 +390,11 @@ def _record_prompt(
     exemplars = voice_exemplar_snapshot(spec)
     if exemplars:
         knobs.setdefault("voice_exemplars", exemplars)
+    facts = world_fact_snapshot(spec)
+    if facts:
+        # #30 P27b: replay restores this snapshot instead of re-reading the
+        # world, so a retcon after the turn cannot rewrite an old prompt.
+        knobs.setdefault("world_facts", facts)
     # The audit replays a stored turn with the budget it was assembled under;
     # recording it here is what lets ``audit replay --verify`` tell a data
     # change from a LARES_CONTEXT_BUDGET_TOKENS change. A turn assembled without
@@ -360,12 +410,27 @@ def _record_prompt(
         knobs.setdefault("relationship_state", str(spec.relationship_state))
     if collector is None:
         return messages
+    if allocation is not None:
+        kept_names = {
+            row["name"] for row in allocation.sections if not row["dropped"]
+        }
+        kept_exemplars = sum(
+            1 for name in kept_names if name.startswith("exemplars:")
+        )
+        kept_history = sum(
+            1 for name in kept_names if name.startswith("history:")
+        )
+    else:
+        kept_exemplars = len(exemplars)
+        kept_history = max(0, len(messages) - 2 - kept_exemplars)
     attributes: Dict[str, Any] = {
         "model": model,
         "message_count": len(messages),
-        "history_messages": max(0, len(messages) - 2 - len(exemplars)),
-        "exemplar_messages": len(exemplars),
+        "history_messages": kept_history,
+        "exemplar_messages": kept_exemplars,
     }
+    if facts:
+        attributes["world_fact_count"] = len(facts)
     if allocation is not None:
         # An over-budget turn is a decision, not an error: it stays on the trace
         # with what was dropped and what the pinned sections cost, so an operator

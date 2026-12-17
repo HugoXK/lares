@@ -168,6 +168,11 @@ class InProcessContractTests(unittest.TestCase):
             "get_admin_stats": lambda: c.get_admin_stats(),
             "get_characters": lambda: c.get_characters(),
             "post_characters": lambda: c.post_characters(body={"name": "Beatrice"}),
+            "patch_characters_by_character_id": (
+                lambda: c.patch_characters_by_character_id(
+                    character_id=character_id, body={"description": "Keeper of the house."}
+                )
+            ),
             "get_characters_by_character_id": lambda: c.get_characters_by_character_id(
                 character_id=character_id
             ),
@@ -199,6 +204,12 @@ class InProcessContractTests(unittest.TestCase):
             "post_conversations_by_conversation_id_regenerate": (
                 lambda: c.post_conversations_by_conversation_id_regenerate(
                     conversation_id=conversation_id
+                )
+            ),
+            "post_characters_by_character_id_persona_upgrade": (
+                lambda: c.post_characters_by_character_id_persona_upgrade(
+                    character_id=character_id,
+                    body={"persona_version_id": persona_version_id},
                 )
             ),
             "post_conversations_by_conversation_id_persona": (
