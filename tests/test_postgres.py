@@ -13,11 +13,19 @@ from test_repository import RepositoryContract, ShareContract
 
 from lares import apikeys
 from lares.app import App
+from lares.audit import verify_chain
 from lares.errors import BadRequest
+from lares.migrations import (
+    POSTGRES_MIGRATION_STEPS,
+    apply_schema_repair,
+    migration_checksum_verdict,
+    schema_repair_plan,
+)
 from lares.postgres import (
     PoolTimeout,
     PostgresRepository,
     _ConnectionPool,
+    embedding_index_ddl,
     pool_settings,
     upsert_sql,
 )
@@ -27,7 +35,7 @@ from lares.repository import (
     _json_references_user,
 )
 from lares.store import create_key_record, revoke_key
-from lares.tracing import current_collector
+from lares.tracing import TraceCollector, current_collector, new_trace_id
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
 
@@ -57,6 +65,37 @@ class UpsertSqlTests(unittest.TestCase):
     def test_conflict_only_columns_do_nothing(self):
         sql = upsert_sql("pairs", ("a", "b"), ("a", "b"))
         self.assertTrue(sql.endswith("DO NOTHING"))
+
+
+class EmbeddingIndexPlanTests(unittest.TestCase):
+    def test_hnsw_plan_matches_the_read_cast(self):
+        name, ddl = embedding_index_ddl(3)
+        self.assertEqual(name, "idx_memory_embeddings_hnsw_3")
+        self.assertIn("CREATE INDEX CONCURRENTLY IF NOT EXISTS", ddl)
+        self.assertIn('("vector"::vector(3)) vector_cosine_ops', ddl)
+        self.assertIn("WHERE embedding_dim = 3", ddl)
+        self.assertIn("USING hnsw", ddl)
+
+    def test_ivfflat_takes_a_lists_hint(self):
+        name, ddl = embedding_index_ddl(768, kind="ivfflat", lists=64)
+        self.assertEqual(name, "idx_memory_embeddings_ivfflat_768")
+        self.assertIn("USING ivfflat", ddl)
+        self.assertIn("WITH (lists = 64)", ddl)
+
+    def test_a_non_concurrent_plan_omits_the_keyword(self):
+        _, ddl = embedding_index_ddl(3, concurrent=False)
+        self.assertNotIn("CONCURRENTLY", ddl)
+
+    def test_bad_knobs_are_refused(self):
+        for call in (
+            lambda: embedding_index_ddl(0),
+            lambda: embedding_index_ddl(2001),
+            lambda: embedding_index_ddl(3, kind="flat"),
+            lambda: embedding_index_ddl(3, kind="ivfflat", lists=0),
+            lambda: embedding_index_ddl(3, kind="ivfflat", lists=40000),
+        ):
+            with self.assertRaises(ValueError):
+                call()
 
 
 ERASED_TABLES = (
@@ -121,12 +160,65 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         repository.reset()
         return repository
 
+    def test_a_paused_transition_serialises_with_dsar_erase(self):
+        repo, entered, release, applied = self.make_repo(), threading.Event(), threading.Event(), []
+        self.addCleanup(repo.close)
+        repo.save_relationship({"character_id": "c_dsar", "user_id": "u_dsar", "trust": 0.5, "intimacy": 0.2, "updated_at": 1.0})
+        # Built before the transition starts: a later constructor would run
+        # migration DDL that queues behind the paused transaction instead.
+        second, erased, waiting, passed = PostgresRepository(DSN), {}, threading.Event(), threading.Event()
+        original = repo.save_relationship
+        def pause(row):
+            entered.set()
+            self.assertTrue(release.wait(10), "transition was never released")
+            original(row)
+        repo.save_relationship = pause
+        worker = threading.Thread(target=lambda: applied.append(repo.apply_transition(
+            "c_dsar", "u_dsar", "vulnerability", 1, now=1000.0)[0].applied))
+        worker.start()
+        self.assertTrue(entered.wait(10), "transition never started")
+        def erase():
+            lock = second._lock_subject
+            second._lock_subject = lambda user: (waiting.set(), lock(user), passed.set())
+            try:
+                erased.update(second.hard_delete_user_data("u_dsar"))
+            finally:
+                second.close()
+        eraser = threading.Thread(target=erase)
+        eraser.start()
+        self.assertTrue(waiting.wait(10), "DSAR never reached the subject lock")
+        self.assertFalse(passed.wait(1.0), "DSAR erase passed the subject lock while the transition was paused")
+        self.assertTrue(eraser.is_alive(), "DSAR erase interleaved with transition")
+        release.set()
+        worker.join(10)
+        eraser.join(10)
+        self.assertEqual((applied, repo.get_relationship("c_dsar", "u_dsar"),
+                          repo.list_relationship_events("c_dsar", "u_dsar"),
+                          erased.get("relationships")), ([True], None, [], 2))
+
     def test_index_mode_reports_json_or_pgvector(self):
         # #461: the mode is reported by the adapter's own probe, so this runs
         # on a plain server (json) and on a pgvector server (pgvector) without
         # either being a silent skip.
         mode = self.repo.embedding_index_mode()
         self.assertIn(mode, ("json", "pgvector"))
+
+    def test_ensure_embedding_index_reports_the_mode(self):
+        # The plan is exercised on both servers: a plain Postgres must say it
+        # has no ANN, and a pgvector server must create (or find) the same
+        # partial index the reader casts to.
+        result = self.repo.ensure_embedding_index(3)
+        if self.repo.embedding_index_mode() == "pgvector":
+            self.assertEqual(result["mode"], "pgvector")
+            self.assertEqual(result["index"], "idx_memory_embeddings_hnsw_3")
+            self.assertEqual(result["dimension"], 3)
+            again = self.repo.ensure_embedding_index(3)
+            self.assertFalse(again["created"])
+            self.assertEqual(again["reason"], "index already present")
+        else:
+            self.assertEqual(result["mode"], "json")
+            self.assertFalse(result["created"])
+            self.assertIn("not installed", result["reason"])
 
     def test_pgvector_orders_by_cosine_distance(self):
         # The ordering must equal the exact scan built from the same fixture,
@@ -152,14 +244,14 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             expected.append((memory_id, dot / norm))
         expected.sort(key=lambda item: (-item[1], item[0]))
 
-        ranked = self.repo.exact_embedding_scan("default", query, 6)
+        ranked = self.repo.exact_embedding_scan("default", query, 6, model="model-a")
         self.assertEqual([row["memory_id"] for row in ranked], [m for m, _ in expected])
         for row, (_, score) in zip(ranked, expected):
             self.assertAlmostEqual(row["score"], score, places=6)
 
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
-        # migration list; #105 only moved the SQLite outbox into v8.
+        # migration list; its v8 step creates the outbox (#3).
         self.assertEqual(self.repo.schema_version(), SCHEMA_VERSION)
 
     def test_a_takeover_loser_is_told_in_flight(self):
@@ -394,6 +486,15 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             self.assertTrue(self.repo.outbox_offset_recorded("probe", event_id))
         marker = self.repo.list_events(limit=10)[0]
         self.assertEqual(marker["payload"]["erased"]["outbox"], erased["outbox"])
+
+    def test_prune_jobs_deletes_only_the_finished_rows(self):
+        # #47: the retention sweep calls prune_jobs on every adapter, and the
+        # inherited SQLite body reads ``_connection``, which this pool has not.
+        self.repo.enqueue_job({"type": "noop", "status": "done"})
+        self.repo.enqueue_job({"type": "noop", "status": "pending"})
+        self.assertEqual(self.repo.prune_jobs(1e12), 1)
+        # The second sweep finds the pending row still out of scope.
+        self.assertEqual(self.repo.prune_jobs(1e12), 0)
 
 
 def _postgres_repo():
@@ -690,6 +791,66 @@ class LeaseTests(unittest.TestCase):
 @unittest.skipUnless(
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
+class PostgresAuditReplicaTests(unittest.TestCase):
+    """``seq`` is global, so two replicas appending for two tenants must not collide.
+
+    This is the probe from the #47 review, kept as a test: with a per-tenant
+    advisory lock the two threads read the same ``MAX(seq)`` and the second
+    insert dies on ``audit_ledger_pkey``. One instance cannot show it, because
+    ``transaction()`` already serialises its own threads.
+    """
+
+    PER_TENANT = 20
+
+    def test_two_replicas_do_not_collide_on_the_global_seq(self):
+        from lares.postgres import PostgresRepository
+
+        replicas = [PostgresRepository(DSN), PostgresRepository(DSN)]
+        self.addCleanup(replicas[0].close)
+        self.addCleanup(replicas[1].close)
+        replicas[0].reset()
+        self.addCleanup(replicas[0].reset)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def append(repository, tenant):
+            try:
+                barrier.wait(timeout=30)
+                for number in range(self.PER_TENANT):
+                    repository.append_audit(
+                        {
+                            "tenant_id": tenant,
+                            "event_type": "auth.failure",
+                            "actor": "api",
+                            "payload": {"n": number},
+                        }
+                    )
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append((tenant, type(error).__name__, str(error)))
+
+        threads = [
+            threading.Thread(target=append, args=(replicas[0], "alpha")),
+            threading.Thread(target=append, args=(replicas[1], "beta")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+        self.assertEqual(errors, [])
+        rows = replicas[0].iter_audit()
+        self.assertEqual(len(rows), 2 * self.PER_TENANT)
+        self.assertEqual(len({row["seq"] for row in rows}), 2 * self.PER_TENANT)
+        self.assertTrue(verify_chain(rows)["ok"], verify_chain(rows))
+        for tenant in ("alpha", "beta"):
+            export = replicas[0].iter_audit(tenant_id=tenant)
+            self.assertEqual(len(export), self.PER_TENANT)
+            report = verify_chain(export, allow_gaps=True)
+            self.assertTrue(report["ok"], report)
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
 class PostgresApiKeyAuthTests(unittest.TestCase):
     """`api_keys` create/verify/revoke against Postgres (#7 DoD gap).
 
@@ -762,5 +923,173 @@ class PostgresApiKeyAuthTests(unittest.TestCase):
         self.assertIn("expired", payload["error"]["message"].lower())
 
 
+@unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+class PostgresRepairContractTests(unittest.TestCase):
+    """The same repair contract on the Postgres adapter."""
+
+    def test_reopen_adopts_the_pre_ladder_outbox_step(self):
+        # P01b-3 (#3): a database built by the flat baseline has the outbox
+        # tables but no v8 row. Re-opening records v8 once its post-check
+        # proves both tables exist; the checksum is the step's own text.
+        repository = PostgresRepository(DSN)
+        self.addCleanup(repository.close)
+        repository._execute("DELETE FROM schema_migrations WHERE version = 8")
+        repository.close()
+        repository = PostgresRepository(DSN)
+        self.addCleanup(repository.close)
+        rows = {row["version"]: row["checksum"] for row in repository.recorded_migrations()}
+        self.assertIn(8, rows)
+        self.assertEqual(
+            migration_checksum_verdict(8, rows[8], POSTGRES_MIGRATION_STEPS), "ok"
+        )
+
+    def test_missing_row_repair(self):
+        from lares.postgres import PostgresRepository
+
+        repository = PostgresRepository(DSN)
+        self.addCleanup(repository.close)
+        version = 5
+        original = repository.recorded_migrations()
+        self.assertTrue(original)
+        try:
+            # Postgres hashes its own SQL text, so the expected digest must come
+            # from ``POSTGRES_MIGRATION_STEPS``: with the SQLite ladder the plan
+            # reports stale checksums for versions ``db migrate`` had just called
+            # ``ok`` (#8).
+            plan = schema_repair_plan(repository, POSTGRES_MIGRATION_STEPS)
+            self.assertEqual(plan["drift"], [])
+            self.assertFalse(plan["unrepairable"])
+
+            repository._execute(
+                "DELETE FROM schema_migrations WHERE version = %s", (version,)
+            )
+            plan = schema_repair_plan(repository, POSTGRES_MIGRATION_STEPS)
+            finding = [item for item in plan["drift"] if item["version"] == version][0]
+            self.assertEqual(finding["kind"], "missing_row")
+            self.assertTrue(finding["repairable"])
+            result = apply_schema_repair(
+                repository, plan, steps_map=POSTGRES_MIGRATION_STEPS
+            )
+            self.assertEqual(result["after"]["drift"], [])
+        finally:
+            repository._execute(
+                "DELETE FROM schema_migrations WHERE version = %s", (version,)
+            )
+            for row in original:
+                repository.record_migration_row(
+                    row["version"], "", row["checksum"] or "", 0.0
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class _TraceDropCounter:
+    """Collects counter calls so a test can see *why* a trace was dropped."""
+
+    def __init__(self):
+        self.records = []
+
+    def inc(self, name, labels=None, **kwargs):
+        self.records.append((name, dict(labels or {})))
+
+
+class SubjectLockSqlTests(unittest.TestCase):
+    """#664: the Postgres subject lock is transaction-scoped and keyed by user."""
+
+    class _Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def _fetchone(self, sql, params=()):
+            self.calls.append((sql, tuple(params)))
+            return None
+
+    def test_the_lock_is_transaction_scoped_and_hashes_the_subject(self):
+        recorder = self._Recorder()
+        PostgresRepository._lock_subject(recorder, "u1")
+        self.assertEqual(len(recorder.calls), 1)
+        sql, params = recorder.calls[0]
+        self.assertIn("pg_advisory_xact_lock", sql)
+        self.assertIn("hashtext", sql)
+        self.assertEqual(params, ("u1",))
+
+    def test_no_lock_is_taken_without_a_subject(self):
+        recorder = self._Recorder()
+        PostgresRepository._lock_subject(recorder, None)
+        self.assertEqual(recorder.calls, [])
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresEraseWindowTests(unittest.TestCase):
+    """#664: the erase predicate travels with the trace insert, not a prior read."""
+
+    TEXT = "The erased tool argument."
+
+    def setUp(self):
+        repository = PostgresRepository(DSN)
+        repository.reset()
+        self.addCleanup(repository.close)
+        self.repository = repository
+        self.app = App(repository=repository)
+        self.character = self.app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            }
+        )
+
+    def test_erase_between_guard_and_write_does_not_store_trace(self):
+        repository = self.repository
+        app = self.app
+        metrics = _TraceDropCounter()
+
+        original = repository._user_erased_since
+        self.addCleanup(setattr, repository, "_user_erased_since", original)
+        fired = {"done": False}
+
+        def stale_guard(user_id, created_at):
+            answer = original(user_id, created_at)
+            if not fired["done"]:
+                fired["done"] = True
+                status, _ = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+                self.assertEqual(status, 200)
+            return answer
+
+        repository._user_erased_since = stale_guard
+
+        trace = TraceCollector(
+            repository,
+            turn_id="mcp:" + new_trace_id(),
+            trace_id=new_trace_id(),
+            tenant_id="default",
+            user_id="u1",
+            conversation_id=None,
+            turn=0,
+            metrics=metrics,
+            clock=app.now,
+            root_name="mcp.request",
+        )
+        with trace.span("tool.call", {"tool.argument_preview": self.TEXT}):
+            pass
+
+        record = trace.finish()
+
+        self.assertTrue(fired["done"])
+        # Refused by the sink, not swallowed as ``write_failed``.
+        self.assertIn(
+            ("lares_trace_dropped_total", {"reason": "user_erased"}),
+            metrics.records,
+        )
+        self.assertIsNone(record)
+        self.assertEqual(repository.list_turn_traces(user_id="u1"), [])
+
+        status, export = app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))

@@ -16,6 +16,7 @@ from lares.age import (
     record_verification,
     resolve_region,
 )
+from lares.auth import reset_principal, set_principal
 from lares.repository import InMemoryRepository, SqliteRepository
 from lares.safety import Policy
 
@@ -480,6 +481,7 @@ class AgeEventContract:
             set(payload),
             {
                 "user_id",
+                "tenant_id",
                 "result",
                 "method",
                 "evidence_sha256",
@@ -489,6 +491,7 @@ class AgeEventContract:
                 "matrix_version",
             },
         )
+        self.assertEqual(payload["tenant_id"], "default")
         self.assertEqual(payload["matrix_version"], load_matrix()["version"])
         events = self.repo.list_events(owner_id="u1", limit=10)
         self.assertEqual(len(events), 1)
@@ -564,6 +567,63 @@ class AgeEventContract:
         self.assertIsNotNone(latest)
         self.assertEqual(latest.result, "verified_adult")
         self.assertEqual(latest.expires_at, NOW + 60)
+
+    def test_a_verification_is_scoped_to_the_tenant_that_recorded_it(self):
+        # Same user id in two tenants: acme's proof must not open beta's gate.
+        token = set_principal({"tenant_id": "acme"})
+        try:
+            record_verification(
+                self.repo,
+                "u1",
+                {"result": "verified_adult", "method": "document", "expires_at": NOW + 60},
+                now=NOW,
+            )
+        finally:
+            reset_principal(token)
+
+        beta = set_principal({"tenant_id": "beta"})
+        try:
+            self.assertIsNone(latest_verification(self.repo, "u1"))
+        finally:
+            reset_principal(beta)
+
+        acme = set_principal({"tenant_id": "acme"})
+        try:
+            latest = latest_verification(self.repo, "u1")
+        finally:
+            reset_principal(acme)
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest.result, "verified_adult")
+
+    def test_the_tenant_can_be_named_explicitly_on_the_read(self):
+        record_verification(
+            self.repo,
+            "u1",
+            {"result": "verified_adult", "method": "document", "expires_at": NOW + 60},
+            now=NOW,
+            tenant_id="acme",
+        )
+        self.assertIsNone(latest_verification(self.repo, "u1", tenant_id="beta"))
+        self.assertIsNotNone(latest_verification(self.repo, "u1", tenant_id="acme"))
+
+    def test_a_legacy_row_without_a_tenant_belongs_to_default_only(self):
+        self.repo.append_event(
+            {
+                "type": EVENT_TYPE,
+                "payload": {
+                    "user_id": "u-legacy",
+                    "result": "verified_adult",
+                    "method": "document",
+                    "expires_at": NOW + 60,
+                },
+                "session_id": None,
+                "created_at": NOW,
+            }
+        )
+        self.assertIsNotNone(
+            latest_verification(self.repo, "u-legacy", tenant_id="default")
+        )
+        self.assertIsNone(latest_verification(self.repo, "u-legacy", tenant_id="acme"))
 
     def test_dsar_erasure_removes_the_age_verification(self):
         record_verification(

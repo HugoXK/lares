@@ -299,6 +299,47 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn(job["id"], remaining)
         self.assertIn(pending["id"], remaining)
 
+    def test_maintenance_prunes_old_turn_records(self):
+        self.app.repo.save_turn_record({
+            "conversation_id": "conv_1", "turn": 1, "character_id": "c1",
+            "prompt_text": "p", "output_text": "o", "created_at": 1.0,
+        })
+        report = self.app.run_maintenance(consolidate=False, now=time.time())
+        self.assertEqual(report["records_pruned"], 1)
+        self.assertIsNone(self.app.repo.get_turn_record("conv_1", 1))
+
+    def test_maintenance_expires_lapsed_tool_approvals(self):
+        self.app.repo.save_memory_approval(
+            {
+                "id": "appr-old",
+                "tenant_id": "default",
+                "user_id": "u1",
+                "tool": "write",
+                "payload": {"text": "old"},
+                "created_at": 1.0,
+                "expires_at": 2.0,
+            }
+        )
+        self.app.repo.save_memory_approval(
+            {
+                "id": "appr-live",
+                "tenant_id": "default",
+                "user_id": "u1",
+                "tool": "write",
+                "payload": {"text": "live"},
+                "created_at": 1.0,
+                "expires_at": time.time() + 3600,
+            }
+        )
+        report = self.app.run_maintenance(consolidate=False, now=time.time())
+        self.assertEqual(report["approvals_expired"], 1)
+        self.assertEqual(
+            self.app.repo.get_memory_approval("appr-old")["status"], "expired"
+        )
+        self.assertEqual(
+            self.app.repo.get_memory_approval("appr-live")["status"], "pending"
+        )
+
     def test_retention_can_be_disabled(self):
         self.app.repo.append_event(
             {
@@ -344,6 +385,52 @@ class TombstonePurgeTests(unittest.TestCase):
         undone = app.undo_memories({"undo_token": kept.meta["undo_token"]})
         self.assertEqual(undone["restored"], 1)
         self.assertEqual(app.repo.get_memory(fresh.id, tenant_id=None).status, "active")
+
+    def test_a_purge_leaves_an_audit_row_for_the_owner(self):
+        now = [1000.0]
+        app, character, conversation = make_app(clock=lambda: now[0])
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        memory = app.repo.list_memories(character["id"])[0]
+        app.delete_memory(memory.id)
+        row = app.repo.get_memory(memory.id, tenant_id=None)
+        row.meta["deleted_at"] = now[0] - 25 * 3600
+        row.meta["undo_expires_at"] = now[0] - 3600
+        app.repo.save_memory(row)
+
+        report = app.run_maintenance(now=now[0], consolidate=False)
+        self.assertEqual(report["tombstones_purged"], 1)
+        self.assertIsNone(app.repo.get_memory(memory.id, tenant_id=None))
+
+        events = app.repo.list_events(limit=1000)
+        purged = [e for e in events if e["type"] == "memory.tombstone_purged"]
+        self.assertEqual(len(purged), 1)
+        payload = purged[0]["payload"]
+        self.assertEqual(payload["memory_id"], memory.id)
+        self.assertEqual(payload["user_id"], "u1")
+        self.assertEqual(payload["character_id"], character["id"])
+        self.assertEqual(payload["deleted_at"], now[0] - 25 * 3600)
+        self.assertEqual(payload["purged_at"], now[0])
+        # The relic is gone; the event must not smuggle its text back.
+        self.assertNotIn("text", payload)
+        self.assertEqual(payload.get("text"), None)
+
+        # The owner's own view of the feed is the point of the card.
+        owned = app.repo.list_events(owner_id="u1", event_type="memory.tombstone_purged")
+        self.assertEqual([e["payload"]["memory_id"] for e in owned], [memory.id])
+        self.assertEqual(app.repo.list_events(owner_id="u2", limit=1000), [])
+
+    def test_a_fresh_tombstone_writes_no_purge_event(self):
+        now = [1000.0]
+        app, character, conversation = make_app(clock=lambda: now[0])
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        memory = app.repo.list_memories(character["id"])[0]
+        app.delete_memory(memory.id)
+        app.run_maintenance(now=now[0], consolidate=False)
+        self.assertEqual(
+            [e for e in app.repo.list_events(limit=1000)
+             if e["type"] == "memory.tombstone_purged"],
+            [],
+        )
 
     def test_legacy_tombstone_without_deleted_at_is_not_purged(self):
         app, character, conversation = make_app()

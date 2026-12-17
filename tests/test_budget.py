@@ -607,7 +607,8 @@ class ServiceBudgetTests(unittest.TestCase):
             conversation["id"], {"text": "I want to end my life"}
         )
 
-        self.assertEqual(result["reply"], SUPPORT_REPLY)
+        self.assertTrue(result["reply"].startswith(SUPPORT_REPLY))
+        self.assertIn("988", result["reply"])
         self.assertEqual(result["engine"], "safety")
         self.assertEqual(len(app.list_messages(conversation["id"])), 2)
 

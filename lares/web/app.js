@@ -47,6 +47,7 @@ const state = {
   streamBusy: false,
   turns: new Map(),
   relicBusy: false,
+  receiptBusy: false,
 };
 
 function getToken() {
@@ -181,6 +182,13 @@ function screenLabel(action) {
   return tokenLabel("screen", action, "yes");
 }
 
+function errorText(payload) {
+  const code = payload && typeof payload.code === "string" ? payload.code : "";
+  const key = `error.${code}`;
+  const text = code ? t(key) : "";
+  return text && text !== key ? text : t("error.upstream");
+}
+
 const statusNode = $("#lar-note");
 const roomNote = $("#room-note");
 const hearthNote = $("#hearth-note");
@@ -251,6 +259,41 @@ themeToggle.addEventListener("click", () => {
 });
 
 applyTheme(currentTheme());
+
+/* ---------------------------------------------------------- transparency */
+
+/* #628: the disclosure is shown before the first companion reply and the
+   acknowledgement is remembered in this browser. It is chrome, not a secret:
+   the server still enforces the age gate regardless of this local flag. */
+const AI_ACK_KEY = "lares.aiNotice";
+
+const aiNotice = $("#ai-notice");
+const aiNoticeAck = $("#ai-notice-ack");
+
+function aiNoticeAcknowledged() {
+  try {
+    return localStorage.getItem(AI_ACK_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function syncAiNotice() {
+  if (aiNotice) aiNotice.hidden = aiNoticeAcknowledged();
+}
+
+if (aiNoticeAck) {
+  aiNoticeAck.addEventListener("click", () => {
+    try {
+      localStorage.setItem(AI_ACK_KEY, "1");
+    } catch {
+      // The notice still closes for this page.
+    }
+    if (aiNotice) aiNotice.hidden = true;
+  });
+}
+
+syncAiNotice();
 
 /* ---------------------------------------------------------------- access */
 
@@ -472,13 +515,14 @@ async function selectConversation(id, { silent = false } = {}) {
   if (!silent) say(roomNote, t("note.room.reading"));
   try {
     const [messages, memories, relationship] = await Promise.all([
-      apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages`),
+      apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages?receipts=1`),
       apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
       api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=keeper`),
     ]);
     state.messages = messages;
     state.memories = memories;
     state.relationship = relationship;
+    hydrateReceipts(id, messages);
     renderMessages({ stick: true });
     renderMemories();
     renderHearth();
@@ -486,6 +530,68 @@ async function selectConversation(id, { silent = false } = {}) {
   } catch (error) {
     if (!silent) say(roomNote, error.message, { error: true });
   }
+}
+
+function hydrateReceipts(conversationId, messages) {
+  // A reload keeps the "why" behind every assistant turn: the receipt is the
+  // same retrieval evidence the live reply carried, with body text resolved
+  // from the live relic at read time.
+  for (const message of messages) {
+    if (!message.receipt || message.role !== "assistant") continue;
+    applyReceipt(state.turns, `${conversationId}:${message.turn}`, message.receipt);
+  }
+}
+
+/* A receipt is evidence the service kept, not evidence this page witnessed, so
+   the record carries where it came from. A "live" record already holds stronger
+   evidence (grounding, critic) for that turn and always wins. A "receipt" record
+   is refreshed on every load of its conversation: a memory forgotten in between
+   turns the stored body into the erased marker, and the record has to follow the
+   new receipt instead of keeping the old body because it arrived first (#630). */
+export function applyReceipt(turns, key, receipt) {
+  const existing = turns.get(key);
+  if (existing && existing.source === "live") return false;
+  const record = receiptRecord(receipt);
+  if (!record) {
+    // The turn still has a receipt but nothing left to show: every candidate
+    // was removed. Drop the stale receipt rather than render it again.
+    if (!existing) return false;
+    turns.delete(key);
+    return true;
+  }
+  turns.set(key, record);
+  return true;
+}
+
+export function receiptRecord(receipt) {
+  if (!receipt) return null;
+  const candidates = receipt.candidates || [];
+  if (!candidates.length) return null;
+  return {
+    source: "receipt",
+    used: candidates.length,
+    written: 0,
+    critic: null,
+    citations: candidates.map((candidate) => ({
+      memory_id: candidate.memory_id,
+      text: candidate.text,
+      score: candidate.score,
+      reason: candidate.reason,
+      matched_terms: candidate.matched_terms,
+      erased: candidate.erased || (!candidate.text && !candidate.corrected_to),
+      corrected_to: candidate.corrected_to || null,
+    })),
+    trace_id: receipt.trace_id || null,
+    turn_id: receipt.turn_id || null,
+    grounding: null,
+  };
+}
+
+/* The one place that decides whether a citation is a link to its relic or the
+   non-actionable chip: a relic that was erased, or came back without a body,
+   cannot be opened. */
+export function citationIsActionable(citation) {
+  return Boolean(citation) && !citation.erased && Boolean(citation.text);
 }
 
 function renderConversationSelect() {
@@ -612,6 +718,7 @@ function abortStream() {
 function rememberTurn(conversationId, payload) {
   if (!payload || typeof payload.turn !== "number") return;
   state.turns.set(`${conversationId}:${payload.turn}`, {
+    source: "live",
     used: (payload.memories_used || []).length,
     written: (payload.memory_written || []).length,
     critic: payload.critic || null,
@@ -629,23 +736,43 @@ function summarizeTurn(payload) {
   return parts.join(" · ");
 }
 
-function groundingBlock(record) {
-  const grounding = record.grounding || {};
-  const claims = Number(grounding.claims) || 0;
-  const supported = Number(grounding.supported) || 0;
-  const labels = {
-    grounded: t("grounding.grounded", { supported, claims }),
-    partial: t("grounding.partial", { supported, claims }),
-    unsupported: t("grounding.unsupported", { claims: plural(claims, "claim") }),
-    no_claims: t("grounding.none"),
-  };
-  const box = el("div", { class: "grounding" },
-    el("span", {
+export function groundingBlock(record) {
+  const grounding = record.grounding || null;
+  const box = el("div", { class: "grounding" });
+  if (grounding) {
+    const claims = Number(grounding.claims) || 0;
+    const supported = Number(grounding.supported) || 0;
+    const labels = {
+      grounded: t("grounding.grounded", { supported, claims }),
+      partial: t("grounding.partial", { supported, claims }),
+      unsupported: t("grounding.unsupported", { claims: plural(claims, "claim") }),
+      no_claims: t("grounding.none"),
+    };
+    box.append(el("span", {
       class: grounding.status === "unsupported" ? "grounding-status warn" : "grounding-status",
       text: labels[grounding.status] || t("grounding.unknown"),
-    }),
-  );
+    }));
+  }
   for (const citation of record.citations || []) {
+    /* A corrected relic keeps a successor, so the chip is a link to the body
+       that replaced it rather than a tombstone: the reader asked what happened
+       to the thing they were shown, and "deleted" would be a lie (#626 P18b-3). */
+    if (citation.corrected_to) {
+      box.append(el("button", {
+        type: "button", class: "citation corrected",
+        title: t("citation.corrected"),
+        onclick: () => focusRelic(citation.corrected_to),
+      }, t("citation.corrected")));
+      continue;
+    }
+    if (!citationIsActionable(citation)) {
+      box.append(el("span", {
+        class: "citation erased",
+        title: t("citation.erased"),
+        text: t("citation.erased"),
+      }));
+      continue;
+    }
     const terms = Array.isArray(citation.matched_terms)
       ? citation.matched_terms.filter((term) => typeof term === "string" && term)
       : [];
@@ -656,13 +783,279 @@ function groundingBlock(record) {
     ]
       .filter(Boolean)
       .join(" · ");
-    box.append(el("button", {
+    const chip = el("button", {
       type: "button", class: "citation", title: why,
       "aria-label": t("citation.relic", { text: citation.text }),
       onclick: () => focusRelic(citation.memory_id),
-    }, `“${citation.text}”`));
+    }, `“${citation.text}”`);
+    /* The receipt is where a reader notices a relic is wrong or unwanted, so
+       both corrections start here. Edit opens an inline editor that PATCHes
+       the relic the chip names; forget asks once more and then DELETEs it,
+       because the relic panel already treats forgetting as two clicks and the
+       receipt must not be the cheaper way to destroy something (#626 F4).
+       Neither trusts its own success: the chip is only redrawn from the
+       receipt the service returns afterwards (#626 P18b-3). */
+    const row = el("span", { class: "citation-row" },
+      chip,
+      el("button", {
+        type: "button", class: "citation-action",
+        title: t("citation.edit"),
+        "aria-label": t("citation.edit"),
+        onclick: () => correctCitation(citation, row),
+      }, t("citation.edit")),
+      el("button", {
+        type: "button", class: "citation-action danger",
+        title: t("citation.forget"),
+        "aria-label": t("citation.forget"),
+        onclick: (event) => requestCitationForget(citation, row, event.currentTarget),
+      }, t("citation.forget")),
+    );
+    box.append(row);
   }
+  if (record.trace_id) box.append(tracePanel(record));
   return box;
+}
+
+/* One write path for a cited relic, so the chip cannot invent its own. A
+   missing id is refused here rather than encoded into the collection URL: a
+   caller that lost the id must not be able to turn a PATCH or a DELETE into a
+   write against /v1/memories/ (#626 F2). */
+export function receiptActionUrl(memoryId) {
+  const id = memoryId === null || memoryId === undefined ? "" : String(memoryId).trim();
+  if (!id) throw new Error("a receipt action needs a memory id");
+  return `/v1/memories/${encodeURIComponent(id)}`;
+}
+
+/* A write against a cited relic has three honest outcomes and one dishonest
+   one. 404/409 mean the relic the reader is looking at is already gone or
+   already replaced -- the chip must go terminal instead of staying clickable,
+   because the next click would act on a body the server no longer has. A 2xx
+   is *not* an answer yet: only a refetched receipt can say whether the relic
+   was erased or corrected, so success means "refetch", never "erased". */
+export function receiptActionOutcome(status) {
+  if (status === 404 || status === 409) return "terminal";
+  if (typeof status === "number" && status >= 200 && status < 300) return "refetch";
+  return "error";
+}
+
+/* Correcting a cited relic is the half the receipt was missing: the chip's
+   own click opens the relic, and an "edit" button that only did that shipped
+   the label without the act (#626 review F1). The editor is the relic panel's
+   own shape -- a prefilled text field and one save -- writing through the same
+   PATCH endpoint, so this row cannot invent a second correction path. */
+const RECEIPT_EDITING = "data-receipt-editing";
+
+async function submitCitationCorrection(citation, input, save) {
+  const text = input.value.trim();
+  if (!text) {
+    input.focus();
+    return;
+  }
+  if (state.receiptBusy) return;
+  state.receiptBusy = true;
+  save.disabled = true;
+  let refetch = true;
+  try {
+    await api(receiptActionUrl(citation.memory_id), {
+      method: "PATCH",
+      body: { text },
+    });
+    say(roomNote, t("note.corrected"));
+  } catch (error) {
+    const outcome = receiptActionOutcome(error && error.status);
+    if (outcome === "terminal") {
+      /* The relic was already gone or already replaced. Staying silent left
+         the button disabled with no words, which reads as a broken control;
+         the chip is refetched, so say what the refetch will show (#626 F4). */
+      say(roomNote, t("citation.terminal"));
+    } else {
+      say(roomNote, error.message, { error: true });
+      if (save.isConnected) save.disabled = false;
+      refetch = false;
+    }
+  } finally {
+    state.receiptBusy = false;
+  }
+  if (!refetch) return;
+  await refreshReceipts();
+}
+
+function correctCitation(citation, row) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || !row) return;
+  if (state.receiptBusy) {
+    /* A silent return looked like a dead button while the previous write was
+       still refetching; the receipt explains why nothing happened (#626 F3). */
+    say(roomNote, t("citation.busy"));
+    return;
+  }
+  if (row.getAttribute(RECEIPT_EDITING) === "1") return;
+  row.setAttribute(RECEIPT_EDITING, "1");
+  const input = el("input", {
+    type: "text",
+    value: citation.text || "",
+    "aria-label": t("citation.edit"),
+  });
+  const save = el("button", {
+    type: "button", class: "citation-action",
+    onclick: () => submitCitationCorrection(citation, input, save),
+  }, t("citation.save"));
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") save.click();
+    if (event.key === "Escape") {
+      row.removeAttribute(RECEIPT_EDITING);
+      if (editor.remove) editor.remove();
+    }
+  });
+  const editor = el("span", { class: "citation-edit" }, input, save);
+  row.append(editor);
+  input.focus();
+}
+
+/* One confirm shape for the two places a relic can be forgotten from: the relic
+   panel already asked twice, and the receipt must not be the cheaper door. The
+   caller supplies where the row goes, so each surface keeps its own placement
+   and focus target. */
+function confirmRow({ label, className, onConfirm, onCancel }) {
+  const row = el("div", { class: className, role: "group", "aria-label": label },
+    el("span", { text: label }));
+  const forget = el("button", {
+    type: "button", class: "danger", text: t("relic.forget"),
+    onclick: () => onConfirm(forget),
+  });
+  const keep = el("button", {
+    type: "button", text: t("relic.keep"),
+    onclick: () => {
+      row.remove();
+      if (onCancel) onCancel();
+    },
+  });
+  row.append(forget, keep);
+  forget.focus();
+  return row;
+}
+
+function requestCitationForget(citation, row, trigger) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || !row) return;
+  if (state.receiptBusy) {
+    say(roomNote, t("citation.busy"));
+    return;
+  }
+  if (row.querySelector(".citation-confirm")) return;
+  const confirm = confirmRow({
+    label: t("citation.forget.confirm"),
+    className: "citation-confirm",
+    onConfirm: (button) => forgetCitation(citation, button, confirm),
+    onCancel: () => {
+      if (trigger && trigger.isConnected) trigger.focus();
+    },
+  });
+  row.append(confirm);
+}
+
+async function forgetCitation(citation, button, confirm) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || state.receiptBusy) return;
+  if (confirm && confirm.isConnected) confirm.remove();
+  state.receiptBusy = true;
+  if (button) button.disabled = true;
+  say(roomNote, t("note.forgetting"));
+  try {
+    await api(receiptActionUrl(memoryId), { method: "DELETE" });
+    /* The relic panel announces a successful forget; the receipt used to
+       succeed silently, which left the reader unsure whether the click landed
+       (#626 F4). */
+    say(roomNote, t("note.citation_forgotten"));
+  } catch (error) {
+    const outcome = receiptActionOutcome(error && error.status);
+    if (outcome === "terminal") {
+      say(roomNote, t("citation.terminal"));
+    } else {
+      say(roomNote, error.message, { error: true });
+      if (button && button.isConnected) button.disabled = false;
+    }
+  } finally {
+    state.receiptBusy = false;
+  }
+  /* Exactly one refetch per action: the chip, the relic list and the ground
+     coverage all come back from that single read, so a wrong write cannot be
+     papered over by a locally patched chip. */
+  await refreshReceipts();
+}
+
+/* A receipt write must not disturb the turn it is read in. A full
+   selectConversation() starts with abortStream(), so correcting an old
+   citation while a reply was streaming cancelled that reply (#626 F1).
+   Refresh only the message receipts; the live list, including its pending
+   bubble, is left to the stream's own render. */
+async function refreshReceipts() {
+  if (!state.conversationId) return;
+  const conversationId = state.conversationId;
+  let messages;
+  try {
+    messages = await apiAll(
+      `/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`,
+    );
+  } catch (error) {
+    say(roomNote, error.message, { error: true });
+    return;
+  }
+  if (state.conversationId !== conversationId) return;
+  hydrateReceipts(conversationId, messages);
+  if (state.streamBusy) return;
+  state.messages = messages;
+  renderMessages({ stick: true });
+}
+
+export function tracePath(turnId) {
+  // The service unquotes the composite ``<conversation_id>:<turn>``, so the
+  // colon has to survive as %3A rather than being read as part of the path.
+  return `/v1/turns/${encodeURIComponent(String(turnId || ""))}/trace`;
+}
+
+export function formatTrace(trace) {
+  if (!trace || typeof trace !== "object") return "";
+  const spans = Array.isArray(trace.spans) ? trace.spans : [];
+  const lines = [
+    `status: ${trace.status || "ok"}`,
+    `trace: ${trace.trace_id || "-"}`,
+    `prompt: ${trace.prompt_hash || "-"}`,
+  ];
+  for (const span of spans) {
+    if (!span || typeof span !== "object") continue;
+    const ms = typeof span.duration_ms === "number" ? span.duration_ms.toFixed(1) : "?";
+    lines.push(`${span.name || "span"} · ${span.status || "ok"} · ${ms}ms`);
+  }
+  if (!spans.length) lines.push("(no spans recorded)");
+  return lines.join("\n");
+}
+
+/* The trace is the only place that says *how* a reply was assembled, and the
+   receipt already carries its id -- the console used to drop it. The panel
+   deliberately renders status, the prompt digest and the span names only:
+   ``prompt_preview`` is a redacted preview, but a preview is still prompt text,
+   and a provenance panel is exactly where that turns into a leak (#626 P18b-4). */
+function tracePanel(record) {
+  const body = el("pre", { class: "trace-body", hidden: true });
+  const note = el("span", { class: "trace-note" });
+  const details = el("details", { class: "trace" },
+    el("summary", { text: t("trace.open") }), note, body);
+  details.addEventListener("toggle", async () => {
+    if (!details.open || details.dataset.loaded) return;
+    details.dataset.loaded = "1";
+    try {
+      const trace = await api(tracePath(record.turn_id));
+      body.textContent = formatTrace(trace);
+      body.hidden = false;
+    } catch (error) {
+      details.dataset.loaded = "";
+      note.textContent = error && error.status === 404
+        ? t("trace.expired")
+        : (error && error.message) || t("trace.failed");
+    }
+  });
+  return details;
 }
 
 function focusRelic(memoryId) {
@@ -706,6 +1099,7 @@ function renderMessages({ stick = false } = {}) {
     if (message.engine) meta.append(el("span", { text: message.engine }));
     if (message.meta && message.meta.copied_from) meta.append(el("span", { text: t("meta.copied") }));
     if (message.meta && message.meta.screened) meta.append(el("span", { text: t("meta.screened", { action: screenLabel(message.meta.screen_action) }) }));
+    if (message.meta && message.meta.partial) meta.append(el("span", { class: "partial", text: t("meta.partial") }));
     if (record) {
       if (record.used) meta.append(el("span", { class: "used", text: t("note.used", { relics: plural(record.used, "relic") }) }));
       if (record.written) meta.append(el("span", { class: "written", text: t("note.written", { n: record.written }) }));
@@ -791,6 +1185,7 @@ async function sendTurn(conversationId, text) {
     let streamed = false;
     let sawChunk = false;
     let sawError = false;
+    let streamError = null;
     if (typeof fetch === "function" && typeof ReadableStream === "function") {
       try {
         const headers = { accept: "text/event-stream", "content-type": "application/json" };
@@ -819,11 +1214,10 @@ async function sendTurn(conversationId, text) {
             payload = null;
           }
           const error = payload && payload.error;
-          throw new ApiError(
-            (error && (error.message || error.code)) || `Request failed (${response.status})`,
-            response.status,
-            payload,
-          );
+          const message = response.status === 502
+            ? errorText(error)
+            : (error && (error.message || error.code)) || `Request failed (${response.status})`;
+          throw new ApiError(message, response.status, payload);
         }
         if (!response.body || typeof response.body.getReader !== "function") {
           throw new ApiError("Streaming is unavailable in this browser.", 502);
@@ -840,10 +1234,11 @@ async function sendTurn(conversationId, text) {
             rememberTurn(conversationId, data);
           } else if (event === "error") {
             sawError = true;
-            throw new ApiError(data.message || "The reply stream failed.", 502, data);
+            streamError = data || {};
           }
         });
-        if (!donePayload) throw new ApiError("The reply stream ended early.", 502);
+        if (streamError) throw new ApiError(errorText(streamError), 502, streamError);
+        if (!donePayload) throw new ApiError(t("error.stream_incomplete"), 502);
         streamed = true;
       } catch (error) {
         if (error.name === "AbortError" || error.status === 401) throw error;
@@ -1051,31 +1446,16 @@ function requestForget(memory, item) {
   if (state.relicBusy || item.querySelector(".relic-confirm")) return;
   const existing = $("#relic-list .relic-confirm");
   if (existing) existing.remove();
-  const confirm = el("div", {
-    class: "relic-confirm",
-    role: "group",
-    "aria-label": `Forget relic: ${memory.text}`,
-  },
-    el("span", { text: "Forget this relic?" }),
-  );
-  const keep = el("button", {
-    type: "button",
-    text: "keep",
-    onclick: () => {
-      confirm.remove();
-      const trigger = item.querySelector(".relic-actions .danger");
+  const trigger = item.querySelector(".relic-actions .danger");
+  const confirm = confirmRow({
+    label: t("relic.forget.confirm"),
+    className: "relic-confirm",
+    onConfirm: (button) => deleteMemory(memory, button),
+    onCancel: () => {
       if (trigger) trigger.focus();
     },
   });
-  const forget = el("button", {
-    type: "button",
-    class: "danger",
-    text: "forget",
-    onclick: () => deleteMemory(memory, forget),
-  });
-  confirm.append(forget, keep);
   item.append(confirm);
-  forget.focus();
 }
 
 async function deleteMemory(memory, button) {
@@ -1115,12 +1495,6 @@ async function undoMemory(memory) {
     state.relicBusy = false;
   }
 }
-
-function cssEscape(value) {
-  if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(String(value));
-  return String(value).replace(/["\\]/g, "\\$&");
-}
-
 
 function openEdit(memory, item) {
   if (item.querySelector(".relic-edit")) return;

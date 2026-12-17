@@ -7,6 +7,9 @@ assertion is paired with the counter that proves the work was skipped.
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import threading
 import time
@@ -15,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from unittest import mock
 
 from lares import cache as cache_module
+from lares import cli
 from lares import service as service_module
 from lares.auth import reset_principal, set_principal
 from lares.cache import (
@@ -25,6 +29,7 @@ from lares.cache import (
     LruCache,
     SingleFlight,
     SingleFlightFailure,
+    cache_report,
     embedding_digest,
 )
 from lares.embeddings import DeterministicEmbedder
@@ -1042,3 +1047,56 @@ class RetrievalCacheTests(unittest.TestCase):
             " ".join(memory.text for memory in after),
             "the tenant's own write stayed hidden behind the warm entry",
         )
+
+
+class CacheReportTests(unittest.TestCase):
+    """#620: an operator can read the counters without Prometheus."""
+
+    def test_report_counts_hits_and_misses(self):
+        cache = Cache()
+        key = CacheKey("t1", "embedding", "digest-a")
+        cache.embeddings.put(key, [1.0])
+        cache.embeddings.get(key)
+        cache.embeddings.get(CacheKey("t1", "embedding", "miss"))
+        self.assertEqual(cache.invalidate_tenant("t1"), 1)
+
+        report = cache_report(cache, "t1")
+        layer = report["layers"]["embeddings"]
+        self.assertEqual(
+            (layer["hits"], layer["misses"], layer["size"]), (1, 1, 1)
+        )
+        self.assertEqual(report["tenant"], "t1")
+        self.assertEqual(report["index_version"], 1)
+        self.assertEqual(layer["ttl"], cache.config.ttl)
+        self.assertIn("retrieval", report["layers"])
+
+    def test_report_never_contains_a_cached_value(self):
+        cache = Cache()
+        key = CacheKey("t1", "embedding", "digest-a")
+        cache.embeddings.put(key, [1.0])
+        cache.embeddings.get(key)
+
+        text = str(cache_report(cache, "t1"))
+        self.assertNotIn("digest-a", text)
+        self.assertNotIn("[1.0]", text)
+
+
+class CacheReportCliTests(unittest.TestCase):
+    def test_an_empty_cache_is_a_zero_report_not_an_error(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.main(["audit", "cache"])
+        self.assertEqual(code, 0)
+        self.assertIn("embeddings", output.getvalue())
+        self.assertIn("retrieval", output.getvalue())
+        self.assertIn("index_version  0", output.getvalue())
+
+    def test_json_prints_the_report_object(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.main(["audit", "cache", "--tenant", "t1", "--json"])
+        self.assertEqual(code, 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["tenant"], "t1")
+        self.assertEqual(report["index_version"], 0)
+        self.assertEqual(report["layers"]["embeddings"]["hits"], 0)
