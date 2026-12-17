@@ -531,6 +531,21 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`: events read per media type before the trail is truncated (default: 1000)
 - `--json`
 
+## lares audit verify
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--json`
+
+## lares audit export
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--out`
+- `--json`
+
 ## lares audit decisions
 
 - `-h, --help`: show this help message and exit
