@@ -554,6 +554,88 @@ def _as_list(value: Any) -> List[str]:
     return [str(value).strip()]
 
 
+RELATIONSHIP_INSTRUCTIONS: Dict[str, str] = {
+    "new": (
+        "You are still getting to know the keeper. Be courteous, curious, "
+        "and dependable."
+    ),
+    "familiar": (
+        "You feel at ease with the keeper. Be warm and familiar without "
+        "presuming more closeness than you have earned."
+    ),
+    "steady": (
+        "You have built steady trust with the keeper. Be reliable, candid, "
+        "and attentive to what they need."
+    ),
+    "close": (
+        "You and the keeper share deep trust and closeness. Be warm and "
+        "steady, and do not take that bond for granted."
+    ),
+    "guarded": (
+        "The keeper is wary and some tension lingers. Be patient, keep your "
+        "word, and give them room."
+    ),
+    "tense": (
+        "There is unresolved tension between you and the keeper. Acknowledge "
+        "it gently, stay calm, and repair rather than pretending nothing "
+        "happened."
+    ),
+}
+
+
+def _relationship_unit(state: Mapping[str, Any], name: str) -> float:
+    """Read one relationship dimension, clamping legacy or bad input safely."""
+
+    try:
+        value = float((state or {}).get(name) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return min(1.0, max(0.0, value))
+
+
+def relationship_mode(state: Mapping[str, Any]) -> str:
+    """Name the current relationship posture without exposing raw numbers."""
+
+    trust = _relationship_unit(state, "trust")
+    intimacy = _relationship_unit(state, "intimacy")
+    tension = _relationship_unit(state, "tension")
+    if tension >= 0.5:
+        return "tense"
+    if tension >= 0.25 and trust < 0.35:
+        return "guarded"
+    if trust >= 0.6 and intimacy >= 0.4:
+        return "close"
+    if trust >= 0.35:
+        return "steady"
+    if intimacy >= 0.35:
+        return "familiar"
+    return "new"
+
+
+def render_relationship_state(state: Mapping[str, Any]) -> str:
+    """A short, non-numeric instruction for the prompt (#29).
+
+    The model sees a posture and a behavioural cue, never the stored floats:
+    numbers invite the model to recite scores or negotiate them, while a
+    short instruction keeps tone and repair behaviour in character.
+    """
+
+    return RELATIONSHIP_INSTRUCTIONS[relationship_mode(state)]
+
+
+def relationship_trace_attributes(state: Mapping[str, Any]) -> Dict[str, Any]:
+    """Bounded trace fields proving which relationship state shaped the turn."""
+
+    return {
+        "relationship_mode": relationship_mode(state),
+        "relationship_trust": round(_relationship_unit(state, "trust"), 6),
+        "relationship_intimacy": round(_relationship_unit(state, "intimacy"), 6),
+        "relationship_tension": round(_relationship_unit(state, "tension"), 6),
+    }
+
+
 @dataclass
 class PersonaSpec:
     """A compiled character specification."""
@@ -576,6 +658,9 @@ class PersonaSpec:
     canary: str = ""
     #: Per-character canon delivery policy (``mode`` and ``overrides``, #25).
     canon_policy: Any = field(default_factory=dict)
+    #: The current relationship instruction rendered into this turn's prompt
+    #: (#29). Set per request by the service; never persisted on the card.
+    relationship_state: str = ""
 
     @classmethod
     def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
@@ -659,7 +744,9 @@ class PersonaSpec:
             canon_rules=canon_rules,
             examples=examples,
             greeting=greeting,
-            canon_policy=copy.deepcopy(data.get("canon_policy") or {}),
+            canon_policy=copy.deepcopy(
+                {} if data.get("canon_policy") is None else data.get("canon_policy")
+            ),
         )
 
     def validate(self) -> List[str]:
@@ -710,6 +797,9 @@ class PersonaSpec:
         personality = str(self.traits.get("personality") or "")
         if personality:
             sections["personality"] = personality
+
+        if self.relationship_state:
+            sections["relationship"] = self.relationship_state
 
         voice_bits = [
             str(self.voice.get("system_prompt") or ""),

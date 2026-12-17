@@ -3,6 +3,7 @@
 import unittest
 
 from lares.app import ApiError
+from lares.errors import LaresError
 from lares.persona import PersonaSpec, compile_canon, validate_reply
 from lares.repository import InMemoryRepository
 from lares.service import App
@@ -75,6 +76,10 @@ class CanonPolicyTests(unittest.TestCase):
     def test_invalid_policy_is_a_validation_issue_and_compile_error(self):
         bad = (
             "shadow",
+            [],
+            False,
+            0,
+            "",
             {"mode": "warn"},
             {"mode": ""},
             {"mode": False},
@@ -160,6 +165,45 @@ class CanonPolicyServiceTests(unittest.TestCase):
         self.assertEqual(
             (caught.exception.status, caught.exception.code),
             (422, "canon_violation"),
+        )
+
+    def test_invalid_policy_streaming_is_a_typed_422_not_a_dead_stream(self):
+        app = App(gateway=FixedGateway("Hello there."))
+        self.addCleanup(app.repo.close)
+        character = app.create_character({"card": {
+            "name": "Aurelia",
+            "system_prompt": "You are Aurelia.",
+            "canon": {"must_not_contain": ["AI"]},
+            "canon_policy": ["bad"],
+        }})
+        self.assertTrue(
+            any("canon does not compile" in issue
+                for issue in character["spec_issues"]),
+            character["spec_issues"],
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        with self.assertRaises(ApiError) as caught:
+            app.stream_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (422, "canon_invalid"),
+        )
+        self.assertIn("canon_policy", caught.exception.extra["canon_error"])
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"]
+        )
+
+        body = {
+            "model": "lares:" + character["id"],
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"conversation_id": conversation["id"]},
+            "stream": True,
+        }
+        with self.assertRaises(LaresError) as compat:
+            app.open_chat_completions_stream(body, {})
+        self.assertEqual(
+            (compat.exception.status, compat.exception.code),
+            (422, "canon_invalid"),
         )
 
 

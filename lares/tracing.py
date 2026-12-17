@@ -197,13 +197,14 @@ def capture_trace(collector: Optional["TraceCollector"]) -> Iterator[Optional["T
 def redact_text(value: str) -> str:
     """Default PII redaction for anything that enters a span."""
 
-    text = str(value)
+    # Canaries run before PII rules: random hex can contain a digit run the CN
+    # phone rule matches, and splicing it breaks the ``CANARY-`` match so most
+    # of the marker would survive into a trace preview.
+    text = redact_canaries(str(value))
     if _HEX_DIGEST_RE.fullmatch(text):
         # #790: a digest that reaches a span must keep its bytes, or the hash
         # check in ``lares audit`` reports a correct turn as tampered with.
-        # Only a canary marker could be hidden in hex, and that pattern needs
-        # the ``CANARY-`` prefix, so the canary boundary still runs.
-        return redact_canaries(text)
+        return text
     text = _BEARER_RE.sub("Bearer [redacted]", text)
     text = _API_KEY_RE.sub("[redacted-key]", text)
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
@@ -272,7 +273,7 @@ def _safe_redact(value: str) -> str:
     """
 
     try:
-        return redact_canaries(redact_text(value))
+        return redact_text(value)
     except Exception:
         return "[redaction-failed]"
 
