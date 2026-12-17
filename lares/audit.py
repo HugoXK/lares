@@ -120,6 +120,20 @@ def payload_problem(payload: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def ledger_token(value: Any) -> str:
+    """A label that may enter the ledger: ids pass, anything else is a hash.
+
+    Moderation labels can be caller-supplied text or canon regex patterns.
+    Storing those verbatim in the immortal ledger would keep text a subject
+    may ask to erase; a digest keeps the row linkable without the text.
+    """
+
+    text = str(value)
+    if text and _IDENTIFIER_SHAPE.match(text):
+        return text
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def hashed_document(entry: Mapping[str, Any]) -> Dict[str, Any]:
     """Exactly the fields the hash binds, and nothing the store adds."""
 

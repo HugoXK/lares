@@ -11141,6 +11141,8 @@ class App:
         value.setdefault("tenant_id", current_tenant())
         value.setdefault("created_at", self.now())
         self.repo.append_moderation(value)
+        from .audit import ledger_token
+
         self._append_audit(
             "moderation.decision",
             str(value.get("reporter_id") or "system"),
@@ -11149,7 +11151,9 @@ class App:
                 "action": value.get("action"),
                 "content_type": value.get("content_type"),
                 "content_id": value.get("content_id"),
-                "labels": list(value.get("labels") or []),
+                "labels": [
+                    ledger_token(label) for label in value.get("labels") or []
+                ],
             },
             tenant_id=value["tenant_id"],
             created_at=value["created_at"],
