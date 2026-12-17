@@ -2601,6 +2601,131 @@ class PersonaVersionContract:
         self.assertEqual(self.repo.get_persona_version(second["id"])["spec"],
                          {"voice": "warm"})
 
+    def test_persona_semver_bump_policy_follows_spec_structure(self):
+        base = {"name": "Aurelia", "traits": {"warm": True},
+                "canon": ["keeps the ledger"]}
+        cases = (
+            ("patch", {"name": "Aurelia", "traits": {"warm": False},
+                       "canon": ["keeps the ledger"]}, "1.0.1"),
+            ("added_key", {**base, "voice": "dry"}, "1.1.0"),
+            ("nested_key", {**base, "traits": {"warm": True, "wry": True}},
+             "1.1.0"),
+            ("added_rule", {**base, "canon": ["keeps the ledger", "no AI"]},
+             "1.1.0"),
+            ("removed_key", {"name": "Aurelia", "traits": {"warm": True}},
+             "2.0.0"),
+            ("removed_rule", {**base, "canon": []}, "2.0.0"),
+            ("type_change", {**base, "traits": "warm"}, "2.0.0"),
+        )
+        for character, spec, expected in cases:
+            with self.subTest(character=character):
+                cid = "chr_bump_" + character
+                first = self.repo.save_persona_version(
+                    character_id=cid, spec=base)
+                second = self.repo.save_persona_version(
+                    character_id=cid, spec=spec)
+                self.assertEqual((first["semver"], second["semver"]),
+                                 ("1.0.0", expected))
+        cid = "chr_bump_series"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=cid, spec=base)["semver"], "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=cid, spec={**base, "voice": "dry"})["semver"], "1.1.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=cid, spec={**base, "voice": "warm"})["semver"], "1.1.1")
+
+    def test_persona_semver_bump_counts_lists_and_inspects_list_items(self):
+        cases = (
+            ("duplicate_removed", {"canon": ["r1", "r1"]},
+             {"canon": ["r1"]}, "major"),
+            ("duplicate_added", {"canon": ["r1"]},
+             {"canon": ["r1", "r1"]}, "minor"),
+            ("reordered", {"canon": ["r1", "r2"]},
+             {"canon": ["r2", "r1"]}, "patch"),
+            ("list_dict_key_added",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1", "text": "x", "severity": "soft"}]},
+             "minor"),
+            ("list_dict_scalar_edit",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1", "text": "y"}]}, "patch"),
+            ("list_dict_key_removed",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1"}]}, "major"),
+            ("list_dict_replaced_id",
+             {"rules": [{"id": "r2", "text": "y"}]},
+             {"rules": [{"id": "r3", "text": "z"}]}, "major"),
+            ("list_dict_replaced_id_two_entries",
+             {"rules": [{"id": "r1", "text": "x"},
+                        {"id": "r2", "text": "y"}]},
+             {"rules": [{"id": "r1", "text": "x"},
+                        {"id": "r3", "text": "z"}]}, "major"),
+            ("list_dict_missing_id_replaced",
+             {"rules": [{"text": "y"}]},
+             {"rules": [{"text": "z"}]}, "major"),
+            ("top_level_container_type_change",
+             {"rules": []}, ["rules"], "major"),
+            ("top_level_list_added_entry", ["a"], ["a", "b"], "minor"),
+            ("top_level_scalar_edit", "x", "y", "patch"),
+        )
+        for name, old, new, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    migrations.persona_semver_bump(old, new), expected)
+
+    def test_persona_semver_progression_handles_duplicates_and_list_dicts(self):
+        duplicate = "chr_semver_duplicate"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=duplicate, spec={"canon": ["r1", "r1"]})["semver"],
+            "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=duplicate, spec={"canon": ["r1"]})["semver"],
+            "2.0.0")
+        rules = "chr_semver_list_rules"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "x"}]})["semver"],
+            "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "x",
+                              "severity": "soft"}]})["semver"],
+            "1.1.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "y",
+                              "severity": "soft"}]})["semver"],
+            "1.1.1")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "y"}]})["semver"],
+            "2.0.0")
+
+    def test_persona_semver_progression_replacement_bumps_major(self):
+        replaced = "chr_semver_replaced_rule"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=replaced,
+            spec={"rules": [{"id": "r2", "text": "y"}]})["semver"], "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=replaced,
+            spec={"rules": [{"id": "r3", "text": "z"}]})["semver"], "2.0.0")
+
+    def test_persona_semver_bump_pairs_large_mapping_list_by_id(self):
+        old = {"rules": [{"id": "r%d" % i, "text": "x"} for i in range(600)]}
+        new = {"rules": [{"id": "r%d" % i, "text": "y"} for i in range(600)]}
+        self.assertEqual(migrations.persona_semver_bump(old, new), "patch")
+
+    def test_persona_minor_and_major_rollback_versions_keep_history(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_bump_rb", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_bump_rb", spec={"voice": "dry", "mood": "calm"})
+        rolled = self.repo.rollback_persona_version("chr_bump_rb", first["id"])
+        self.assertEqual((first["semver"], second["semver"], rolled["semver"]),
+                         ("1.0.0", "1.1.0", "2.0.0"))
+        self.assertEqual(rolled["spec"], first["spec"])
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], rolled["id"]), [])
+
     def test_persona_diff_reports_changed_fields_and_equal_versions(self):
         first = self.repo.save_persona_version(
             character_id="chr_pv", spec={"voice": "dry", "tone": "calm"})

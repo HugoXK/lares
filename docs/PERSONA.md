@@ -247,6 +247,20 @@ instruction so replay reproduces the prompt after live state changes.
 Regeneration refreshes the posture before the model call. Refused turns write
 no relationship state.
 
+## Persona version semver
+
+Every distinct spec is stored once by canonical hash and receives a semver from
+its structural diff against the highest-semver previous version. Nested
+mappings and lists (including mappings inside lists) are inspected
+recursively: removing a mapping key or list entry (counting duplicates), or
+changing a container type, bumps **major**; adding a key or list entry bumps
+**minor**; scalar edits and list reordering bump **patch**. Mapping entries in
+a list are paired only when they share the same `id`, so replacing an entry
+with a different id counts as a removal plus an addition (major). The first
+version is
+`1.0.0`, callers may still pass an explicit `semver` to
+`save_persona_version`, and rollback versions follow the same policy.
+
 ## World knowledge a character may know (P27b, #30)
 
 World facts carry a `visibility` (`public`/`faction`/`private`/`secret`) and a
