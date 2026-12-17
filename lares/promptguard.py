@@ -32,7 +32,7 @@ from .untrusted import escape_instructions
 
 #: The kinds a caller may label. A new data source needs an explicit kind so a
 #: typo cannot silently produce a weaker-looking block.
-KINDS = ("memory", "lore", "tool", "web", "recall")
+KINDS = ("memory", "lore", "tool", "web", "recall", "exemplar", "world_fact")
 
 CANARY_PREFIX = "CANARY-"
 _CANARY_RE = re.compile(r"CANARY-[0-9a-fA-F]{16,}", re.IGNORECASE)

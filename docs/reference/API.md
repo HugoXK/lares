@@ -11,6 +11,14 @@ Ranks the character's active relics for a query and returns scored items plus a 
 
 **Responses**: `200`, `400`, `404`
 
+## POST /v1/tools/memory/search
+
+Search relics as an agent tool
+
+The same ranked read as POST /v1/retrieve, wrapped in the P52 tool envelope (tool, call_id, decision, memory_id, provenance, reason). Read-only: decision is always not_written and the call is audited by argument hash, never by query text.
+
+**Responses**: `200`, `400`, `404`
+
 ## POST /v1/safety/screen
 
 Screen text against the active policy
@@ -63,6 +71,45 @@ Repository statistics for operators
 
 **Responses**: `200`
 
+## POST /v1/media
+
+Upload media into quarantine
+
+Stores the asset as quarantined and enqueues a media_scan job; bytes are not served until a scan and, if needed, a reviewer approve them.
+
+**Responses**: `202`, `400`, `413`, `415`, `422`
+
+## GET /v1/media/{assetId}
+
+Fetch approved media bytes
+
+**Parameters**
+
+- `assetId` in `path` (required)
+
+**Responses**: `200`, `404`, `409`
+
+## GET /v1/media/reviews
+
+List quarantined assets awaiting review
+
+**Parameters**
+
+- `queue` in `query`
+- `limit` in `query`
+
+**Responses**: `200`, `403`
+
+## POST /v1/media/reviews/{assetId}
+
+Approve or reject a quarantined asset
+
+**Parameters**
+
+- `assetId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`, `409`
+
 ## GET /v1/characters
 
 List Lares
@@ -90,6 +137,55 @@ Character summary
 
 **Responses**: `200`, `404`
 
+## PATCH /v1/characters/{characterId}
+
+Edit a Lar
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`, `422`
+
+## GET /v1/characters/{characterId}/experiments
+
+List persona experiments
+
+Admin-only. One character's immutable experiment definitions in creation order.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
+
+## POST /v1/characters/{characterId}/experiments
+
+Define a persona experiment
+
+Admin-only. Idempotent for an identical definition; changing arms or salt under the same name answers 409. Every arm names a persona version owned by the character.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `201`, `400`, `403`, `404`, `409`
+
+## GET /v1/characters/{characterId}/experiments/{experimentName}/exposures
+
+List persona experiment exposures
+
+Admin-only. One experiment's exposure ledger in creation order.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+- `experimentName` in `path` (required)
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `403`, `404`
+
 ## GET /v1/characters/{characterId}/memories
 
 List relics
@@ -115,6 +211,18 @@ Write one relic with turn provenance
 - `characterId` in `path` (required)
 
 **Responses**: `201`, `400`, `404`
+
+## POST /v1/characters/{characterId}/persona/upgrade
+
+Preview or apply a bulk persona upgrade
+
+Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`
 
 ## GET /v1/conversations
 
@@ -165,7 +273,7 @@ Send a message
 
 - `conversationId` in `path` (required)
 
-**Responses**: `200`, `403`, `402`
+**Responses**: `200`, `403`, `402`, `422`
 
 ## POST /v1/conversations/{conversationId}/regenerate
 
@@ -175,7 +283,7 @@ Regenerate the last assistant reply
 
 - `conversationId` in `path` (required)
 
-**Responses**: `200`, `402`
+**Responses**: `200`, `402`, `422`
 
 ## POST /v1/conversations/{conversationId}/branch
 
@@ -190,6 +298,16 @@ Fork a branch
 ## POST /v1/conversations/{conversationId}/rollback
 
 Rollback to a turn
+
+**Parameters**
+
+- `conversationId` in `path` (required)
+
+**Responses**: `200`
+
+## POST /v1/conversations/{conversationId}/persona
+
+Switch conversation persona version
 
 **Parameters**
 
@@ -221,7 +339,7 @@ Tombstone a relic
 
 Resolve a relic to the turn it came from
 
-Returns the relic's kind, text and scope plus the turn that produced it: source_turn, the <conversationId>:<turn> key, the conversation id, the model_version the turn trace recorded, and the fixture digest when the turn came from a recorded fixture. A relic with no turn reports provenance=manual and null turn fields; it never invents one. The memory id is tenant-scoped: an id outside the caller's tenant is a 404.
+Returns the relic's kind, text and scope plus the turn that produced it: source_turn, the <conversationId>:<turn> key, the conversation id, and the model_version the turn trace recorded. A relic with no turn reports provenance=manual and null turn fields; it never invents one. The memory id is tenant-scoped: an id outside the caller's tenant is a 404.
 
 **Parameters**
 
@@ -231,12 +349,13 @@ Returns the relic's kind, text and scope plus the turn that produced it: source_
 
 ## GET /v1/relationships/{characterId}
 
-Affinity and level
+Relationship state, decayed view, and recent events
 
 **Parameters**
 
 - `characterId` in `path` (required)
 - `user_id` in `query`
+- `limit` in `query`
 
 **Responses**: `200`
 
@@ -477,7 +596,7 @@ OpenAI-compatible chat completion
 
 A facade over the native chat turn: persona, history, memory retrieval, safety screening, citations and persistence are the same. The conversation named by metadata.conversation_id is the history source; earlier messages entries are accepted for client compatibility but are not replayed. `model` must resolve through LARES_OPENAI_MODELS or the `lares:<character_id>` form.
 
-**Responses**: `200`, `400`, `401`, `404`
+**Responses**: `200`, `400`, `401`, `404`, `422`
 
 ## GET /v1/admin/tenants
 
@@ -616,6 +735,52 @@ Writes one override and one `admin.flag.changed` audit event, then answers with 
 - `name` in `path` (required): A flag name from `GET /v1/admin/flags`.
 
 **Responses**: `200`, `400`, `403`, `404`
+
+## POST /v1/tools/memory/write
+
+Write a relic as an agent tool
+
+The extraction write pipeline behind an agent call. source_turn must resolve to a user turn of this character and evidence must be a well-formed span of that turn; kind, text and provenance are the only inputs, so status, importance and branch are chosen by the pipeline, never by the caller. The call is audited by argument hash.
+
+**Responses**: `200`, `400`, `403`
+
+## POST /v1/tools/approvals/{id}
+
+Resolve a memory-tool approval
+
+Admin only. approved replays the stored write through the extraction pipeline exactly once; the store transition is the claim, so a retry or a second admin answers not_written. denied writes nothing, and an expired approval is never replayed and reports not_written.
+
+**Parameters**
+
+- `id` in `path` (required)
+
+**Responses**: `200`, `400`, `403`, `404`
+
+## POST /v1/tools/memory/correct
+
+Correct a relic as an agent tool
+
+Writes a superseding relic that carries corrected_from and marks the old one superseded; the new relic inherits the original turn provenance. A missing id is rejected. Audited by argument hash.
+
+**Responses**: `200`, `400`, `403`
+
+## POST /v1/tools/memory/forget
+
+Forget a relic as an agent tool
+
+Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.
+
+**Responses**: `200`, `400`, `403`
+
+## GET /v1/worlds/{worldId}/facts
+
+One world's facts for the caller's tenant (operator read)
+
+**Parameters**
+
+- `worldId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
 
 ## POST /v1/scenes/{sceneId}/turns
 

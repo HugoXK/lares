@@ -41,4 +41,5 @@ class ExampleStdlibTests(unittest.TestCase):
                 failures.append("{}: {}".format(relative, extra))
         self.assertIn("examples/common/client.py", scanned)
         self.assertIn("examples/cli_companion/main.py", scanned)
+        self.assertIn("examples/telegram_bot/main.py", scanned)
         self.assertEqual(failures, [], "non-stdlib imports in examples")

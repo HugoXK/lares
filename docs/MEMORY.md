@@ -113,6 +113,50 @@ on the legacy path. `score()` and `retrieve()` keep the legacy arithmetic: that
 is what a replay of an older snapshot must reproduce.
 `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
 
+### 2.2 Rerank (P15a-2)
+
+`LARES_RERANK=lexical` adds a bounded second pass over the fused head. The
+reranker sees only the top `RERANK_TOP_N = 20` candidates, so the work is
+bounded by count as well as by `RERANK_TIMEOUT = 0.25s`. The shipped
+`LexicalReranker` is a deterministic, zero-cost cross-encoder stand-in: query
+term coverage, CJK bigram presence and an exact-phrase bonus. It is the local
+baseline the port was built against, not a model call.
+
+The contract is that a reranker can cost latency but never a result. A provider
+error, a deadline overrun, a wrong-length score list or a non-finite score all
+leave the fused order exactly as it was. Every candidate then carries a
+`rerank` receipt:
+
+`{"version": 1, "model": "lexical-overlap", "top_n": 20, "status": "reranked",
+"score": 1.5, "rank": 1, "cost_micros": 0}`
+
+`status` is `reranked`, `fallback` (with a `reason`), `outside_window` or
+`empty`; `cost_micros` is the whole batch's cost, repeated per candidate so a
+receipt is self-contained. Without `LARES_RERANK` the field is `null` and the
+fusion order is untouched, so a replay of an older snapshot still reproduces;
+an unknown value raises at startup instead of silently retrieving with the
+default quality.
+
+### 2.3 Diversity (P15a-3)
+
+`LARES_MMR_LAMBDA` opts into greedy maximal marginal relevance over the fused
+head (top 32). Relevance is the fused RRF score normalised to the head maximum;
+redundancy is the highest similarity to anything already picked — cosine when
+both relics have vectors, token Jaccard otherwise. Each pick maximises
+`lambda * relevance - (1 - lambda) * redundancy`. `lambda=1` is pure relevance
+and provably a no-op (the fused order survives); lower values trade relevance
+for coverage. The MMR pass runs after rerank, so the two compose and `k` and the
+`max_chars` budget still apply to the final order.
+
+On the fixture in `tests/test_memory_mmr.py` (three paraphrases of the same
+tram fact plus one gold relic), `lambda=0.7` moves the gold relic into the top
+three: recall@3 rises `0.0 -> 1.0`, nDCG@3 `0.4307 -> 0.6309`, and mean top-3
+token Jaccard falls `0.7000 -> 0.4611`. Every candidate carries an explainable
+`mmr` receipt — `version`, `lambda`, `top_n`, `relevance`, `redundancy`,
+`score`, `rank` — so a reviewer can see why a relic was or was not surfaced
+without replaying the greedy loop. The field is `null` when the switch is unset;
+an out-of-range or non-numeric value raises at startup.
+
 ## 3. Write pipeline
 
 1. A turn settles.
@@ -183,10 +227,13 @@ including stored embeddings — and keeps only the `dsar.erased` audit event.
 ## 5. Branches
 
 - Every conversation has a `branch_id`.
-- `fork(memories, from, to)` copies active relics with copy-on-write and a
-  `parent_id`.
-- `rollback(memories, branch, to_turn)` tombstones relics with
-  `source_turn > to_turn`.
+- `fork(memories, from, to, user_id=...)` copies one owner's active relics with
+  copy-on-write and a `parent_id`; `main` is shared, so the owner filter is what
+  keeps one person's text out of another person's child branch (ADR 0016).
+- `rollback(memories, branch, to_turn, user_id=..., source_ids=...)` tombstones
+  one owner's relics with `source_turn > to_turn`; when `source_ids` is given,
+  only relics read from those messages move, so a rollback of one conversation
+  does not reach the same person's other conversation.
 - The original branch is never mutated by a rollback on a child.
 
 This is a correctness requirement: regeneration and history edits are normal, and

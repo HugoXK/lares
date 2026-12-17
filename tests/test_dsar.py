@@ -88,6 +88,21 @@ class DsarTests(unittest.TestCase):
         self.assertEqual(len(payload["moderation"]), 1)
         self.assertEqual(len(payload["relationships"]), 1)
 
+    def test_export_returns_relationship_events_with_decoded_delta(self):
+        # #777: ``delta_json`` is the storage shape, so exporting it verbatim
+        # nests one JSON document inside another and the subject has to decode
+        # twice to read a single delta.
+        self.app.repo.apply_event(
+            self.character["id"], "u1", "promise_kept", {"trust": 0.2},
+            source_turn=3, conversation_id=self.conversation["id"],
+        )
+        status, payload = self._dispatch("GET", "/v1/dsar/u1/export")
+        self.assertEqual(status, 200)
+        event = payload["relationships"][0]["events"][-1]
+        self.assertEqual(event["delta"], {"trust": 0.2})
+        self.assertNotIn("delta_json", event)
+        self.assertEqual(event["conversation_id"], self.conversation["id"])
+
     def test_export_excludes_other_users(self):
         other_conversation = seed_activity(self.app, self.character, "u2")
         status, payload = self._dispatch("GET", "/v1/dsar/u1/export")

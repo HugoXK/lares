@@ -12,6 +12,7 @@ from collections import defaultdict
 from contextvars import ContextVar
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from .pii import redact as redact_pii
 from .promptguard import redact_canaries
 
 request_id_var: ContextVar[str] = ContextVar("lares_request_id", default="-")
@@ -21,21 +22,63 @@ def new_request_id() -> str:
     return "req_" + uuid.uuid4().hex[:16]
 
 
+def _safe_log_redact(value: str) -> str:
+    """Apply the log PII policy; never fall back to the raw value.
+
+    A redactor failure must not turn every log line that contains an unusual
+    string into a request failure, and it must not become the one path that
+    prints the unredacted value.
+    """
+
+    try:
+        return redact_pii(str(value), "logs")[0]
+    except Exception:
+        return "[redaction-failed]"
+
+
+def _redact_log_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _safe_log_redact(value)
+    if isinstance(value, Mapping):
+        return {
+            _safe_log_redact(str(key)): _redact_log_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_log_value(item) for item in value]
+    return value
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload: Dict[str, Any] = {
             "ts": round(time.time(), 6),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _safe_log_redact(record.getMessage()),
             "request_id": request_id_var.get("-"),
         }
         fields = getattr(record, "fields", None)
         if isinstance(fields, dict):
-            payload.update(fields)
+            payload.update(_redact_log_value(fields))
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = _safe_log_redact(
+                self.formatException(record.exc_info)
+            )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+class PlainFormatter(logging.Formatter):
+    """The non-JSON formatter, with the same redaction as the JSON one.
+
+    ``LARES_LOG_JSON=false`` is a documented operator toggle (OPERATIONS.md:26),
+    so the plain path is a supported surface, not a debug extra: it runs the
+    formatted line (message and exception text included) through the same
+    fail-closed redaction the JSON formatter uses.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _safe_log_redact(super().format(record))
 
 
 def configure_logging(level: str = "INFO", json_format: bool = True) -> None:
@@ -43,7 +86,7 @@ def configure_logging(level: str = "INFO", json_format: bool = True) -> None:
     handler.setFormatter(
         JsonFormatter()
         if json_format
-        else logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        else PlainFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
     )
     root = logging.getLogger()
     root.handlers[:] = [handler]
@@ -127,6 +170,10 @@ REQUEST_LATENCY_BUCKETS = (
 RETRIEVAL_LATENCY_BUCKETS = (
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 )
+# Time to first token, bounded where the two tier thresholds sit (1.5s standard,
+# 1.0s enterprise) so the p95 the SLO reads is an exact bucket and not an
+# interpolation across it (CR at c577ab62, F2).
+TTFT_BUCKETS = (0.1, 0.25, 0.5, 1.0, 1.5, 2.5, 5.0)
 AUDIT_LATENCY_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0)
 
 
