@@ -474,6 +474,7 @@ BULK_PREVIEW_DIFFS = 50
 BULK_CONFIRM_TTL = 300
 BULK_PATCH_FIELDS = ("text", "importance", "pinned")
 BULK_OPERATIONS = ("patch", "delete")
+PERSONA_BULK_MAX = 200
 
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
@@ -504,6 +505,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "characters", "{character_id}", "persona", "upgrade"),
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
@@ -730,6 +732,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "media"), "media:write"),
     ("GET", ("v1", "media", "*"), "media:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
+    ("POST", ("v1", "characters", "*", "persona", "upgrade"), "chat:write"),
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
@@ -4070,6 +4073,156 @@ class App:
             "decision_id": decision_id,
             "changed": True,
         }
+
+    def bulk_upgrade_character_persona(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Preview or apply a bulk persona upgrade for a character (#28).
+
+        A preview signs the affected conversation ids and their current pins;
+        apply re-checks every pin atomically and rolls the whole batch back if
+        any conversation moved. Nothing is written by a preview.
+        """
+        character = self._require_character(character_id)
+        tenant = current_tenant()
+        if payload.get("token") is None:
+            target_id = require_str(payload, "persona_version_id", max_length=128)
+            try:
+                target = self.repo.get_persona_version(target_id)
+            except PersonaVersionNotFound:
+                raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+            if target["character_id"] != character["id"]:
+                raise ApiError(404, "persona_version_not_found", "persona version not found")
+            affected = sorted(
+                (item for item in self.repo.list_conversations(character_id, tenant_id=tenant)
+                 if item.get("persona_version_id") != target_id),
+                key=lambda item: item["id"],
+            )
+            if len(affected) > PERSONA_BULK_MAX:
+                raise ApiError(
+                    422, "too_many_conversations",
+                    "bulk persona upgrade supports at most {} conversations".format(PERSONA_BULK_MAX),
+                )
+            by_current: Dict[str, int] = {}
+            for item in affected:
+                key = str(item.get("persona_version_id") or "unpinned")
+                by_current[key] = by_current.get(key, 0) + 1
+            claims = {
+                "op": "persona_bulk_upgrade",
+                "character_id": character_id,
+                "to": target_id,
+                "pins": [[item["id"], item.get("persona_version_id")] for item in affected],
+                "tid": tenant,
+                "sub": str(current_principal().get("sub") or ""),
+            }
+            token, expires_at = sign_control(
+                claims, self._bulk_secret(), ttl=BULK_CONFIRM_TTL, now=self.now()
+            )
+            return {
+                "dry_run": True,
+                "character_id": character_id,
+                "persona_version_id": target_id,
+                "semver": target["semver"],
+                "matched": len(affected),
+                "by_current_version": by_current,
+                "samples": [
+                    {"id": item["id"],
+                     "persona_version_id": item.get("persona_version_id"),
+                     "user_id": item.get("user_id")}
+                    for item in affected[:BULK_PREVIEW_SAMPLES]
+                ],
+                "token": token,
+                "expires_at": expires_at,
+            }
+        token = require_str(payload, "token", max_length=500000)
+        try:
+            claims = verify_control(token, self._bulk_secret(), now=self.now())
+        except ControlTokenExpired as error:
+            raise ApiError(410, "preview_expired", str(error))
+        except Exception as error:
+            raise ApiError(403, "invalid_token", str(error))
+        if claims.get("op") != "persona_bulk_upgrade":
+            raise ApiError(403, "invalid_token", "token was minted for another operation")
+        if claims.get("character_id") != character_id:
+            raise ApiError(403, "invalid_token", "token was minted for another character")
+        if claims.get("tid") != tenant:
+            raise ApiError(403, "invalid_token", "token was minted for another tenant")
+        if str(claims.get("sub") or "") != str(current_principal().get("sub") or ""):
+            raise ApiError(403, "invalid_token", "token was minted for another principal")
+        target_id = str(claims.get("to") or "")
+        try:
+            target = self.repo.get_persona_version(target_id)
+        except PersonaVersionNotFound:
+            raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+        if target["character_id"] != character_id:
+            raise ApiError(404, "persona_version_not_found", "persona version not found")
+        raw_pins = claims.get("pins")
+        if not isinstance(raw_pins, list) or len(raw_pins) > PERSONA_BULK_MAX:
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        expected: Dict[str, Optional[str]] = {}
+        for item in raw_pins:
+            if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            pin = item[1]
+            if pin is not None and not isinstance(pin, str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            expected[item[0]] = pin
+        if len(expected) != len(raw_pins):
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        if expected and not self.repo.bulk_upgrade_conversation_persona(
+            character_id, tenant_id=tenant, expected=expected, target=target_id
+        ):
+            stale = []
+            for conversation_id, pin in expected.items():
+                row = self.repo.get_conversation(conversation_id, tenant_id=tenant)
+                if (row is None or row.get("character_id") != character_id
+                        or row.get("persona_version_id") != pin):
+                    stale.append(conversation_id)
+            stale.sort()
+            raise ApiError(
+                409, "preview_stale",
+                "the preview is stale for: " + ", ".join(stale),
+                extra={"ids": stale},
+            )
+        result: Dict[str, Any] = {
+            "dry_run": False,
+            "character_id": character_id,
+            "persona_version_id": target_id,
+            "semver": target["semver"],
+            "spec_hash": target["spec_hash"],
+            "rules_hash": target["rules_hash"],
+            "changed": len(expected),
+            "conversation_ids": sorted(expected),
+            "decision_id": None,
+        }
+        if not expected:
+            return result
+        actor = str(current_principal().get("sub") or "operator")
+        decision = DecisionRecord.build(
+            tenant_id=tenant, actor=actor, action="persona_bulk_upgrade",
+            subject=character_id,
+            inputs={"character_id": character_id,
+                    "conversation_ids": sorted(expected),
+                    "to_persona_version_id": target_id,
+                    "from_persona_version_ids": sorted({
+                        str(pin) for pin in expected.values() if pin is not None
+                    })},
+            policy_version=self.policy_version, model_version=self.model_version,
+            scores={"conversations": len(expected)}, outcome="upgraded",
+            trace_id=current_trace_id() or new_request_id(), created_at=self.now())
+        decision_id = record_decision(self.repo, decision) or decision.decision_id
+        for conversation_id in sorted(expected):
+            self._append_event(
+                "conversation.persona.upgraded",
+                {"actor": actor, "tenant_id": tenant, "decision_id": decision_id,
+                 "target": conversation_id, "character_id": character_id,
+                 "before": expected[conversation_id], "after": target_id,
+                 "semver": target["semver"], "spec_hash": target["spec_hash"],
+                 "rules_hash": target["rules_hash"], "bulk": True},
+                session_id=conversation_id,
+            )
+        result["decision_id"] = decision_id
+        return result
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         self._require_conversation(conversation_id)
@@ -11715,6 +11868,14 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
                 return 200, self.get_character(parts[2])
+
+            if (
+                method == "POST"
+                and len(parts) == 5
+                and parts[:2] == ["v1", "characters"]
+                and parts[3:] == ["persona", "upgrade"]
+            ):
+                return 200, self.bulk_upgrade_character_persona(parts[2], body)
 
             if (
                 method == "POST"

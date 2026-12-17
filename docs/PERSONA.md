@@ -207,7 +207,10 @@ regenerate compile that spec and record `persona_version_id`, `spec_hash` and
 `rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
 the pin explicitly (optional `expected_persona_version_id` compare-and-set),
 emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
-current version as a no-op.
+current version as a no-op. `POST /v1/characters/:id/persona/upgrade` previews
+a bulk switch over every mismatched pin with a signed token; apply re-checks
+all pins atomically (409 `preview_stale`, no partial writes) and audits
+`decision.recorded` plus one `conversation.persona.upgraded` per conversation.
 
 ## 9. Relationship posture
 
