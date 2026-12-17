@@ -909,6 +909,8 @@ BASELINE_REPLIES = 5
 DRIFT_ALPHA = 0.4
 DRIFT_THRESHOLD = 2.0
 DRIFT_CLEAR_RATIO = 0.5
+DRIFT_MIN_THRESHOLD = 0.1
+DRIFT_MAX_THRESHOLD = 20.0
 DRIFT_MIN_STD = 0.05
 
 _WORD_RE = re.compile(r"[a-z0-9']+")
@@ -1118,3 +1120,26 @@ def record_drift_reply(card: Dict[str, Any], reply: str) -> bool:
         return False
     card["persona_drift"] = tracker.to_dict()
     return True
+
+
+def set_drift_threshold(card: Dict[str, Any], threshold: Any) -> float:
+    """Persist a bounded per-character alarm threshold without touching state.
+
+    The baseline, EWMA, samples and alarm latch stay byte-identical so changing
+    the threshold does not rewrite drift history. Returns the stored value.
+    """
+
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ValueError("drift_threshold must be a number")
+    value = float(threshold)
+    if not math.isfinite(value) or not (
+        DRIFT_MIN_THRESHOLD <= value <= DRIFT_MAX_THRESHOLD
+    ):
+        raise ValueError(
+            "drift_threshold must be between "
+            f"{DRIFT_MIN_THRESHOLD} and {DRIFT_MAX_THRESHOLD}"
+        )
+    tracker = load_drift(card)
+    tracker.threshold = value
+    card["persona_drift"] = tracker.to_dict()
+    return value
