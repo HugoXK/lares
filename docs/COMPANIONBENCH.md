@@ -536,7 +536,7 @@ stays adversarial-only and is refused here.
 events and preferences and packs it into sessions of turns; every memory names
 the session and turn that produced it, no model is called (`"model": "none"`),
 and the same seed reproduces the report byte for byte. Two categories are
-scored:
+scored on that world, and two more on a supersession corpus of their own:
 
 - `single_hop` — the answer follows from one recorded turn; `recall@5` is the
   fraction whose gold memory is among the five retrieved (38 cases, floor
@@ -544,6 +544,26 @@ scored:
 - `abstention` — the asked subject/attribute pair is not recorded; the reader
   must stay silent, i.e. return no memory carrying that exact key and no memory
   scoring at or above `ABSTAIN_SCORE_FLOOR = 0.56` (20 cases, floor `0.9`).
+- `preference_flip` — the person changes their mind on a later turn of the same
+  session (4 cases, floor `DEFAULT_MIN_SUPERSESSION = 0.75`).
+- `contradiction` — a later session asserts a different value for the same key
+  (4 cases, same floor).
+
+The two supersession categories score `build_supersession_world(seed)`, not the
+pinned world: superseding a claim inside it would move the gold memory of a
+pinned single-hop case. Each pair builds the stale row through the store's own
+`Memory.close_window()`, so it carries a real closed window and a
+`superseded_by` pointer instead of a flag the fixture invented. A case passes
+only when the current claim is retrieved **and** the stale one never reached
+the candidate payload — a superseded row ranked below the current one has
+already been read as true once. `categories.<name>` therefore publishes
+`recall_at_5`, `accuracy`, a `stale_revived` count and `ci`; the human report
+ends with `flip 1.000 (n=4) / contradiction 1.000 (n=4), 8 checks, 0 stale
+revived`. The suite's `passed` covers all four categories, so `lares bench
+--suite memory` and `lares bench` (all) exit non-zero when a supersession
+category misses its floor. The release gate is deliberately unchanged: it still
+scores the pinned 58-case flat list, because the pinned baseline records that
+score and adding cases to it is an owner decision (`benchmarks/README.md`).
 
 Each category also publishes a **Wilson 95% interval** beside its point
 estimate: `categories.<name>.ci` is `{low, high, level, method}` and the human
@@ -570,13 +590,14 @@ trap's `near` memory id exists rather than trusting the score.
 Every case in `--json` carries a stable `id`, so a failing row can be cited
 rather than quoted: `single-hop-<subject-slug>-<attribute-slug>` for the
 single-hop cases, derived from the fact key and therefore independent of the
-order questions are built in, and the existing `abstain-…` / `trap-…` ids for
-the abstention cases (58 unique ids across the two categories).
+order questions are built in, the existing `abstain-…` / `trap-…` ids for
+the abstention cases, and `preference-flip-…` / `contradiction-…` for the
+supersession ones (66 unique ids across the four categories).
 
 `--seed <n>` chooses the world and the report states it back
 (`Memory suite (…, seed 7)`), so a reader can re-run exactly what was
 measured; the same seed reproduces the same bytes. `--holdout <fraction>`
-together with `--seed` withholds that fraction of the 58 id-bearing cases
+together with `--seed` withholds that fraction of the 66 id-bearing cases
 through `lares/holdout.partition()` on the case ids (algorithm
 `sha256(seed:case_id)[:8]/0xFFFFFFFF`), scores only the kept cases, and adds a
 `holdout` block to `--json` — `seed`, `fraction`, `algorithm`, `scored`,
