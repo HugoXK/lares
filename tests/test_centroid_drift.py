@@ -135,6 +135,23 @@ class ApprovedCentroidTests(unittest.TestCase):
             centroid.distance_vector([0, 0], dimension=2)
         with self.assertRaises(CentroidError):
             centroid.distance_vector([1, 0], dimension=3)
+        with self.assertRaises(CentroidError):
+            centroid.distance_vector([1, 0, 0], dimension=2)
+
+    def test_anonymous_embedders_are_identified_by_class(self):
+        class First:
+            def embed(self, texts):
+                return [[1.0, 0.0] for _ in texts]
+
+        class Second:
+            def embed(self, texts):
+                return [[1.0, 0.0] for _ in texts]
+
+        centroid = ApprovedReplyCentroid.build(
+            "chr_a", ["a"], First(), min_samples=1)
+        self.assertEqual(centroid.model, "First")
+        with self.assertRaises(CentroidError):
+            centroid.distance("a", Second())
 
     def test_serialization_rejects_tampered_payloads(self):
         centroid = ApprovedReplyCentroid.build(
@@ -145,6 +162,7 @@ class ApprovedCentroidTests(unittest.TestCase):
             "not a mapping", {**payload, "version": "v0"},
             {**payload, "dimension": True}, {**payload, "dimension": 3},
             {**payload, "centroid": [1, 0, 0]}, {**payload, "centroid": [0, 0]},
+            {**payload, "centroid": [3, 0]},
             {**payload, "centroid": [1, math.nan]}, {**payload, "sample_count": 0},
             {**payload, "threshold": 5}, {**payload, "character_id": ""},
             {**payload, "model": ""},
@@ -157,6 +175,8 @@ class ApprovedCentroidTests(unittest.TestCase):
             dict(character_id="c", model="m", dimension=3, centroid=(1.0, 0.0), sample_count=1),
             dict(character_id="c", model="m", dimension=2, centroid=(1.0, 0.0),
                  sample_count=1, threshold=9.0),
+            dict(character_id="c", model="m", dimension=2, centroid=(3.0, 0.0),
+                 sample_count=1),
         )
         for kwargs in direct_bad:
             with self.assertRaises(CentroidError):

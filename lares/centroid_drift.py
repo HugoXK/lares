@@ -29,7 +29,7 @@ def _model_name(embedder: Any) -> str:
         value = getattr(embedder, attribute, None)
         if value is not None and str(value).strip():
             return str(value).strip()
-    return "unknown"
+    return type(embedder).__name__
 
 
 def _vector(raw: Any, *, path: str) -> List[float]:
@@ -102,15 +102,21 @@ class ApprovedReplyCentroid:
             raise CentroidError("character_id must be a non-empty string")
         if not isinstance(self.model, str) or not self.model.strip():
             raise CentroidError("model must be a non-empty string")
+        if isinstance(self.dimension, bool) or not isinstance(self.dimension, int) or self.dimension < 1:
+            raise CentroidError("dimension must be a positive integer")
         vector = _vector(self.centroid, path="centroid")
         if self.dimension != len(vector):
             raise CentroidError("centroid length does not match dimension")
         _normalise(vector)
+        if not math.isclose(math.sqrt(sum(value * value for value in vector)), 1.0,
+                            rel_tol=1e-9, abs_tol=1e-9):
+            raise CentroidError("centroid must be a unit vector")
         if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int) or self.sample_count < 1:
             raise CentroidError("sample_count must be a positive integer")
         _threshold(self.threshold)
         object.__setattr__(self, "character_id", self.character_id.strip())
         object.__setattr__(self, "model", self.model.strip())
+        object.__setattr__(self, "centroid", tuple(vector))
 
     @classmethod
     def build(cls, character_id: str, texts: Iterable[str], embedder: Any, *,
@@ -177,11 +183,18 @@ class ApprovedReplyCentroid:
                                   embedder, min_samples=min_samples, threshold=threshold)
 
     def distance_vector(self, vector: Any, *, dimension: int) -> float:
+        if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension < 1:
+            raise CentroidError("dimension must be a positive integer")
+        values = _vector(vector, path="reply embedding")
+        if len(values) != dimension:
+            raise CentroidError(
+                f"reply embedding has length {len(values)} but dimension {dimension}"
+            )
         if dimension != self.dimension:
             raise CentroidError(
                 f"embedding dimension {dimension} does not match centroid dimension {self.dimension}"
             )
-        unit = _normalise(_vector(vector, path="reply embedding"))
+        unit = _normalise(values)
         return round(max(0.0, min(2.0, 1.0 - cosine(self.centroid, unit))), 6)
 
     def distance(self, reply: str, embedder: Any) -> float:
