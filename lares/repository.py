@@ -72,6 +72,7 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .relationship_policy import plan_transition
 from .runtime import LarState
 from .store import _is_unique_violation
 from .tracing import merge_trace_records
@@ -1645,6 +1646,41 @@ class _RelationshipStore:
             )
         return copy.deepcopy(state)
 
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Plan and apply one transition under the same relationship lock."""
+        turn = int(source_turn)
+        stamp = time.time() if now is None else float(now)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id})
+            transition = plan_transition(
+                event_type, state,
+                self.list_relationship_events(character_id, user_id),
+                now=stamp, source_turn=turn, conversation_id=conversation_id,
+            )
+            if not transition.applied:
+                return transition, copy.deepcopy(state)
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(transition.delta.get(dimension) or 0.0)
+                )
+            state["updated_at"] = stamp
+            self.save_relationship(state)
+            self._insert_relationship_event({
+                "id": "rev_" + uuid.uuid4().hex[:16],
+                "character_id": character_id, "user_id": user_id,
+                "type": event_type,
+                "delta_json": json.dumps(transition.delta, sort_keys=True, separators=(",", ":")),
+                "source_turn": turn, "conversation_id": conversation_id,
+                "created_at": stamp,
+            })
+        return transition, copy.deepcopy(state)
+
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]:
@@ -2322,6 +2358,49 @@ def style_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float
     return round(1.0 / (1.0 + distance), 4)
 
 
+def score_style(reply: str, target: Any) -> Dict[str, Any]:
+    """Score one reply against a target style (P24b, #27).
+
+    ``target`` is either the text to compare against or a style vector already
+    computed by :func:`compute_style_vector`. ``similarity`` uses the same
+    ``1 / (1 + distance)`` as exemplar ranking; ``mismatches`` lists at most
+    three features with a non-zero scaled distance, so an operator can see
+    what to fix without reading all six scalars. Deterministic for one pair.
+    """
+
+    reply_style = compute_style_vector(reply)
+    target_style = (
+        dict(target)
+        if isinstance(target, Mapping)
+        else compute_style_vector(str(target or ""))
+    )
+    left = _style_numbers(reply_style)
+    right = _style_numbers(target_style)
+    mismatches = []
+    for index, key in enumerate(_STYLE_SCALARS):
+        scale = _STYLE_SCALES.get(key, 1.0)
+        distance = abs(right[index] - left[index])
+        if distance:
+            mismatches.append(
+                {
+                    "feature": key,
+                    "reply": round(left[index] * scale, 6),
+                    "target": round(right[index] * scale, 6),
+                    "delta": round(
+                        (right[index] - left[index]) * scale, 6
+                    ),
+                    "distance": round(distance, 6),
+                }
+            )
+    mismatches.sort(key=lambda item: (-item["distance"], item["feature"]))
+    return {
+        "similarity": style_similarity(reply_style, target_style),
+        "mismatches": mismatches[:3],
+        "reply_style": reply_style,
+        "target_style": target_style,
+    }
+
+
 def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
     """Average the six scalars and return them in vector units.
 
@@ -2528,6 +2607,14 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
 
     def save_conversation(self, conversation: Dict[str, Any]) -> None: ...
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool: ...
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool: ...
+
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
@@ -2815,6 +2902,11 @@ class Repository(Protocol):
         delta: Dict[str, Any], source_turn: int,
         conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]: ...
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]: ...
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...
@@ -3473,7 +3565,50 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         value = copy.deepcopy(conversation)
         value.setdefault("tenant_id", "default")
         value["persona_version_id"] = self._resolve_conversation_pin(value)
-        self.conversations[value["id"]] = value
+        with self._list_lock:
+            self.conversations[value["id"]] = value
+
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        """Persist only the turn counter, preserving any concurrent pin write.
+
+        A legacy row whose pin is still ``NULL`` is pinned to the character's
+        latest version in the same locked step; an explicit upgrade can never
+        be overwritten by a stale conversation snapshot.
+        """
+
+        with self._list_lock:
+            row = self.conversations.get(str(conversation_id))
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            updated = copy.deepcopy(row)
+            updated["turn"] = int(turn)
+            if updated.get("persona_version_id") is None:
+                versions = self.list_persona_versions(row["character_id"])
+                if versions:
+                    updated["persona_version_id"] = versions[-1]["id"]
+            self.conversations[str(conversation_id)] = updated
+            return True
+
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool:
+        with self._list_lock:
+            row = self.conversations.get(conversation_id)
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            if row.get("persona_version_id") != expected:
+                return False
+            updated = copy.deepcopy(row)
+            updated["persona_version_id"] = target
+            self.conversations[conversation_id] = updated
+            return True
 
     def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
         return copy.deepcopy(self.persona_versions.get(version_id))
@@ -6668,19 +6803,23 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         block raises. The event list joined the journal with P01b-2b: a traced
         turn writes its audit row and outbox pointer in one transaction, and an
         adapter cannot claim that pair is atomic while only half of it rolls
-        back. Other InMemoryRepository writes (characters, conversations,
-        memories, ...) are still outside this journal.
+        back. Relationship rows and transition events share the journal too;
+        other InMemoryRepository writes remain outside it.
         """
 
         with self._outbox_lock:
             events = copy.deepcopy(self.events)
             outbox = copy.deepcopy(self.outbox)
             offsets = copy.deepcopy(self.outbox_consumers)
+            relationships = copy.deepcopy(self.relationships)
+            relationship_events = copy.deepcopy(self.relationship_events)
             try:
                 yield self
             except BaseException:
                 self.events = events
                 self.outbox, self.outbox_consumers = outbox, offsets
+                self.relationships, self.relationship_events = (
+                    relationships, relationship_events)
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -7339,6 +7478,27 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 pin,
             ),
         )
+
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET turn = ?, "
+            "persona_version_id = CASE WHEN persona_version_id IS NULL THEN ("
+            "SELECT id FROM persona_versions "
+            "WHERE character_id = conversations.character_id "
+            "ORDER BY created_at DESC, id DESC LIMIT 1) "
+            "ELSE persona_version_id END "
+            "WHERE id = ? AND tenant_id = ?",
+            (int(turn), conversation_id, str(tenant_id or "default")),
+        ) > 0
+
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET persona_version_id = ? "
+            "WHERE id = ? AND tenant_id = ? AND persona_version_id IS ?",
+            (target, conversation_id, str(tenant_id or "default"), expected),
+        ) > 0
 
     @staticmethod
     def _conversation_from_row(row: sqlite3.Row) -> Dict[str, Any]:

@@ -305,6 +305,10 @@ def _record_prompt(
         "budget_tokens", int(allocation.budget) if allocation is not None else None
     )
     knobs.setdefault("max_history_chars", int(max_history_chars))
+    if spec.relationship_state:
+        # #29: family posture is rendered into the prompt, so the replay
+        # record carries the exact instruction that shaped it.
+        knobs.setdefault("relationship_state", str(spec.relationship_state))
     if collector is None:
         return messages
     attributes: Dict[str, Any] = {

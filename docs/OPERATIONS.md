@@ -1667,6 +1667,22 @@ lares audit turn conv_abc:3
 lares audit turn conv_abc:3 --tenant acme --json
 ```
 
+### Persona
+
+`lares audit persona --turn <id> [--tenant T] [--json]` explains the canon
+gate for one turn from its stored trace: the rules evaluated, the rules hash,
+each candidate's outcome, violations and severities, regeneration attempts,
+and whether a greeting fallback was used. Only rule ids, hashes and counts are
+printed; reply text never appears. Traces predating `canon.evaluate` spans are
+marked `[legacy trace: violated rules only]` rather than claiming full rule
+coverage. `--tenant` defaults to `LARES_TENANT_ID` then `default`; a missing
+turn and another tenant's turn both exit `2` with the same message.
+
+```bash
+lares audit persona --turn conv_abc:3
+lares audit persona --turn conv_abc:3 --tenant acme --json
+```
+
 ### Cache
 
 `lares audit cache [--tenant T] [--json]` prints the embedding and retrieval
@@ -1716,6 +1732,31 @@ rows (5000) and the footer reports how many were scanned, so a capped scan is
 visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
+
+### Persona version operations
+
+`lares persona diff --from <version> --to <version> [--json]` prints the
+field-level changes between two immutable `persona_versions` rows.
+`lares persona rollback --character <id> --to <version> [--actor ACTOR]
+[--notes TEXT] [--tenant TENANT] [--json]` copies the target spec into a new
+append-only row (`notes=rollback:<source>`) and records a `persona_rollback`
+decision retrievable with `lares audit decisions --action persona_rollback`.
+`--tenant` (or `LARES_TENANT_ID`) pins the character lookup to that tenant and
+refuses a character outside it with `character_not_found`; without either the
+character's own tenant is used and recorded on the decision. Rollback never
+rewrites history; ongoing conversations keep their pins until explicitly
+upgraded.
+
+### Voice profile and exemplars
+
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven-feature vector over consented exemplars (card voice fields
+when empty) and, with `--reply`, the `score_style` similarity and top
+mismatches. `lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
+exit `2` `character_not_found` otherwise, escape control characters, and read
+only.
 
 ## Evidence bundles
 
@@ -2127,6 +2168,21 @@ lares bench --suite controls
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
 
+### Relationship audit
+
+`lares audit relationship --character <id> [--user keeper] [--tenant <id>]`
+renders the event log with each decoded delta and cumulative state after it (a
+replayed state curve from neutral, clamped to `[0, 1]` like `apply_event`),
+plus stored state and deterministic decay at `--now` / `--half-life`. `--limit`
+keeps newest rows (default 200, 0–5000) and reports `truncated`; `--json`
+returns the same structure. `--tenant` (or `LARES_TENANT_ID`) pins the lookup
+and refuses other tenants with `character_not_found`; the audit is read-only.
+
+```sh
+lares audit relationship --character chr_aurelia --user keeper --now 1700000000
+lares audit relationship --character chr_aurelia --limit 20 --json
+```
+
 A rule is enforced against the subject that wrote it, so a rule whose subject no
 longer stores anything is inert: stored, listed, and unable to match. The listing
 says so. `GET /v1/memories/do-not-remember` returns `subject_present` per rule -
@@ -2490,6 +2546,8 @@ answers `409 media_not_ready` for anything that is not `approved`.
   old chain out of view; `--limit N` (default 1000) bounds that read per type,
   and a full page is reported (`truncated   yes`, `"truncated": true`) rather
   than silently showing a shorter trail.
+- Run the refusal drill with `python3 -m lares bench --suite media`; a clean run
+  ends `14/14 cases, 0 unapproved read(s) served, positive control served`.
 
 ## Outbound webhooks
 

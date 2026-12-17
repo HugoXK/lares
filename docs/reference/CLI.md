@@ -454,6 +454,13 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`: tenant whose turn to read (default: default)
 - `--json`
 
+## lares audit persona
+
+- `-h, --help`: show this help message and exit
+- `--turn`: turn id (<conversation>:<turn>)
+- `--tenant`: tenant whose turn to read (default: LARES_TENANT_ID or default)
+- `--json`
+
 ## lares audit cache
 
 - `-h, --help`: show this help message and exit
@@ -482,6 +489,17 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `-h, --help`: show this help message and exit
 - `--user`
 - `--limit`
+- `--json`
+
+## lares audit relationship
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--tenant`: verify the character belongs to this tenant (default: any)
+- `--limit`: event rows to show from the newest end (0-5000, default: 200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--half-life`: decay half-life in seconds (default: 604800)
 - `--json`
 
 ## lares audit media
@@ -627,6 +645,28 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares voice
+
+- `-h, --help`: show this help message and exit
+
+## lares voice profile
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--reply`: also score this reply against the character's profile
+- `--tenant`
+- `--json`
+
+## lares voice exemplars
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--scene`
+- `--k`
+- `--token-budget`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit
@@ -649,6 +689,27 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `-h, --help`: show this help message and exit
 - `path`
 - `--out`
+- `--json`
+
+## lares persona
+
+- `-h, --help`: show this help message and exit
+
+## lares persona diff
+
+- `-h, --help`: show this help message and exit
+- `--from`: older persona version id
+- `--to`: newer persona version id
+- `--json`
+
+## lares persona rollback
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--to`
+- `--actor`
+- `--notes`
+- `--tenant`
 - `--json`
 
 ## lares crypto
