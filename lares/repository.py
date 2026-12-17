@@ -2564,6 +2564,24 @@ def _normalise_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _normalise_scene_member(
+    scene_id: str, character_id: str, role: str, now: Optional[float]
+) -> Dict[str, Any]:
+    """Validate one membership and return the adapter-neutral stored shape."""
+
+    for name, value in (("scene_id", scene_id), ("character_id", character_id)):
+        if not isinstance(value, str) or not value.strip():
+            raise BadRequest(f"{name} must be a non-empty string")
+    if not isinstance(role, str) or not role.strip():
+        raise BadRequest("role must be a non-empty string")
+    return {
+        "scene_id": scene_id,
+        "character_id": character_id,
+        "role": role,
+        "joined_at": time.time() if now is None else float(now),
+    }
+
+
 def _scene_from_row(row: Any) -> Dict[str, Any]:
     """A SQL row back into the shape ``save_scene`` accepted."""
 
@@ -3066,6 +3084,36 @@ class Repository(Protocol):
         tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Scenes oldest first, optionally by conversation and tenant."""
+
+    def join_scene(
+        self,
+        scene_id: str,
+        character_id: str,
+        role: str = "cast",
+        now: Optional[float] = None,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add or re-role one cast member; the scene and character must exist.
+
+        A supplied tenant scopes both lookups: a foreign scene or character
+        reads as missing and is refused before any write. Replaying a join
+        keeps the original ``joined_at`` (and therefore cast order) and only
+        updates the role.
+        """
+
+    def list_scene_members(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Cast members oldest first; a foreign tenant reads none."""
+
+    def remove_scene_member(
+        self, scene_id: str, character_id: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        """Drop one cast member; ``True`` when a row was removed.
+
+        A foreign tenant cannot remove a member and reads ``False``.
+        """
 
     def create_conversation(
         self, payload: Dict[str, Any]
@@ -3902,6 +3950,7 @@ class InMemoryRepository(
         self.characters: Dict[str, Dict[str, Any]] = {}
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.scenes: Dict[str, Dict[str, Any]] = {}
+        self.scene_members: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.persona_versions: Dict[str, Dict[str, Any]] = {}
         self.persona_experiments: Dict[str, Dict[str, Any]] = {}
         self.persona_exposures: Dict[str, Dict[str, Any]] = {}
@@ -4249,6 +4298,48 @@ class InMemoryRepository(
             ]
         values.sort(key=lambda value: (value["created_at"], value["id"]))
         return values
+
+    def join_scene(
+        self,
+        scene_id: str,
+        character_id: str,
+        role: str = "cast",
+        now: Optional[float] = None,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
+            raise BadRequest("scene does not exist")
+        if self.get_character(character_id, tenant_id=tenant_id) is None:
+            raise BadRequest("scene character does not exist")
+        row = _normalise_scene_member(scene_id, character_id, role, now)
+        existing = self.scene_members.get((scene_id, character_id))
+        if existing is not None:
+            # Replaying a join is idempotent: keep the first ``joined_at`` so
+            # the cast order does not move, and update only the role.
+            row["joined_at"] = existing["joined_at"]
+        self.scene_members[(scene_id, character_id)] = row
+        return copy.deepcopy(row)
+
+    def list_scene_members(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
+            return []
+        rows = [
+            dict(row)
+            for row in self.scene_members.values()
+            if row["scene_id"] == scene_id
+        ]
+        rows.sort(key=lambda row: (row["joined_at"], row["character_id"]))
+        return rows
+
+    def remove_scene_member(
+        self, scene_id: str, character_id: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
+            return False
+        return self.scene_members.pop((scene_id, character_id), None) is not None
 
     def append_message(self, message: Dict[str, Any]) -> None:
         self.messages.setdefault(message["conversation_id"], []).append(
@@ -6836,13 +6927,19 @@ class InMemoryRepository(
             for conversation_id, conversation in self.conversations.copy().items()
             if conversation.get("user_id") == user_id
         ]
-        # P30a (#33): a scene belongs to its conversation, so it is selected
-        # through the conversation ids the erase is about to remove.
+        # P30a (#33): a scene belongs to its conversation and a membership to
+        # its scene, so both are selected through the conversation ids.
         scene_ids = [
             scene_id
             for scene_id, scene in self.scenes.copy().items()
             if scene["conversation_id"] in conversation_ids
         ]
+        member_keys = [
+            key for key in self.scene_members.copy() if key[0] in set(scene_ids)
+        ]
+        for key in member_keys:
+            del self.scene_members[key]
+        erased["scene_members"] = len(member_keys)
         for scene_id in scene_ids:
             del self.scenes[scene_id]
         erased["scenes"] = len(scene_ids)
@@ -8241,6 +8338,70 @@ class SqliteRepository(
             params,
         )
         return [_scene_from_row(row) for row in rows]
+
+    def join_scene(
+        self,
+        scene_id: str,
+        character_id: str,
+        role: str = "cast",
+        now: Optional[float] = None,
+        *,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
+            raise BadRequest("scene does not exist")
+        if self.get_character(character_id, tenant_id=tenant_id) is None:
+            raise BadRequest("scene character does not exist")
+        row = _normalise_scene_member(scene_id, character_id, role, now)
+        # Replaying a join keeps the original ``joined_at`` and only updates
+        # the role, so the existing cast order never moves. The conflict
+        # branch deliberately leaves ``joined_at`` alone.
+        self._execute(
+            "INSERT INTO scene_members (scene_id, character_id, role, joined_at) "
+            "VALUES (?,?,?,?) ON CONFLICT (scene_id, character_id) DO UPDATE SET "
+            "role = excluded.role",
+            (row["scene_id"], row["character_id"], row["role"], row["joined_at"]),
+        )
+        stored = self._fetchone(
+            "SELECT * FROM scene_members WHERE scene_id = ? AND character_id = ?",
+            (row["scene_id"], row["character_id"]),
+        )
+        return dict(stored) if stored is not None else row
+
+    def list_scene_members(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if tenant_id is None:
+            rows = self._fetchall(
+                "SELECT * FROM scene_members WHERE scene_id = ? "
+                "ORDER BY joined_at, character_id",
+                (scene_id,),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT m.* FROM scene_members m JOIN scenes s "
+                "ON s.id = m.scene_id JOIN conversations c "
+                "ON c.id = s.conversation_id "
+                "WHERE m.scene_id = ? AND c.tenant_id = ? "
+                "ORDER BY m.joined_at, m.character_id",
+                (scene_id, tenant_id),
+            )
+        return [dict(row) for row in rows]
+
+    def remove_scene_member(
+        self, scene_id: str, character_id: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        if tenant_id is not None and self.get_scene(
+            scene_id, tenant_id=tenant_id
+        ) is None:
+            return False
+        return bool(
+            self._execute_count(
+                "DELETE FROM scene_members WHERE scene_id = ? AND character_id = ?",
+                (scene_id, character_id),
+            )
+        )
+
     # ------------------------------------------------------- persona versions
     @staticmethod
     def _persona_version_from_row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -12636,6 +12797,13 @@ class SqliteRepository(
                 "DELETE FROM stream_frames WHERE EXISTS ("
                 "SELECT 1 FROM conversations c WHERE c.user_id = ? AND "
                 "substr(stream_frames.turn_id, 1, length(c.id) + 1) = c.id || ':')",
+                (user_id,),
+            ),
+            (
+                "scene_members",
+                "DELETE FROM scene_members WHERE scene_id IN "
+                "(SELECT id FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?))",
                 (user_id,),
             ),
             (
