@@ -2255,23 +2255,28 @@ def _audit_pii(args: argparse.Namespace) -> int:
     try:
         since = parse_window(getattr(args, "since", None))
         if args.surface == "logs":
+            if args.limit is not None:
+                raise BadRequest("--limit is only valid with --surface traces")
             if args.input and args.input != "-":
                 with open(args.input, "r", encoding="utf-8") as handle:
                     report = scan_lines(handle, since=since)
             else:
                 report = scan_lines(sys.stdin, since=since)
         elif args.surface == "traces":
+            if args.input is not None:
+                raise BadRequest("--input is only valid with --surface logs")
+            limit = 1000 if args.limit is None else int(args.limit)
+            if limit < 0:
+                raise BadRequest("--limit must be >= 0")
             from .config import Config
             from .factory import build_repository
 
             repository = build_repository(Config.from_env())
             try:
-                rows = repository.list_turn_traces(
-                    since=since, limit=max(1, int(args.limit))
-                )
+                rows = repository.list_turn_traces(since=since, limit=limit)
             finally:
                 repository.close()
-            report = scan_records(rows)
+            report = scan_records(rows, since=since)
         else:
             raise BadRequest("--surface must be logs or traces")
     except (BadRequest, OSError, ValueError) as error:
@@ -4995,13 +5000,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_pii_parser.add_argument(
         "--input", default=None,
-        help="JSONL log file for --surface logs; default: standard input",
+        help="JSONL log file for --surface logs (default: standard input); logs only",
     )
     audit_pii_parser.add_argument(
         "--since", default=None,
-        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+        help=(
+            "inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds); "
+            "records without ts/created_at are skipped"
+        ),
     )
-    audit_pii_parser.add_argument("--limit", type=int, default=1000)
+    audit_pii_parser.add_argument(
+        "--limit", type=int, default=None,
+        help="maximum turn traces to scan (default: 1000); traces only",
+    )
     audit_pii_parser.add_argument("--json", action="store_true")
 
     audit_retrieval_parser = audit_sub.add_parser(

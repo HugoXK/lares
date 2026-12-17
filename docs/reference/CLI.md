@@ -446,9 +446,9 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 
 - `-h, --help`: show this help message and exit
 - `--surface`: scan emitted log records (JSONL) or stored turn traces
-- `--input`: JSONL log file for --surface logs; default: standard input
-- `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
-- `--limit`
+- `--input`: JSONL log file for --surface logs (default: standard input); logs only
+- `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds); records without ts/created_at are skipped
+- `--limit`: maximum turn traces to scan (default: 1000); traces only
 - `--json`
 
 ## lares audit retrieval
