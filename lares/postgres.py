@@ -475,6 +475,35 @@ POSTGRES_SCHEMA = [
     "ON persona_versions(character_id, spec_hash) "
     "WHERE notes NOT LIKE 'rollback:%'",
     """
+    CREATE TABLE IF NOT EXISTS persona_experiments (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        definition_hash TEXT NOT NULL,
+        definition_json TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        created_by TEXT NOT NULL,
+        UNIQUE(character_id, name)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS persona_exposures (
+        id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        arm TEXT NOT NULL,
+        persona_version_id TEXT NOT NULL,
+        algorithm TEXT NOT NULL,
+        experiment_hash TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        UNIQUE(experiment_id, conversation_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+    """
     CREATE TABLE IF NOT EXISTS voice_exemplars (
         id TEXT PRIMARY KEY,
         character_id TEXT NOT NULL,
@@ -509,7 +538,8 @@ TRUNCATE_TABLES = (
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
     "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
     "world_facts, character_knowledge, relationship_events, "
-    "audit_ledger, voice_exemplars, media_assets, media_reviews"
+    "audit_ledger, voice_exemplars, media_assets, media_reviews, "
+    "persona_experiments, persona_exposures"
 )
 
 
@@ -1253,6 +1283,12 @@ class PostgresRepository(SqliteRepository):
         "INSERT INTO persona_versions "
         "(id, character_id, semver, spec_hash, spec_json, rules_hash, "
         "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT DO NOTHING"
+    )
+    _PERSONA_EXPERIMENT_INSERT_IGNORE = (
+        "INSERT INTO persona_experiments "
+        "(id, character_id, name, definition_hash, definition_json, "
+        "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT DO NOTHING"
     )
 
@@ -3360,6 +3396,12 @@ class PostgresRepository(SqliteRepository):
             (
                 "scenes",
                 "DELETE FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "conversations",
+                "DELETE FROM persona_exposures WHERE conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id,),
             ),
