@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -1181,6 +1182,53 @@ POSTGRES_V38_MEDIA_REVIEWS = (
     "ON media_reviews(tenant_id, asset_id, created_at)",
 )
 
+# P25g (#28): immutable experiment definitions (unique by character and name)
+# plus one exposure per (experiment, conversation), so replay is idempotent.
+MIGRATION_V39_PERSONA_EXPERIMENTS = """
+CREATE TABLE IF NOT EXISTS persona_experiments (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition_hash TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    UNIQUE(character_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_experiments_character
+    ON persona_experiments(character_id, created_at);
+CREATE TABLE IF NOT EXISTS persona_exposures (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    arm TEXT NOT NULL,
+    persona_version_id TEXT NOT NULL,
+    algorithm TEXT NOT NULL,
+    experiment_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(experiment_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation
+    ON persona_exposures(conversation_id, created_at);
+"""
+_V39_PERSONA_EXPERIMENTS_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS persona_experiments ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, name TEXT NOT NULL, "
+    "definition_hash TEXT NOT NULL, definition_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, "
+    "UNIQUE(character_id, name))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS persona_exposures ("
+    "id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, "
+    "conversation_id TEXT NOT NULL, arm TEXT NOT NULL, "
+    "persona_version_id TEXT NOT NULL, algorithm TEXT NOT NULL, "
+    "experiment_hash TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "UNIQUE(experiment_id, conversation_id))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+)
+POSTGRES_V39_PERSONA_EXPERIMENTS = _V39_PERSONA_EXPERIMENTS_STATEMENTS
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1560,39 +1608,162 @@ def latest_persona_spec(rows: Iterable[Mapping[str, Any]]) -> Any:
     return row.get("spec")
 
 
-def persona_semver_bump(previous: Any, current: Any) -> str:
-    """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
+def _semver_is_mapping(value: Any) -> bool:
+    return isinstance(value, Mapping)
 
-    Removing a key/list entry or changing a container type is incompatible
-    (major); adding a key/list entry is compatible (minor); changing scalar
-    values or order is a patch. Nested mappings and lists are inspected.
+
+def _semver_is_list(value: Any) -> bool:
+    return isinstance(value, (list, tuple))
+
+
+def _semver_container_kind(value: Any) -> str:
+    if _semver_is_mapping(value):
+        return "mapping"
+    if _semver_is_list(value):
+        return "list"
+    return "scalar"
+
+
+def _semver_list_key(value: Any) -> str:
+    try:
+        return canonical_spec_json(value)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _semver_mapping_identity(value: Mapping) -> Optional[str]:
+    if "id" not in value or value["id"] is None:
+        return None
+    return _semver_list_key(value["id"])
+
+
+def _semver_pair_containers(
+    previous: List[Any], current: List[Any], kind: str
+) -> List[Tuple[Any, Any]]:
+    """Pair edited containers only when they share stable identity.
+
+    Mapping entries are paired by the canonical value of their ``id`` key.
+    Entries without an ``id``, or with different ids, are treated as a
+    removal and an addition rather than an in-place edit.
     """
 
-    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
-        return "patch"
+    if kind != "mapping":
+        left = sorted(previous, key=_semver_list_key)
+        right = sorted(current, key=_semver_list_key)
+        return list(zip(left, right))
+
+    old_by_identity: Dict[str, List[Any]] = {}
+    new_by_identity: Dict[str, List[Any]] = {}
+    for item in previous:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            old_by_identity.setdefault(identity, []).append(item)
+    for item in current:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            new_by_identity.setdefault(identity, []).append(item)
+
+    pairs: List[Tuple[Any, Any]] = []
+    for identity in sorted(set(old_by_identity) & set(new_by_identity)):
+        old_bucket = sorted(old_by_identity[identity], key=_semver_list_key)
+        new_bucket = sorted(new_by_identity[identity], key=_semver_list_key)
+        pairs.extend(zip(old_bucket, new_bucket))
+    return pairs
+
+
+def _semver_mapping_bump(previous: Mapping, current: Mapping) -> str:
     removed = set(previous) - set(current)
     if removed:
         return "major"
     bump = "minor" if set(current) - set(previous) else "patch"
     for key in set(previous) & set(current):
-        old, new = previous[key], current[key]
-        if isinstance(old, Mapping) and isinstance(new, Mapping):
-            nested = persona_semver_bump(old, new)
+        nested = _semver_value_bump(previous[key], current[key])
+        if nested == "major":
+            return "major"
+        if nested == "minor":
+            bump = "minor"
+    return bump
+
+
+def _semver_value_bump(previous: Any, current: Any) -> str:
+    old_kind = _semver_container_kind(previous)
+    new_kind = _semver_container_kind(current)
+    if old_kind != new_kind:
+        return "major"
+    if old_kind == "mapping":
+        return _semver_mapping_bump(previous, current)
+    if old_kind == "list":
+        return _semver_list_bump(previous, current)
+    return "patch"
+
+
+def _semver_list_bump(previous: Sequence, current: Sequence) -> str:
+    old_items = list(previous)
+    new_items = list(current)
+    old_keys = [_semver_list_key(item) for item in old_items]
+    new_keys = [_semver_list_key(item) for item in new_items]
+
+    # Remove exact multiset matches first so duplicates and reordering are
+    # count-aware; what remains is either added/removed or edited in place.
+    remaining_new = Counter(new_keys)
+    old_left: List[Any] = []
+    for item, key in zip(old_items, old_keys):
+        if remaining_new[key] > 0:
+            remaining_new[key] -= 1
+        else:
+            old_left.append(item)
+    remaining_old = Counter(old_keys)
+    new_left: List[Any] = []
+    for item, key in zip(new_items, new_keys):
+        if remaining_old[key] > 0:
+            remaining_old[key] -= 1
+        else:
+            new_left.append(item)
+
+    if not old_left and not new_left:
+        return "patch"
+
+    bump = "patch"
+    for item in old_left:
+        if _semver_container_kind(item) == "scalar":
+            return "major"
+    for item in new_left:
+        if _semver_container_kind(item) == "scalar":
+            bump = "minor"
+
+    for kind in ("mapping", "list"):
+        old_group = [item for item in old_left
+                     if _semver_container_kind(item) == kind]
+        new_group = [item for item in new_left
+                     if _semver_container_kind(item) == kind]
+        if not old_group and not new_group:
+            continue
+        pairs = _semver_pair_containers(old_group, new_group, kind)
+        if len(old_group) > len(pairs):
+            return "major"
+        if len(new_group) > len(pairs):
+            bump = "minor"
+        for old, new in pairs:
+            nested = _semver_value_bump(old, new)
             if nested == "major":
                 return "major"
             if nested == "minor":
                 bump = "minor"
-        elif isinstance(old, (list, tuple)) and isinstance(new, (list, tuple)):
-            if any(item not in new for item in old):
-                return "major"
-            if any(item not in old for item in new):
-                bump = "minor"
-        elif isinstance(old, Mapping) != isinstance(new, Mapping) or (
-            isinstance(old, (list, tuple)) != isinstance(new, (list, tuple))
-        ):
-            return "major"
     return bump
 
+
+def persona_semver_bump(previous: Any, current: Any) -> str:
+    """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
+
+    Removing a key/list entry (including one duplicate occurrence) or changing
+    a container type, at the top level or nested, is incompatible (major);
+    adding a key/list entry is compatible (minor); changing scalar values or
+    order is a patch. Nested mappings and lists, including mappings inside
+    lists, are inspected recursively; list mappings are paired only when they
+    share the same ``id``.
+    """
+
+    return _semver_value_bump(previous, current)
 
 def next_persona_semver(
     semvers: Iterable[str], previous: Any = None, spec: Any = None
@@ -2183,6 +2354,18 @@ def _voice_exemplars_exist(conn: Any) -> None:
         raise RuntimeError("v26 did not build voice_exemplars")
 
 
+def _persona_experiments_exist(conn: Any) -> None:
+    """v39 post-check: the experiment catalog and exposure ledger exist."""
+
+    missing = [
+        name
+        for name in ("persona_experiments", "persona_exposures")
+        if not _table_exists(conn, name)
+    ]
+    if missing:
+        raise RuntimeError(f"v39 post-check: missing table(s) {missing}")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -2200,7 +2383,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2437,6 +2620,13 @@ STEPS: Tuple[Migration, ...] = (
         "media review chain",
         (MIGRATION_V38_MEDIA_REVIEWS,),
         POSTGRES_V38_MEDIA_REVIEWS,
+    ),
+    Migration(
+        39,
+        "persona experiments and exposure ledger",
+        (MIGRATION_V39_PERSONA_EXPERIMENTS,),
+        POSTGRES_V39_PERSONA_EXPERIMENTS,
+        check_fn=_persona_experiments_exist,
     ),
 )
 
