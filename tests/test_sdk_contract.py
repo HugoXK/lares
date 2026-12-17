@@ -114,6 +114,12 @@ class InProcessContractTests(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(self.memory_ids), 3)
         self.turn_id = f"{self.conversation['id']}:2"
+        control = self.app.repo.list_persona_versions(self.character["id"])[0]
+        treatment = self.app.repo.save_persona_version(
+            character_id=self.character["id"], spec={"voice": "warm"})
+        self.experiment_body = {"name": "sdk", "arms": [
+            {"name": "control", "persona_version_id": control["id"]},
+            {"name": "treatment", "persona_version_id": treatment["id"]}]}
 
     def _calls(self) -> Dict[str, Any]:
         c = self.client
@@ -168,9 +174,16 @@ class InProcessContractTests(unittest.TestCase):
             "get_admin_stats": lambda: c.get_admin_stats(),
             "get_characters": lambda: c.get_characters(),
             "post_characters": lambda: c.post_characters(body={"name": "Beatrice"}),
+            "patch_characters_by_character_id": (
+                lambda: c.patch_characters_by_character_id(
+                    character_id=character_id, body={"description": "Keeper of the house."}
+                )
+            ),
             "get_characters_by_character_id": lambda: c.get_characters_by_character_id(
                 character_id=character_id
             ),
+            "post_characters_by_character_id_experiments": lambda: c.post_characters_by_character_id_experiments(character_id=character_id, body=self.experiment_body),
+            "get_characters_by_character_id_experiments": lambda: c.get_characters_by_character_id_experiments(character_id=character_id),
             "get_characters_by_character_id_memories": (
                 lambda: c.get_characters_by_character_id_memories(
                     character_id=character_id

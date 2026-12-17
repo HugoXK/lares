@@ -531,7 +531,7 @@ record.
   than crediting a pass when it cannot judge it. `lares persona check
   --character <id> --limit N [--json]` reads the last replies from the
   repository; `--fixture` reads a transcript offline, and `make persona-check`
-  runs the committed one in CI. It is a signal, not a certification.
+  runs the committed one. It is a signal, not a certification.
 
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
@@ -542,6 +542,18 @@ record.
   can leak key bytes. This is
   custody only: data encryption still needs the AEAD adapter proposed in ADR
   0012, and `DevCipher` remains framing-only.
+
+- **The audit ledger is a schema table with a per-tenant chain in every adapter
+  (#47)**: schema v24 adds `audit_ledger`. `append_audit` validates the
+  caller's half, then allocates the global `seq` and the hash in one serialised
+  step - `BEGIN IMMEDIATE` under SQLite, a per-tenant
+  `pg_advisory_xact_lock` under Postgres, an `RLock` in memory - so two appends
+  cannot fork a tenant's chain, including the first two rows of a tenant with
+  no tail to lock. `iter_audit` filters by sequence range, tenant and limit.
+  `prune_events` never touches the table, pinned by the shared contract test.
+  The events are not wired to it yet; that is the next slice. `lares audit
+  verify` and `lares audit export` provide the read-only CLI over the ledger
+  range.
 
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and

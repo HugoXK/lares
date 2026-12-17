@@ -13,6 +13,8 @@ from lares.experiments import (
     parse_experiment,
     verify_assignment,
 )
+from lares.repository import SqliteRepository
+from lares.service import App
 
 ARMS = [
     {"name": "treatment", "persona_version_id": "pv_treatment", "weight": 1},
@@ -160,6 +162,111 @@ class ExperimentTests(unittest.TestCase):
         with self.assertRaises(ExperimentError):
             assign_arm({"name": "raw"}, "conv_alpha")
         self.assertIsInstance(experiment, Experiment)
+
+
+def _experiment_payload(repo, character_id, name="onboarding"):
+    versions = repo.list_persona_versions(character_id)
+    versions.append(repo.save_persona_version(
+        character_id=character_id, spec={"voice": "warm"}))
+    return {"name": name, "arms": [
+        {"name": "control", "persona_version_id": versions[0]["id"]},
+        {"name": "treatment", "persona_version_id": versions[-1]["id"], "weight": 2}]}
+
+
+class PersonaExperimentApiTests(unittest.TestCase):
+    def setUp(self):
+        self.app = App(token="operator", auth_secret="secret")
+        self.admin = {"Authorization": "Bearer operator"}
+        status, character = self.app.dispatch(
+            "POST", "/v1/characters", {"name": "Aurelia"}, self.admin)
+        self.assertEqual(status, 201)
+        self.path = f"/v1/characters/{character['id']}/experiments"
+        self.body = _experiment_payload(self.app.repo, character["id"])
+
+    def _decisions(self, app=None):
+        events = (app or self.app).repo.list_events(event_type="decision.recorded")
+        return [e["payload"] for e in events
+                if e["payload"].get("action") == "persona_experiment_created"]
+
+    def test_define_replays_idempotently_and_audits_once(self):
+        status, stored = self.app.dispatch("POST", self.path, self.body, self.admin)
+        self.assertEqual(status, 201)
+        status, replay = self.app.dispatch("POST", self.path,
+            {**self.body, "arms": self.body["arms"][::-1]}, self.admin)
+        self.assertEqual((status, replay["id"], replay["definition_hash"]),
+                         (201, stored["id"], stored["definition_hash"]))
+        self.assertTrue(stored["id"].startswith("pex_"))
+        self.assertEqual([a["name"] for a in stored["definition"]["arms"]],
+                         ["control", "treatment"])
+        decisions = self._decisions()
+        self.assertEqual(len(decisions), 1)
+        record = decisions[0]
+        self.assertEqual((record["subject"], record["actor"], record["outcome"],
+                          record["policy_version"], record["model_version"],
+                          record["scores"], len(record["inputs_hash"])),
+                         (stored["id"], "service", "created", "persona-experiment/1",
+                          "sha256-weighted-v1", {"arms": 2.0}, 64))
+        self.assertTrue(record["decision_id"].startswith("dec_"))
+
+    def test_list_paginates_and_stays_inside_role_and_tenant(self):
+        self.app.dispatch("POST", self.path, self.body, self.admin)
+        self.app.dispatch("POST", self.path,
+                          {**self.body, "name": "onboarding-2"}, self.admin)
+        status, page = self.app.dispatch("GET", self.path + "?limit=1", headers=self.admin)
+        status2, rest = self.app.dispatch(
+            "GET", self.path + "?limit=1&cursor=" + page["next_cursor"], headers=self.admin)
+        self.assertEqual((status, status2,
+                          {page["items"][0]["name"], rest["items"][0]["name"]}),
+                         (200, 200, {"onboarding", "onboarding-2"}))
+        self.assertEqual(self.app.dispatch(
+            "GET", self.path + "?limit=x", headers=self.admin)[0], 400)
+        status, member = self.app.dispatch(
+            "POST", "/v1/auth/session", {"user_id": "m"}, self.admin)
+        self.assertEqual(status, 201)
+        status, other = self.app.dispatch("POST", "/v1/auth/session",
+            {"user_id": "a", "tenant_id": "acme", "roles": ["admin"]}, self.admin)
+        self.assertEqual(status, 201)
+        for headers, expected in (
+            ({"Authorization": "Bearer " + member["token"]}, 403),
+            ({"Authorization": "Bearer " + other["token"]}, 404),
+        ):
+            for method, body in (("GET", None), ("POST", self.body)):
+                self.assertEqual(self.app.dispatch(
+                    method, self.path, body, headers)[0], expected)
+
+    def test_invalid_conflicting_and_unknown_versions_are_typed(self):
+        status, error = self.app.dispatch("POST", self.path, {"name": "x"}, self.admin)
+        self.assertEqual((status, error["error"]["code"]), (400, "bad_request"))
+        self.assertEqual(self.app.dispatch(
+            "POST", self.path, self.body, self.admin)[0], 201)
+        conflict = self.app.dispatch(
+            "POST", self.path, {**self.body, "salt": "s2"}, self.admin)
+        self.assertEqual((conflict[0], conflict[1]["error"]["code"]),
+                         (409, "persona_experiment_conflict"))
+        missing = self.app.dispatch("POST", self.path, {"name": "bad", "arms": [
+            {"name": "a", "persona_version_id": "pv_missing"},
+            {"name": "b", "persona_version_id":
+                self.body["arms"][0]["persona_version_id"]}]}, self.admin)
+        self.assertEqual((missing[0], missing[1]["error"]["code"]),
+                         (404, "persona_version_not_found"))
+        self.assertEqual(self.app.dispatch("POST",
+            "/v1/characters/lar_missing/experiments", self.body, self.admin)[0], 404)
+        self.assertEqual(len(self._decisions()), 1)
+
+    def test_sqlite_adapter_runs_the_route_and_records_one_decision(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        app = App(token="operator", auth_secret="secret", repository=repo)
+        status, character = app.dispatch(
+            "POST", "/v1/characters", {"name": "Aurelia"}, self.admin)
+        self.assertEqual(status, 201)
+        path = f"/v1/characters/{character['id']}/experiments"
+        body = _experiment_payload(repo, character["id"], name="sqlite")
+        first = app.dispatch("POST", path, body, self.admin)
+        replay = app.dispatch("POST", path, body, self.admin)
+        self.assertEqual(
+            (first[0], replay[0], first[1]["id"]), (201, 201, replay[1]["id"]))
+        self.assertEqual(len(self._decisions(app)), 1)
 
 
 if __name__ == "__main__":

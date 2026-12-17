@@ -26,6 +26,20 @@ including `character_book` entries.
 at the character budget. Production assembles sections through the harness
 (`ctx.systemPrompt`) so they can be cached and diffed.
 
+### Voice exemplars in the prompt
+
+A character opts in by id (`LARES_VOICE_EXEMPLAR_CHARACTERS`) after human review.
+A chat turn may carry a `scene` tag; the service selects at most three consented
+rows, re-checks character and consent, charges each rendered block against
+`LARES_VOICE_EXEMPLAR_MAX_TOKENS`, and injects a kept row as an assistant message
+inside `<data kind="exemplar" trust="untrusted">` under the untrusted-data rule.
+An unlisted character stays prompt-only byte for byte, and a tight
+`LARES_CONTEXT_BUDGET_TOKENS` drops exemplars before memory or history.
+
+An opted-in turn writes one `voice_exemplars` decision (input hash, versions,
+count, tokens, budget) for `lares audit decisions --action voice_exemplars`; the
+id/text snapshot in its params lets replay skip a bank that has since changed.
+
 ## 3. Critique
 
 `score_reply` is a deterministic baseline:
@@ -68,6 +82,17 @@ when the bank is empty); `--reply` adds `score_style(reply, profile)`, the
 similarity, token cost and text. Both resolve the character in
 `--tenant`/`LARES_TENANT_ID`, exit `2` `character_not_found` otherwise, escape
 control characters in human output, and never write.
+
+### Promoting an approved turn
+
+`lares voice promote --character <id> --conversation <id> --turn <n> --scene
+<tag> [--scene <tag>] --consent [--id ID] [--actor NAME] [--tenant T] [--json]`
+copies one stored assistant reply into the bank as an `approved`, consented row
+dated by the turn, with the style vector computed from the reply. It refuses a
+turn of another character, a reply that no longer matches the record's output
+hash, a reply carrying a canary marker, an empty reply, an id that already
+belongs to another character, and any call without a scene tag or `--consent`.
+Each promotion writes one `voice_exemplar_promoted` decision.
 
 ## 4. Persona lock
 
@@ -142,6 +167,27 @@ it passes the same canon gate, with `meta.canon_fallback: true` on the message;
 otherwise the turn ends `422 canon_violation` and no assistant message is
 stored. Soft rules are reported in `canon_violations` and never block or repair.
 
+A character can tune canon severity without rewriting every rule through its
+card's `canon_policy`:
+
+```json
+{"canon_policy": {
+  "mode": "shadow",
+  "overrides": {
+    "must_not_contain": "soft",
+    "must_mention:Aurelia": "hard"
+  }
+}}
+```
+
+`overrides` accepts a rule type or an exact `<type>:<term>` rule id; an exact
+rule id wins over its type, and an override replaces the rule's own severity.
+`mode: "shadow"` forces every compiled rule to `soft`, so violations are still
+reported and audited but never repaired or blocked. The policy is validated with
+the canon (unknown keys, modes, or severities are a `422 canon_invalid` on the
+turn), is part of the compiled `rules_hash`, and changes the persona version's
+`rules_hash` while preserving its stored spec.
+
 A streaming reply cannot be un-sent: `must_not_contain` is checked at sentence
 boundaries, whole-reply rules at `finish()`, and a violation ends the native
 stream with an `error` frame (`code: "canon_violation"`) instead of storing the
@@ -159,12 +205,18 @@ reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
+**Style drift threshold.** Each character's persisted tracker under
+`persona_drift` carries its alarm `threshold` (default `2.0`; `PATCH
+/v1/characters/{id}` accepts `drift_threshold` from `0.1` to `20`). Changing
+it keeps the baseline, EWMA, samples and alarm latch intact, and `GET
+/v1/characters/{id}` returns the report as `drift`.
+
 ## 7. Measuring drift
 
 `lares persona check --character <id> --limit N [--json]` reports four axes
 over the character's last `N` assistant replies. `--fixture <path>` reads
 `{card, replies}` from a file instead; `make persona-check` runs the committed
-fixture in CI.
+fixture.
 
 | Axis | Passes when |
 | --- | --- |
@@ -200,7 +252,12 @@ id into weighted spans without clocks or process state, so a conversation
 keeps its arm across restarts. `assignment_record` returns the exposure fields
 (`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
-`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation).
+`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation). `record_persona_exposure` re-checks the stored definition, confirms the conversation belongs to the character and tenant, and returns the existing row on replay; `get_persona_exposure` and `list_persona_exposures` read the ledger.
+
+The admin API defines and lists these experiments through
+`POST`/`GET /v1/characters/:id/experiments`; the first definition writes one
+`persona_experiment_created` decision record (`decision_id`, input hash,
+policy/model version, arm count).
 
 Operators can inspect the stored state, its decayed view, and the decoded
 recent event log with `GET /v1/relationships/{characterId}` or
@@ -209,6 +266,14 @@ recent event log with `GET /v1/relationships/{characterId}` or
 ## Relationship transitions
 
 `App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
+
+Explicit dialogue acts are mapped by `lares/relationship_acts.py` and
+`App.apply_dialogue_act(...)` over the same transition table: conservative
+English and Chinese cues cover promise kept/broken, vulnerability, conflict,
+apology (repair), boundary violation, and milestone. Harm cues outrank an
+apology in the same utterance, negated or ambiguous text yields no act, the
+classification decision is audited, and deltas still pass through the shared
+guards.
 
 ## Relationship reset
 
@@ -247,6 +312,20 @@ instruction so replay reproduces the prompt after live state changes.
 Regeneration refreshes the posture before the model call. Refused turns write
 no relationship state.
 
+## Persona version semver
+
+Every distinct spec is stored once by canonical hash and receives a semver from
+its structural diff against the highest-semver previous version. Nested
+mappings and lists (including mappings inside lists) are inspected
+recursively: removing a mapping key or list entry (counting duplicates), or
+changing a container type, bumps **major**; adding a key or list entry bumps
+**minor**; scalar edits and list reordering bump **patch**. Mapping entries in
+a list are paired only when they share the same `id`, so replacing an entry
+with a different id counts as a removal plus an addition (major). The first
+version is
+`1.0.0`, callers may still pass an explicit `semver` to
+`save_persona_version`, and rollback versions follow the same policy.
+
 ## World knowledge a character may know (P27b, #30)
 
 World facts carry a `visibility` (`public`/`faction`/`private`/`secret`) and a
@@ -275,6 +354,40 @@ re-reading today's world, so a retcon cannot rewrite an old prompt.
 
 Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
 
-## 10. Drift-label calibration
+## 10. Model-judge trait rubric
+
+`lares.drift_judge` complements the deterministic style features with a
+model-judge rubric over four traits (`warmth`, `formality`, `verbosity`,
+`playfulness`, each 0-5). `TraitRubricJudge` samples the configured gateway
+(default 3, capped at 5), averages the valid samples, reports per-trait stdev
+and a confidence that combines sample agreement with the valid-sample fraction.
+Malformed JSON, out-of-range scores and gateway failures are counted as invalid
+samples without exposing raw output; zero valid samples raises `RubricError`
+rather than recording a fake zero. The prompt contains only bounded character
+identity and reply text, marked as data.
+
+## 11. Approved-reply centroid distance
+
+`lares.centroid_drift.ApprovedReplyCentroid` builds a unit centroid from a character's approved, consented voice exemplars (`from_repository` reads the existing exemplar bank; card and withdrawn rows are excluded, duplicates are deduped by id and order is deterministic). Embeddings are validated as finite, same-dimension, non-zero vectors; provider errors, dimension or model changes, empty replies and cancellation to a zero centroid raise `CentroidError` instead of fabricating a distance. `score` returns cosine distance and a threshold breach flag; centroids round-trip through `to_dict`/`from_dict` with schema validation so operators can store or audit the exact vector space used.
+
+## 12. Drift-label calibration
 
 `lares.drift_calibration.calibration_report` joins operator labels (`drift`/`stable`, bool, or 0/1) to persisted alarm flags or a score threshold and reports the confusion matrix, precision, recall, F1, specificity, false-alarm/false-negative rates, accuracy, point-biserial correlation and per-class score distributions. Undefined rates and correlations are `None`, duplicate/malformed rows raise `CalibrationError`, and `best_threshold` selects the F1-maximizing cutoff (ties prefer higher recall, then higher threshold) with an optional recall floor without inventing a default when no cutoff qualifies.
+
+## 13. Experiment reports
+
+`lares.experiment_report.experiment_report` joins an experiment definition to stored exposure rows and optional conversation outcomes. Each exposure is re-derived with `verify_assignment`; stale definition hashes, wrong algorithms, unknown arms, mismatched versions, duplicate ids/conversations, malformed timestamps and outcomes for unexposed conversations raise typed `ExperimentReportError`. The report returns per-arm configured weight share, observed exposure share and delta, outcome counts, and per-metric mean/n (booleans become 1/0 rates; missing metrics report n=0 with mean `None`), never conversation ids.
+
+
+## Reviewed persona patches
+
+`preview_persona_patch(character_id, base_version_id, patch)` applies a
+JSON-merge-patch mapping to the current immutable version without writing,
+validates canon, reports the changed top-level fields, the resulting spec and
+semver, and binds the preview to a `reviewed_hash` (base version, base hash,
+normalised patch and candidate hash). `apply_persona_patch` requires that hash
+inside one repository transaction and refuses with `PersonaPatchConflict` when
+the base is no longer current or the hash differs, so a stale or edited review
+cannot be applied. Malformed patches, no-op patches and canon conflicts raise
+`PersonaPatchError`; a candidate identical to an existing version returns that
+row instead of creating a duplicate.

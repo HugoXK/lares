@@ -69,6 +69,8 @@ CANON_RULE_TYPES = (
     "custom",
 )
 CANON_SEVERITIES = ("hard", "soft")
+CANON_POLICY_MODES = ("enforce", "shadow")
+CANON_POLICY_KEYS = ("mode", "overrides")
 _COMPOUND_FIELDS = {
     "attribute_equals": ("entity", "field", "value"),
     "relationship_allowed": ("a", "b", "type"),
@@ -78,6 +80,10 @@ _COMPOUND_FIELDS = {
 
 class CanonConflict(ValueError):
     """Two rules in one spec can never both be satisfied."""
+
+    def __init__(self, message: str, *, rule_ids: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.rule_ids = tuple(rule_ids)
 
 
 @dataclass(frozen=True)
@@ -214,19 +220,73 @@ def _string_rules(strings: Sequence[Any]) -> List[CanonRule]:
     return rules
 
 
+def _canon_policy(raw: Any) -> Tuple[str, Dict[str, str]]:
+    """Validate the per-character severity policy from a card (#25)."""
+
+    if raw is None:
+        return "enforce", {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("canon_policy must be an object")
+    unknown = sorted(set(raw) - set(CANON_POLICY_KEYS))
+    if unknown:
+        raise ValueError(
+            "unknown canon_policy key(s): " + ", ".join(str(key) for key in unknown)
+        )
+    mode_raw = raw.get("mode", "enforce")
+    if not isinstance(mode_raw, str):
+        raise ValueError("canon_policy.mode must be a string")
+    mode = mode_raw.strip().lower()
+    if mode not in CANON_POLICY_MODES:
+        raise ValueError(
+            "canon_policy.mode must be one of " + ", ".join(CANON_POLICY_MODES)
+        )
+    raw_overrides = raw.get("overrides", {})
+    if raw_overrides is None:
+        raw_overrides = {}
+    if not isinstance(raw_overrides, Mapping):
+        raise ValueError("canon_policy.overrides must be an object")
+    overrides: Dict[str, str] = {}
+    for key, value in raw_overrides.items():
+        name = str(key or "").strip()
+        if not name:
+            raise ValueError("canon_policy.overrides keys must be non-empty")
+        severity = str(value or "").strip().lower()
+        if severity not in CANON_SEVERITIES:
+            raise ValueError(
+                f"canon_policy.overrides[{name!r}] has unknown severity {value!r}"
+            )
+        overrides[name] = severity
+    return mode, overrides
+
+
+def _policy_rule(rule: CanonRule, mode: str, overrides: Mapping[str, str]) -> CanonRule:
+    if mode == "shadow":
+        severity = "soft"
+    else:
+        severity = overrides.get(rule.rule_id, overrides.get(rule.type, rule.severity))
+    if severity == rule.severity:
+        return rule
+    return CanonRule(rule.rule_id, rule.type, severity, rule.term, rule.params)
+
+
 def compile_canon(source: Any) -> CompiledCanon:
     """Compile a spec, card, rules mapping or canon list into typed rules.
 
     The structured canon (``{"canon": {"must_mention": [...]}}``), a plain
     rules mapping, a ``PersonaSpec`` and a legacy string canon are accepted.
-    Unknown types, severities and malformed parameters are rejected here.
+    Unknown types, severities, policy keys and malformed parameters are
+    rejected here. ``canon_policy`` can switch a character to shadow mode or
+    override severities by rule type or exact rule id.
     """
 
     mapping: Dict[str, Any] = {}
     strings: Sequence[Any] = ()
+    policy: Any = None
     if isinstance(source, PersonaSpec):
         mapping, strings = dict(source.canon_rules), source.canon
+        policy = source.canon_policy
     elif isinstance(source, Mapping):
+        policy = source.get("canon_policy")
         if "canon" in source:
             inner = source["canon"]
             if isinstance(inner, Mapping):
@@ -241,6 +301,7 @@ def compile_canon(source: Any) -> CompiledCanon:
     elif isinstance(source, (list, tuple)):
         strings = list(source)
 
+    mode, overrides = _canon_policy(policy)
     unknown = [key for key in mapping if key not in CANON_RULE_TYPES]
     if unknown:
         raise ValueError("unknown canon rule type(s): " + ", ".join(sorted(unknown)))
@@ -250,6 +311,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         for item in mapping.get(rule_type, [])
     ]
     rules.extend(_string_rules(strings))
+    if mode != "enforce" or overrides:
+        rules = [_policy_rule(rule, mode, overrides) for rule in rules]
     mentioned = {
         _phrase(rule.term): rule for rule in rules if rule.type == "must_mention"
     }
@@ -257,7 +320,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         other = mentioned.get(_phrase(rule.term))
         if rule.type == "must_not_contain" and other is not None:
             raise CanonConflict(
-                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold"
+                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold",
+                rule_ids=(other.rule_id, rule.rule_id),
             )
     payload = [{"rule_id": rule.rule_id, "type": rule.type,
                 "severity": rule.severity, "term": rule.term,
@@ -597,6 +661,11 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: Voice exemplars selected for this turn (#27 P24c). Transient: never part
+    #: of the card; empty leaves the prompt byte-for-byte prompt-only.
+    voice_exemplars: List[Dict[str, Any]] = field(default_factory=list)
+    #: Per-character canon delivery policy (``mode`` and ``overrides``, #25).
+    canon_policy: Any = field(default_factory=dict)
     #: World facts this character may know for this turn (#30 P27b). Transient:
     #: never part of the card, and empty leaves the prompt byte for byte.
     world_facts: List[Dict[str, Any]] = field(default_factory=list)
@@ -686,6 +755,9 @@ class PersonaSpec:
             canon_rules=canon_rules,
             examples=examples,
             greeting=greeting,
+            canon_policy=copy.deepcopy(
+                {} if data.get("canon_policy") is None else data.get("canon_policy")
+            ),
         )
 
     def validate(self) -> List[str]:
@@ -840,6 +912,8 @@ BASELINE_REPLIES = 5
 DRIFT_ALPHA = 0.4
 DRIFT_THRESHOLD = 2.0
 DRIFT_CLEAR_RATIO = 0.5
+DRIFT_MIN_THRESHOLD = 0.1
+DRIFT_MAX_THRESHOLD = 20.0
 DRIFT_MIN_STD = 0.05
 
 _WORD_RE = re.compile(r"[a-z0-9']+")
@@ -1049,3 +1123,26 @@ def record_drift_reply(card: Dict[str, Any], reply: str) -> bool:
         return False
     card["persona_drift"] = tracker.to_dict()
     return True
+
+
+def set_drift_threshold(card: Dict[str, Any], threshold: Any) -> float:
+    """Persist a bounded per-character alarm threshold without touching state.
+
+    The baseline, EWMA, samples and alarm latch stay byte-identical so changing
+    the threshold does not rewrite drift history. Returns the stored value.
+    """
+
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ValueError("drift_threshold must be a number")
+    value = float(threshold)
+    if not math.isfinite(value) or not (
+        DRIFT_MIN_THRESHOLD <= value <= DRIFT_MAX_THRESHOLD
+    ):
+        raise ValueError(
+            "drift_threshold must be between "
+            f"{DRIFT_MIN_THRESHOLD} and {DRIFT_MAX_THRESHOLD}"
+        )
+    tracker = load_drift(card)
+    tracker.threshold = value
+    card["persona_drift"] = tracker.to_dict()
+    return value

@@ -37,6 +37,9 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
 | GET | `/v1/characters/:id` | character summary + persona detail |
+| PATCH | `/v1/characters/:id` | edit a Lar or its `drift_threshold`; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
+| GET | `/v1/characters/:id/experiments` | admin: list immutable persona experiment definitions (paginated) |
+| POST | `/v1/characters/:id/experiments` | admin: define a persona experiment (idempotent; audited) |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
@@ -50,7 +53,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/conversations` | start a conversation |
 | GET | `/v1/conversations/:id` | conversation summary |
 | GET | `/v1/conversations/:id/messages` | message history; `receipts=1` attaches the retrieval receipt behind each assistant turn |
-| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction |
+| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction; optional `scene` tag selects voice exemplars |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming optional) |
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
