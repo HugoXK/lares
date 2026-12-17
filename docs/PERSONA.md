@@ -179,7 +179,7 @@ id into weighted spans without clocks or process state, so a conversation
 keeps its arm across restarts. `assignment_record` returns the exposure fields
 (`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
-`ExperimentError`.
+`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation).
 
 Operators can inspect the stored state, its decayed view, and the decoded
 recent event log with `GET /v1/relationships/{characterId}` or
@@ -188,6 +188,17 @@ recent event log with `GET /v1/relationships/{characterId}` or
 ## Relationship transitions
 
 `App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
+
+## Relationship reset
+
+User correction requires explicit confirmation: `App.reset_relationship(...)`
+demands `confirm="RESET"`, a reason, and actor, scoped to the caller's tenant.
+All adapters lock the row, clear the dimensions and legacy affinity fields in
+one transaction, and append a `reset` event negating the prior state so replay
+returns to neutral. The reset state, reset event and `relationship_reset`
+decision (visible via `lares audit decisions`) share that locked transaction:
+if the audit append fails the whole reset is rolled back and the request fails
+`503 audit_unavailable`.
 
 ## 8. Pinned persona versions
 
@@ -211,6 +222,10 @@ dimension values are attached to the `chat.turn` trace
 instruction so replay reproduces the prompt after live state changes.
 Regeneration refreshes the posture before the model call. Refused turns write
 no relationship state.
+
+## Persona spec schema upcasters
+
+Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
 
 ## 10. Experiment reports
 
