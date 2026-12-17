@@ -711,3 +711,13 @@ Destructive: requires confirm=true and the admin role. Otherwise the call record
 
 **Responses**: `200`, `400`, `403`
 
+## GET /v1/worlds/{worldId}/facts
+
+One world's facts for the caller's tenant (operator read)
+
+**Parameters**
+
+- `worldId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
+

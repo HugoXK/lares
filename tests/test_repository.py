@@ -22,11 +22,15 @@ from lares.repository import (
     STYLE_FEATURES,
     DeliveryConflict,
     InMemoryRepository,
+    PersonaExperimentConflict,
+    PersonaExperimentNotFound,
     PersonaVersionNotFound,
+    RelationshipAuditError,
     SqliteRepository,
     _style_centroid,
     aging_sql_params,
     compute_style_vector,
+    score_style,
     style_similarity,
 )
 from lares.runtime import LarState
@@ -165,6 +169,22 @@ class VoiceStyleTests(unittest.TestCase):
             style_similarity(left, right), style_similarity(right, left)
         )
         self.assertLess(style_similarity(left, right), 1.0)
+
+    def test_score_style_lists_top_mismatches_and_accepts_a_vector(self):
+        target = "Keep your voice down. Speak lower."
+        vector = compute_style_vector(target)
+        same = score_style(target, vector)
+        self.assertEqual((same["similarity"], same["mismatches"]), (1.0, []))
+        self.assertEqual(same["target_style"], vector)
+        reply = "However, therefore, regarding the matter, I sincerely agree."
+        report = score_style(reply, target)
+        self.assertLess(report["similarity"], 1.0)
+        distances = [item["distance"] for item in report["mismatches"]]
+        self.assertEqual(distances, sorted(distances, reverse=True))
+        self.assertTrue(report["mismatches"])
+        self.assertTrue(all(item["feature"] in STYLE_FEATURES
+                            for item in report["mismatches"]))
+        self.assertEqual(report["reply_style"], compute_style_vector(reply))
 
 
 _VOICE_BASE_STYLE = {
@@ -692,6 +712,12 @@ class RepositoryContract:
                                       {"trust": 9.0, "tension": -9.0}, source_turn=1)
         self.assertEqual((state["trust"], state["tension"]), (1.0, 0.0))
 
+    def test_skipped_transition_does_not_create_relationship_row(self):
+        step, state = self.repo.apply_transition("c_missing", "u_missing", "repair", 1, now=1000.0)
+        self.assertEqual((step.applied, step.reason, state["trust"]), (False, "repair_not_applicable", 0.0))
+        self.assertIsNone(self.repo.get_relationship("c_missing", "u_missing"))
+        self.assertEqual(self.repo.list_relationship_events("c_missing", "u_missing"), [])
+
     def test_apply_event_writes_state_and_event_together(self):
         self.repo.save_relationship(
             {"character_id": "c1", "user_id": "u1", "trust": 0.5,
@@ -751,6 +777,110 @@ class RepositoryContract:
         far = self.repo.decayed_relationship("c1", "u1", now=1000.0 + 604800.0 * 40)
         self.assertTrue(all(0.0 <= far[dim] < 1e-9
                             for dim in ("trust", "intimacy", "tension")))
+
+    def test_reset_rolls_back_state_and_event_when_audit_fails(self):
+        self.repo.save_relationship(
+            {"character_id": "c_audit", "user_id": "u_audit",
+             "affinity": 0.8, "level": 4, "interactions": 9,
+             "last_interaction_at": 900.0, "trust": 0.7, "intimacy": 0.4,
+             "tension": 0.3, "updated_at": 1000.0})
+        before = self.repo.get_relationship("c_audit", "u_audit")
+        seen = []
+
+        def audit(result):
+            seen.append(result)
+            return None
+
+        with self.assertRaises(RelationshipAuditError):
+            self.repo.reset_relationship(
+                "c_audit", "u_audit", confirmed=True, actor="operator",
+                reason="audit must fail", now=1234.5, audit=audit)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["previous"]["trust"], 0.7)
+        self.assertEqual(seen[0]["state"]["trust"], 0.0)
+        self.assertEqual(self.repo.get_relationship("c_audit", "u_audit"), before)
+        self.assertEqual(self.repo.list_relationship_events("c_audit", "u_audit"), [])
+
+        result = self.repo.reset_relationship(
+            "c_audit", "u_audit", confirmed=True, actor="operator",
+            reason="audit succeeds", now=1234.5, audit=lambda _: "dec_audit")
+        self.assertEqual(result["decision_id"], "dec_audit")
+        self.assertEqual(result["state"]["trust"], 0.0)
+
+    def test_reset_event_does_not_collide_with_turn_zero_replay_key(self):
+        self.repo.save_relationship(
+            {"character_id": "c_turn0", "user_id": "u_turn0", "trust": 0.7,
+             "updated_at": 1000.0})
+        self.repo.reset_relationship(
+            "c_turn0", "u_turn0", confirmed=True, actor="operator",
+            reason="start over", now=1234.5)
+        state = self.repo.apply_event(
+            "c_turn0", "u_turn0", "repair", {"trust": 0.2}, source_turn=0)
+        self.assertAlmostEqual(state["trust"], 0.2)
+        self.assertEqual(
+            [event["type"] for event in
+             self.repo.list_relationship_events("c_turn0", "u_turn0")],
+            ["reset", "repair"])
+
+        # The transition planner has the same duplicate check; a reset event
+        # must not make a real transition at source_turn=0 look like a replay.
+        self.repo.save_relationship(
+            {"character_id": "c_turn0_tx", "user_id": "u_turn0_tx",
+             "trust": 0.7, "updated_at": 1000.0})
+        self.repo.reset_relationship(
+            "c_turn0_tx", "u_turn0_tx", confirmed=True, actor="operator",
+            reason="start over", now=1234.5)
+        transition, state = self.repo.apply_transition(
+            "c_turn0_tx", "u_turn0_tx", "milestone", 0,
+            conversation_id=None, now=1300.0)
+        self.assertTrue(transition.applied)
+        self.assertEqual(transition.reason, "applied")
+        self.assertAlmostEqual(state["trust"], 0.04)
+        self.assertEqual(
+            [event["type"] for event in
+             self.repo.list_relationship_events("c_turn0_tx", "u_turn0_tx")],
+            ["reset", "milestone"])
+
+    def test_reset_relationship_requires_confirmation_and_audits_event(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "affinity": 0.8,
+             "level": 4, "interactions": 9, "last_interaction_at": 900.0,
+             "trust": 0.7, "intimacy": 0.4, "tension": 0.3,
+             "updated_at": 1000.0})
+        with self.assertRaises(ValueError):
+            self.repo.reset_relationship("c1", "u1", reason="user correction")
+        with self.assertRaises(ValueError):
+            self.repo.reset_relationship(
+                "c1", "u1", confirmed=True, reason=" ", actor="operator")
+        self.assertAlmostEqual(
+            self.repo.get_relationship("c1", "u1")["trust"], 0.7)
+        self.assertEqual(self.repo.list_relationship_events("c1", "u1"), [])
+        result = self.repo.reset_relationship(
+            "c1", "u1", confirmed=True, actor="operator",
+            reason="user asked to start over", now=1234.5)
+        state = result["state"]
+        self.assertEqual(
+            (state["trust"], state["intimacy"], state["tension"],
+             state["affinity"], state["level"], state["interactions"],
+             state["last_interaction_at"], state["updated_at"]),
+            (0.0, 0.0, 0.0, 0.0, 0, 0, None, 1234.5))
+        self.assertEqual(
+            (result["previous"]["trust"], result["previous"]["tension"]),
+            (0.7, 0.3))
+        self.assertEqual(result["delta"],
+                         {"trust": -0.7, "intimacy": -0.4, "tension": -0.3})
+        self.assertEqual(self.repo.get_relationship("c1", "u1"), state)
+        events = self.repo.list_relationship_events("c1", "u1")
+        self.assertEqual([(e["type"], e["created_at"], e["source_turn"],
+                           e["conversation_id"]) for e in events],
+                         [("reset", 1234.5, 0, None)])
+        self.assertEqual(json.loads(events[0]["delta_json"]), result["delta"])
+        again = self.repo.reset_relationship(
+            "c1", "u1", confirmed=True, reason="repeat", now=1300.0)
+        self.assertEqual(len(self.repo.list_relationship_events("c1", "u1")), 2)
+        self.assertAlmostEqual(again["delta"]["trust"], 0.0)
+        self.assertIsNone(self.repo.reset_relationship(
+            "missing", "u1", confirmed=True, reason="none", now=1.0))
 
     def test_concurrent_apply_loses_no_update(self):
         errors = []
@@ -2582,6 +2712,52 @@ class PersonaVersionContract:
         with self.assertRaises(PersonaVersionNotFound):
             self.repo.rollback_persona_version("chr_pv", "pv_missing")
 
+    def test_persona_experiment_store_is_immutable_across_adapters(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        payload = {"name": "onboarding", "arms": [
+            {"name": "treatment", "persona_version_id": treatment["id"],
+             "weight": 2},
+            {"name": "control", "persona_version_id": control["id"]}]}
+        first = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload=payload)
+        again = self.repo.save_persona_experiment(
+            character_id="chr_exp",
+            payload={**payload, "arms": list(reversed(payload["arms"]))})
+        self.assertEqual((first["id"], first["definition_hash"]),
+                         (again["id"], again["definition_hash"]))
+        self.assertEqual(
+            [a["name"] for a in first["definition"]["arms"]],
+            ["control", "treatment"])
+        self.assertEqual(self.repo.get_persona_experiment(
+            "chr_exp", "onboarding")["id"], first["id"])
+        self.assertEqual(self.repo.list_persona_experiments("chr_exp"),
+                         [first])
+        foreign = self.repo.save_persona_version(
+            character_id="chr_foreign", spec={"voice": "cold"})
+        with self.assertRaises(PersonaExperimentConflict):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={**payload, "salt": "v2"})
+        with self.assertRaises(PersonaExperimentNotFound):
+            self.repo.get_persona_experiment("chr_exp", "missing")
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={
+                    "name": "foreign", "arms": [
+                        {"name": "a", "persona_version_id": control["id"]},
+                        {"name": "b", "persona_version_id": foreign["id"]}]})
+        for character_id, bad in (
+            ("chr_exp", {**payload, "arms": payload["arms"][:1]}),
+            ("", payload),
+        ):
+            with self.assertRaises(ValueError):
+                self.repo.save_persona_experiment(
+                    character_id=character_id, payload=bad)
+        self.assertEqual(
+            [r["name"] for r in self.repo.list_persona_experiments("chr_exp")],
+            ["onboarding"])
 
     # --------------------------------------------------------- voice exemplars
     def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
@@ -4380,7 +4556,8 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "media review chain"),
+            (migrations.SCHEMA_VERSION,
+             "persona experiments and exposure ledger"),
         )
         self.assertEqual(
             len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
@@ -4412,7 +4589,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[26]), 2)
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 3)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 4)
         self.assertIn(
             "proactive_deliveries",
             migrations.POSTGRES_MIGRATION_STEPS[26][0],

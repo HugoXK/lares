@@ -224,12 +224,21 @@ def best_threshold(
     best_key: Optional[tuple] = None
     for cutoff in candidates:
         metrics = _confusion(clean, cutoff)
-        recall = metrics["recall"]
-        if recall is None:
+        confusion = metrics["confusion"]
+        tp = confusion["tp"]
+        fp = confusion["fp"]
+        fn = confusion["fn"]
+        positives = tp + fn
+        if positives == 0:
             continue
-        if target_recall is not None and recall + 1e-12 < target_recall:
+        # Rank and apply the recall floor on exact counts, never on the
+        # four-decimal values returned for display; e.g. 2/3 must not pass a
+        # 0.6667 floor just because its rounded display value is 0.6667.
+        recall = tp / positives
+        if target_recall is not None and recall < target_recall:
             continue
-        f1 = metrics["f1"] if metrics["f1"] is not None else -1.0
+        f1_denominator = 2 * tp + fp + fn
+        f1 = -1.0 if f1_denominator == 0 else (2 * tp) / f1_denominator
         key = (f1, recall, cutoff)
         if best_key is None or key > best_key:
             best_key = key

@@ -120,6 +120,56 @@ class DriftCalibrationTests(unittest.TestCase):
             best_threshold([
                 {"id": "x", "label": "drift", "alarm": True}])
 
+    def test_recall_floor_and_ranking_use_exact_counts_not_rounded_metrics(self):
+        rows = [
+            {"id": "d1", "label": "drift", "score": 0.9},
+            {"id": "d2", "label": "drift", "score": 0.8},
+            {"id": "d3", "label": "drift", "score": 0.7},
+            {"id": "s1", "label": "stable", "score": 0.85},
+            {"id": "s2", "label": "stable", "score": 0.75},
+            {"id": "s3", "label": "stable", "score": 0.74},
+            {"id": "s4", "label": "stable", "score": 0.72},
+            {"id": "s5", "label": "stable", "score": 0.71},
+            {"id": "s6", "label": "stable", "score": 0.69},
+            {"id": "s7", "label": "stable", "score": 0.68},
+        ]
+        chosen = best_threshold(rows, target_recall=0.6667)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertNotEqual(chosen["threshold"], 0.8)
+        self.assertEqual(chosen["threshold"], 0.7)
+        c = chosen["confusion"]
+        self.assertGreaterEqual(c["tp"] / (c["tp"] + c["fn"]), 0.6667)
+        # The 0.8 cutoff has exact recall 2/3 < 0.6667 even though the
+        # four-decimal display value of that cutoff is 0.6667.
+        exact = best_threshold(rows, target_recall=1.0)
+        self.assertIsNotNone(exact)
+        assert exact is not None
+        self.assertEqual(exact["threshold"], 0.7)
+
+    def test_best_threshold_tie_break_prefers_recall_then_higher_threshold(self):
+        rows = [
+            {"id": "d1", "label": "drift", "score": 0.9},
+            {"id": "d2", "label": "drift", "score": 0.5},
+            {"id": "s1", "label": "stable", "score": 0.6},
+            {"id": "s2", "label": "stable", "score": 0.5},
+        ]
+        chosen = best_threshold(rows)
+        assert chosen is not None
+        # Threshold 0.9 gives tp=1, fp=0, fn=1; threshold 0.5 gives
+        # tp=2, fp=2, fn=0. Both have exact F1 2/3, so higher recall wins.
+        self.assertEqual(chosen["threshold"], 0.5)
+        self.assertEqual(chosen["confusion"],
+                         {"tp": 2, "tn": 0, "fp": 2, "fn": 0})
+        self.assertEqual(chosen["recall"], 1.0)
+        same = [
+            {"id": "a", "label": "drift", "score": 0.9},
+            {"id": "b", "label": "stable", "score": 0.9},
+        ]
+        chosen_same = best_threshold(same)
+        assert chosen_same is not None
+        self.assertEqual(chosen_same["threshold"], 0.9)
+
     def test_malformed_rows_fail_loudly(self):
         bad_rows = (
             "not rows",
