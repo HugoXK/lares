@@ -3786,7 +3786,22 @@ class SceneContract:
             ["lar_1", "lar_2"],
         )
         again = self.repo.join_scene("scene_1", "lar_1", "narrator", 32.0)
-        self.assertEqual((again["role"], again["joined_at"]), ("narrator", 32.0))
+        self.assertEqual((again["role"], again["joined_at"]), ("narrator", 30.0))
+        self.assertEqual(
+            [row["character_id"] for row in self.repo.list_scene_members("scene_1")],
+            ["lar_1", "lar_2"],
+        )
+        # Replaying the same join neither moves the member nor rewrites
+        # the first join time, so the cast order stays stable.
+        replay = self.repo.join_scene("scene_1", "lar_1", "narrator", 99.0)
+        self.assertEqual((replay["role"], replay["joined_at"]), ("narrator", 30.0))
+        self.assertEqual(
+            [
+                (row["character_id"], row["joined_at"])
+                for row in self.repo.list_scene_members("scene_1")
+            ],
+            [("lar_1", 30.0), ("lar_2", 31.0)],
+        )
         self.assertEqual(len(self.repo.list_scene_members("scene_1")), 2)
         self.assertTrue(self.repo.remove_scene_member("scene_1", "lar_2"))
         self.assertFalse(self.repo.remove_scene_member("scene_1", "lar_2"))
@@ -3802,6 +3817,53 @@ class SceneContract:
             with self.assertRaises(BadRequest):
                 self.repo.join_scene(scene_id, character_id, role)
         self.assertEqual(first["role"], "lead")
+
+    def test_cast_is_tenant_scoped(self):
+        self.scene_fixture(tenant_id="t1")
+        for character_id, tenant_id in (("lar_2", "t2"), ("lar_3", "t1")):
+            self.repo.save_character(
+                {
+                    "id": character_id,
+                    "name": character_id,
+                    "card": {},
+                    "created_at": 2.0,
+                    "tenant_id": tenant_id,
+                }
+            )
+        joined = self.repo.join_scene(
+            "scene_1", "lar_3", "cast", 30.0, tenant_id="t1"
+        )
+        self.assertEqual(joined["character_id"], "lar_3")
+        # A foreign tenant cannot see the scene, so it can neither join nor
+        # remove members: the scene lookup refuses before any write.
+        for character_id in ("lar_1", "lar_2", "lar_missing"):
+            with self.assertRaises(BadRequest):
+                self.repo.join_scene(
+                    "scene_1", character_id, "cast", 40.0, tenant_id="t2"
+                )
+        # A foreign-tenant character cannot join this tenant's scene either.
+        with self.assertRaises(BadRequest):
+            self.repo.join_scene("scene_1", "lar_2", "cast", 40.0, tenant_id="t1")
+        self.assertEqual(
+            [
+                row["character_id"]
+                for row in self.repo.list_scene_members("scene_1", tenant_id="t1")
+            ],
+            ["lar_3"],
+        )
+        self.assertEqual(
+            self.repo.list_scene_members("scene_1", tenant_id="t2"), []
+        )
+        self.assertFalse(
+            self.repo.remove_scene_member("scene_1", "lar_3", tenant_id="t2")
+        )
+        self.assertEqual(
+            [
+                row["character_id"]
+                for row in self.repo.list_scene_members("scene_1", tenant_id="t1")
+            ],
+            ["lar_3"],
+        )
 
 
 class SceneSchemaTests(unittest.TestCase):
