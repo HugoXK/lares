@@ -100,12 +100,13 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate,security,recall}`
+- `{calibrate,all,verify,leaderboard,gate,security,recall,memory}`
 - `--redteam`: bench security: run the committed prompt-injection corpus
 - `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
 - `--baseline`
 - `--current`
+- `--report`: memory suite: write the report JSON to PATH (overwrites)
 - `--labels`: recall: labelled-neighbour fixture (default: tests/fixtures/recall_labels.json)
 - `--repeats`: recall: timed repetitions per query (default: 7)
 - `--write-baseline`: recall: write the current measurement as the pinned baseline
@@ -628,6 +629,20 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 
 - `-h, --help`: show this help message and exit
 - `--character`
+- `--tenant`
+- `--json`
+
+## lares relationships
+
+- `-h, --help`: show this help message and exit
+
+## lares relationships show
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--limit`: recent events to show (0-200)
+- `--now`: epoch seconds for the decay view (default: current clock)
 - `--tenant`
 - `--json`
 

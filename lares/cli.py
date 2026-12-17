@@ -261,6 +261,77 @@ def _bench_signing_key() -> Optional[str]:
     return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
 
 
+def _bench_memory(args: Optional[argparse.Namespace]) -> int:
+    """``bench memory`` and ``bench --suite memory`` share one path.
+
+    ``--min-recall`` wins over ``LARES_BENCH_MIN``, which wins over the suite's
+    own default; the floor takes the same values ``--min-recall`` does, so an
+    unreachable floor is a red run rather than a usage error. ``--report PATH``
+    writes the JSON that ``--json`` prints, so a run can be archived and
+    compared byte for byte.
+    """
+
+    import json
+
+    from .memorybench import DEFAULT_SEED, format_memory, run_memory_suite
+
+    min_recall = getattr(args, "min_recall", None)
+    if min_recall is not None:
+        try:
+            min_recall = float(min_recall)
+        except ValueError:
+            print("error: --min-recall must be a number", file=sys.stderr)
+            return 2
+    else:
+        raw_floor = (os.environ.get("LARES_BENCH_MIN") or "").strip()
+        if raw_floor:
+            try:
+                min_recall = float(raw_floor)
+            except ValueError:
+                print("error: LARES_BENCH_MIN must be a number", file=sys.stderr)
+                return 2
+    seed, holdout = DEFAULT_SEED, None
+    raw_seed = getattr(args, "seed", None)
+    if raw_seed is not None:
+        try:
+            seed = int(raw_seed)
+        except ValueError:
+            print("error: --seed must be an integer", file=sys.stderr)
+            return 2
+    raw_holdout = getattr(args, "holdout", None)
+    if raw_holdout is not None:
+        if raw_seed is None:
+            print("error: --holdout requires --seed", file=sys.stderr)
+            return 2
+        try:
+            holdout = float(raw_holdout)
+        except ValueError:
+            holdout = None
+        if holdout is None or not 0.0 < holdout < 1.0:
+            print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
+            return 2
+    path = getattr(args, "report_path", None)
+    if path:
+        parent = os.path.dirname(os.path.abspath(path))
+        if not os.path.isdir(parent):
+            print(f"error: report directory does not exist: {parent}", file=sys.stderr)
+            return 2
+    report = run_memory_suite(seed=seed, min_recall=min_recall, holdout=holdout)
+    payload = json.dumps(report, indent=2, sort_keys=True)
+    if path:
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
+        except OSError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+    if getattr(args, "json", False):
+        print(payload)
+    else:
+        print(format_memory(report))
+    return 0 if report["passed"] else 1
+
+
 def bench(args: Optional[argparse.Namespace] = None) -> int:
     """Run CompanionBench, or calibrate judge labels against human labels."""
 
@@ -269,6 +340,8 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     if cases_path and suite != "adversarial":
         print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
         return 2
+    if getattr(args, "mode", None) == "memory":
+        return _bench_memory(args)
     if getattr(args, "mode", None) == "security":
         from .redteam import DEFAULT_FIXTURE, format_redteam, run_redteam
 
@@ -333,43 +406,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         return 0 if report["passed"] else 1
 
     if suite == "memory":
-        from .memorybench import DEFAULT_SEED, format_memory, run_memory_suite
-
-        min_recall = getattr(args, "min_recall", None)
-        if min_recall is not None:
-            try:
-                min_recall = float(min_recall)
-            except ValueError:
-                print("error: --min-recall must be a number", file=sys.stderr)
-                return 2
-        seed, holdout = DEFAULT_SEED, None
-        raw_seed = getattr(args, "seed", None)
-        if raw_seed is not None:
-            try:
-                seed = int(raw_seed)
-            except ValueError:
-                print("error: --seed must be an integer", file=sys.stderr)
-                return 2
-        raw_holdout = getattr(args, "holdout", None)
-        if raw_holdout is not None:
-            if raw_seed is None:
-                print("error: --holdout requires --seed", file=sys.stderr)
-                return 2
-            try:
-                holdout = float(raw_holdout)
-            except ValueError:
-                holdout = None
-            if holdout is None or not 0.0 < holdout < 1.0:
-                print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
-                return 2
-        report = run_memory_suite(seed=seed, min_recall=min_recall, holdout=holdout)
-        if getattr(args, "json", False):
-            import json
-
-            print(json.dumps(report, indent=2, sort_keys=True))
-        else:
-            print(format_memory(report))
-        return 0 if report["passed"] else 1
+        return _bench_memory(args)
 
     if suite == "controls":
         from .controls import format_controls, run_controls_suite
@@ -2274,6 +2311,57 @@ def _audit_writes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _relationships(args: argparse.Namespace) -> int:
+    """Show one relationship's state, decayed view, and readable history (#29)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .relationships import (
+        RelationshipQueryError,
+        as_json,
+        check_event_limit,
+        format_relationship,
+        relationship_view,
+    )
+
+    def fail(message: str, code: str = "not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    if args.action != "show":
+        print(
+            "usage: lares relationships show --character <id> [--user <id>]",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        limit = check_event_limit(args.limit)
+    except RelationshipQueryError as error:
+        return fail(str(error), "bad_request")
+    repository = build_repository(Config.from_env())
+    try:
+        if repository.get_character(args.character, tenant_id=args.tenant) is None:
+            return fail("character not found")
+        view = relationship_view(
+            repository,
+            args.character,
+            args.user,
+            now=time.time() if args.now is None else args.now,
+            limit=limit,
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(as_json(view))
+    else:
+        print(format_relationship(view))
+    return 0
+
+
 def _drift(args: argparse.Namespace) -> int:
     """Print the persisted style baseline, z-scores and drift alarm."""
 
@@ -4119,6 +4207,7 @@ def build_parser() -> argparse.ArgumentParser:
             "gate",
             "security",
             "recall",
+            "memory",
         ],
         default=None,
     )
@@ -4135,6 +4224,13 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("report", nargs="?", default=None)
     bench_parser.add_argument("--baseline", default=None)
     bench_parser.add_argument("--current", default=None)
+    bench_parser.add_argument(
+        "--report",
+        dest="report_path",
+        default=None,
+        metavar="PATH",
+        help="memory suite: write the report JSON to PATH (overwrites)",
+    )
     bench_parser.add_argument(
         "--labels",
         default=None,
@@ -5033,6 +5129,28 @@ def build_parser() -> argparse.ArgumentParser:
     drift_report_parser.add_argument("--tenant", default=None)
     drift_report_parser.add_argument("--json", action="store_true")
 
+    relationships_parser = subparsers.add_parser(
+        "relationships",
+        help="show a relationship state, decayed view, and event history",
+    )
+    relationships_sub = relationships_parser.add_subparsers(dest="action")
+    relationships_show = relationships_sub.add_parser(
+        "show",
+        help="state, decayed dimensions, and recent events for one pair",
+    )
+    relationships_show.add_argument("--character", required=True)
+    relationships_show.add_argument("--user", default="keeper")
+    relationships_show.add_argument(
+        "--limit", type=int, default=20,
+        help="recent events to show (0-200)",
+    )
+    relationships_show.add_argument(
+        "--now", type=float, default=None,
+        help="epoch seconds for the decay view (default: current clock)",
+    )
+    relationships_show.add_argument("--tenant", default=None)
+    relationships_show.add_argument("--json", action="store_true")
+
     voice_parser = subparsers.add_parser(
         "voice", help="inspect a character's style profile and scene exemplars"
     )
@@ -5280,6 +5398,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "keys":
         return _keys(args)
+    if args.command == "relationships":
+        if args.action == "show":
+            return _relationships(args)
+        _subparser(parser, "relationships").print_help()
+        return 2
+
     if args.command == "drift":
         return _drift(args)
 

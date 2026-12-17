@@ -211,7 +211,7 @@ from .persona import (
 )
 from .pii import detect as detect_pii
 from .planner import plan as plan_proactive
-from .proactive import Candidate, relationship_utility
+from .proactive import Candidate, relationship_threshold, relationship_utility
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
 from .promptguard import (
@@ -528,6 +528,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "maintenance", "run"),
     ("v1", "maintenance", "schedule"),
     ("v1", "relationships", "{user_id}"),
+    ("v1", "worlds", "{world_id}", "facts"),
     ("v1", "proactive"),
     ("v1", "proactive", "decide"),
     ("v1", "events"),
@@ -731,6 +732,9 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "persona"), "chat:write"),
+    # Reading a world's facts is its own scope: a key that may chat must not
+    # inherit the operator's view of every world in the tenant (#30 P27d).
+    ("GET", ("v1", "worlds", "*", "facts"), "world:read"),
     # Reading your own principal needs no scope: it is how a caller checks
     # which key it is holding and what that key may do.
     ("GET", ("v1", "auth", "me"), ""),
@@ -9312,6 +9316,42 @@ class App:
         except relationship_reset.RelationshipResetError as error:
             raise ApiError(error.status, error.code, str(error)) from error
 
+    def get_world_facts(self, world_id: str) -> Dict[str, Any]:
+        """One world's facts for the caller's tenant (#30 P27d).
+
+        The payload carries ``private`` and ``secret`` fact text, so this is an
+        operator read and not a chat read: a session needs the ``admin`` role
+        and a key needs the ``world:read`` scope (or ``admin``). ``get_world``
+        is tenant-filtered and ``list_world_facts`` joins on the tenant, so a
+        world in another tenant is a 404 rather than an empty list: an id
+        cannot probe across tenants.
+        """
+
+        require_scope("world:read")
+        if current_principal().get("mode") != "api_key":
+            require_role("admin")
+        tenant_id = current_tenant()
+        world = self.repo.get_world(world_id, tenant_id=tenant_id)
+        if world is None:
+            raise ApiError(404, "world_not_found", "world not found")
+        return {
+            "world": {
+                "id": world["id"],
+                "name": world["name"],
+                "tenant_id": world.get("tenant_id") or tenant_id,
+            },
+            "facts": [
+                {
+                    "id": row["id"],
+                    "fact": row["fact"],
+                    "visibility": row["visibility"],
+                    "valid_from": row.get("valid_from"),
+                    "valid_to": row.get("valid_to"),
+                }
+                for row in self.repo.list_world_facts(world_id, tenant_id=tenant_id)
+            ],
+        }
+
     def get_relationship(
         self,
         character_id: str,
@@ -9499,6 +9539,11 @@ class App:
             for candidate in candidates:
                 candidate.trust = relationship["trust"]
                 candidate.tension = relationship["tension"]
+        threshold = relationship_threshold(
+            threshold,
+            trust=relationship["trust"] if relationship else 0.0,
+            tension=relationship["tension"] if relationship else 0.0,
+        )
 
         # The base policy already drops opt-outs, mute/snooze, quiet hours and
         # an explicit sent_today. Restraint is the second gate: it reads the
@@ -9632,6 +9677,7 @@ class App:
                     "relationship_tension": relationship["tension"] if relationship else 0.0,
                 }
             )
+        result["threshold"] = threshold
         if relationship is not None:
             result["relationship"] = relationship
 
@@ -11757,6 +11803,14 @@ class App:
                     delay=float(body.get("delay") or 0.0),
                     recurring_interval=interval,
                 )
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "worlds"]
+                and parts[3] == "facts"
+            ):
+                return 200, self.get_world_facts(parts[2])
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "relationships"]:
                 user_id = query.get("user_id", ["keeper"])[0]
