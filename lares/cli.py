@@ -4969,7 +4969,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--action",
         dest="decision_action",
         default=None,
-        help="decision action (memory_write, retrieval, safety_refusal)",
+        help="decision action (memory_write, retrieval, safety_refusal, world_knowledge)",
     )
     audit_decisions_parser.add_argument(
         "--since", default=None,

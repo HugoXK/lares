@@ -311,6 +311,8 @@ class PersonaVersionNotFound(LookupError):
         self.version_id = version_id
 
 
+class _PersonaBulkConflict(Exception):
+    """A bulk persona CAS lost a race; the caller rolls back the batch."""
 class PersonaExperimentNotFound(LookupError):
     """No persona experiment has the requested character and name (#28)."""
 
@@ -2822,6 +2824,11 @@ class Repository(Protocol):
         self, conversation_id: str, *, tenant_id: str,
         expected: Optional[str], target: str,
     ) -> bool: ...
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        """Atomically apply ``expected`` pins to ``target``; all or nothing."""
 
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
@@ -3838,6 +3845,26 @@ class InMemoryRepository(
             updated = copy.deepcopy(row)
             updated["persona_version_id"] = target
             self.conversations[conversation_id] = updated
+            return True
+
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        with self._list_lock:
+            rows = {}
+            for conversation_id, pin in expected.items():
+                row = self.conversations.get(str(conversation_id))
+                if (row is None
+                        or str(row.get("tenant_id") or "default") != str(tenant_id)
+                        or row.get("character_id") != character_id
+                        or row.get("persona_version_id") != pin):
+                    return False
+                rows[str(conversation_id)] = row
+            for conversation_id, row in rows.items():
+                updated = copy.deepcopy(row)
+                updated["persona_version_id"] = target
+                self.conversations[conversation_id] = updated
             return True
 
     def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
@@ -7768,6 +7795,26 @@ class SqliteRepository(
             "WHERE id = ? AND tenant_id = ? AND persona_version_id IS ?",
             (target, conversation_id, str(tenant_id or "default"), expected),
         ) > 0
+
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        try:
+            with self.transaction():
+                for conversation_id in sorted(expected):
+                    if not self._execute_count(
+                        "UPDATE conversations SET persona_version_id = ? "
+                        "WHERE id = ? AND tenant_id = ? AND character_id = ? "
+                        "AND persona_version_id IS ?",
+                        (target, str(conversation_id),
+                         str(tenant_id or "default"), character_id,
+                         expected[conversation_id]),
+                    ):
+                        raise _PersonaBulkConflict(str(conversation_id))
+        except _PersonaBulkConflict:
+            return False
+        return True
 
     @staticmethod
     def _conversation_from_row(row: sqlite3.Row) -> Dict[str, Any]:
