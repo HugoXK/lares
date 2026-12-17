@@ -9,6 +9,8 @@ event window without hiding how many events exist.
 from __future__ import annotations
 
 import json
+import math
+import time
 from typing import Any, Dict, List
 
 from .repository import RELATIONSHIP_DIMENSIONS
@@ -116,3 +118,65 @@ def relationship_view(
         "events_total": len(events),
         "event_limit": window,
     }
+
+
+def _stamp(value: Any) -> str:
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "-"
+
+
+def _delta_text(delta: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    for key in sorted(delta):
+        value = delta[key]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if math.isfinite(float(value)):
+                parts.append(f"{key}={float(value):+.3f}")
+                continue
+        parts.append(f"{key}={value}")
+    return " ".join(parts)
+
+
+def format_relationship(view: Dict[str, Any]) -> str:
+    """Render a read model for operators as state plus readable history."""
+
+    decayed = view["decayed"]
+    lines = [
+        f"character: {view['character_id']}",
+        f"user: {view['user_id']}",
+        "state: trust={:.3f} intimacy={:.3f} tension={:.3f}".format(
+            view["trust"], view["intimacy"], view["tension"]
+        ),
+        "decayed: trust={:.3f} intimacy={:.3f} tension={:.3f}".format(
+            decayed["trust"], decayed["intimacy"], decayed["tension"]
+        ),
+        "affinity: {:.3f}  level: {}  interactions: {}".format(
+            float(view["affinity"]), view["level"], view["interactions"]
+        ),
+        "as_of: {}".format(_stamp(view["as_of"])),
+    ]
+    recent = view["events"]
+    lines.append(
+        "events: {} shown of {} (limit {})".format(
+            len(recent), view["events_total"], view["event_limit"]
+        )
+    )
+    for event in recent:
+        delta = _delta_text(event["delta"])
+        line = "  {}  {}  turn={}".format(
+            _stamp(event["created_at"]), event["type"], event["source_turn"]
+        )
+        if event.get("conversation_id"):
+            line += "  conversation={}".format(event["conversation_id"])
+        if delta:
+            line += "  " + delta
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def as_json(view: Dict[str, Any]) -> str:
+    """Stable JSON serialisation shared by CLI output and tests."""
+
+    return json.dumps(view, ensure_ascii=False, sort_keys=True)

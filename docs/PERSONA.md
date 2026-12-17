@@ -181,8 +181,9 @@ keeps its arm across restarts. `assignment_record` returns the exposure fields
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
 `ExperimentError`.
 
-Operators can inspect the stored state, its decayed view, and the decoded recent
-event log with `GET /v1/relationships/{characterId}`.
+Operators can inspect the stored state, its decayed view, and the decoded
+recent event log with `GET /v1/relationships/{characterId}` or
+`lares relationships show --character <id> --user <id>`.
 
 ## Relationship transitions
 
