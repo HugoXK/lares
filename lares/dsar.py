@@ -75,6 +75,15 @@ ERASE_COVERED: Dict[str, str] = {
     # Selection is through the erased conversation ids (``turn_id`` starts with
     # ``<conversation>:``), so an erase removes the bytes, not just the lookup.
     "stream_frames": "stream_frames",
+    # #46: the asset row holds the bytes and the scan evidence; deleting the
+    # row deletes the media. Selection is the uploader's ``user_id``, not the
+    # tenant, so a tenant's other members keep their own uploads.
+    "media_assets": "media_assets",
+    # #46: a decision is about the uploader's asset. Erase removes the chain
+    # before the asset it points at; the reviewer is staff, not the subject.
+    "media_reviews": "media_reviews",
+    # #28: experiment exposure rows name a conversation and go with it.
+    "persona_exposures": "conversations",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -123,7 +132,17 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "character-owned immutable spec history; no user_id column and a "
         "subject erase has no row to select (#28)"
     ),
+    "persona_experiments": (
+        "character-owned immutable experiment definitions; no user_id column "
+        "and a subject erase has no row to select (#28)"
+    ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    # #27 P24a: exemplar text is keyed by character_id and carries no user_id,
+    # the same class as characters/lore; a subject erase has no row to select.
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; the row carries "
+        "no user column, so a subject erase has no row to select (#27 P24a)"
+    ),
     # #30: a world is tenant content shared by every character in a scene, and
     # a knowledge edge is keyed by character, not by a subject; neither has a
     # user_id, so an erase has no row to select (a world section is follow-up).
@@ -219,6 +238,16 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "transient replay frames of messages the conversation section already "
         "carries; exporting them again would duplicate the same text (#625)"
     ),
+    # #46: bytes are not JSON. Erase removes the asset and its decision chain;
+    # a download section belongs with the media API (follow-up on the card).
+    "media_assets": (
+        "raw image/audio bytes and their moderation decision; erase deletes "
+        "them, but the JSON envelope does not carry binary payloads (#46)"
+    ),
+    "media_reviews": (
+        "review decisions reference the asset; the asset and its chain are "
+        "erased together, and the owner reads them through the audit CLI (#46)"
+    ),
     # #234: counters and lease slots carry no subject content to return.
     "rate_limit_buckets": (
         "refilling counters over caller-chosen bucket keys; nothing here is a "
@@ -293,12 +322,24 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "immutable character-owned spec history; it has no user linkage, so "
         "there is nothing to return for one subject (#28)"
     ),
+    "persona_experiments": (
+        "immutable character-owned experiment definitions; no user linkage, "
+        "so there is nothing to return for one subject (#28)"
+    ),
+    "persona_exposures": (
+        "per-conversation arm assignment erased with the conversation; it "
+        "carries ids and hashes, not subject content (#28)"
+    ),
     # #30: world data is shared scene material, not one subject's record. No
     # world export API exists yet; `lares world show` is the follow-up.
     "worlds": "tenant-owned world name; belongs to no single subject (#30)",
     "world_facts": "world truth read by a whole scene, not one subject (#30)",
     "character_knowledge": "a character's secret edges; exporting them would leak scene secrets (#30)",
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; there is no user "
+        "linkage to export for one subject (#27 P24a)"
+    ),
     # #58 / #397: derived scheduling state; nothing to return for a subject.
     "queue_tenants": (
         "per-tenant deficit counters that only order claims; they hold no "
@@ -369,6 +410,14 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "turn_records": (
         "turn_records: derived from the exported messages and retrieval "
         "snapshot; its prompt can quote a relic the subject does not own (#56)"
+    ),
+    "media_assets": (
+        "media_assets: erase deletes the bytes and the decision chain; the JSON "
+        "envelope does not carry binary payloads (#46)"
+    ),
+    "media_reviews": (
+        "media_reviews: erase deletes the chain with the asset; decisions are "
+        "audit evidence, retrievable through ``lares audit media`` (#46)"
     ),
     "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
     "messages": "carried by conversations: every conversation embeds its messages",

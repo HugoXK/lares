@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -23,6 +24,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -1074,6 +1076,159 @@ POSTGRES_V35_AUDIT = (
     "ON audit_ledger (tenant_id, seq)",
 )
 
+# v36 (#27): the voice exemplar bank. One row is a sanitised, consented text
+# sample tagged with the scenes it fits; ``style_json`` stores
+# ``compute_style_vector`` as a sorted-key JSON object so selection compares
+# vectors without re-reading text. The row carries no user id (the character is
+# the scope), and ``consent`` is INTEGER on both engines so one row shape reads
+# back the same everywhere. Only ``consent = 1`` is selectable.
+_V36_VOICE_EXEMPLAR_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS voice_exemplars ("
+    "id TEXT PRIMARY KEY, "
+    "character_id TEXT NOT NULL, "
+    "scene_tags TEXT NOT NULL, "
+    "text TEXT NOT NULL, "
+    "source TEXT NOT NULL, "
+    "consent INTEGER NOT NULL, "
+    "style_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_voice_exemplars_character "
+    "ON voice_exemplars(character_id, scene_tags)",
+)
+MIGRATION_V36_VOICE_EXEMPLARS = (
+    ";\n".join(_V36_VOICE_EXEMPLAR_STATEMENTS) + ";"
+)
+POSTGRES_V36_VOICE_EXEMPLARS = _V36_VOICE_EXEMPLAR_STATEMENTS
+# #46 (P43): media is unsafe until a scan approves it. The asset row keeps the
+# bytes and the scan evidence in one place so a review, an erase or a retention
+# sweep is one statement. ``sha256`` is unique per tenant, not globally: a
+# dedupe hit must never hand tenant B the id of tenant A's upload. ``user_id``
+# is the DSAR key; ``tenant_id`` is the access-control key, so neither can be
+# derived from the other. ``content`` is BLOB (SQLite) / BYTEA (Postgres).
+# Main took v26..v36 while this branch waited, so the store lands as v37.
+MIGRATION_V37_MEDIA = """
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    scan_labels TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL DEFAULT '',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    content BLOB NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL,
+    retention_until REAL NOT NULL,
+    UNIQUE (tenant_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state
+    ON media_assets(tenant_id, state);
+CREATE INDEX IF NOT EXISTS idx_media_assets_retention
+    ON media_assets(tenant_id, retention_until);
+"""
+POSTGRES_V37_MEDIA = (
+    "CREATE TABLE IF NOT EXISTS media_assets ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, "
+    "user_id TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime TEXT NOT NULL, "
+    "size BIGINT NOT NULL, state TEXT NOT NULL, "
+    "scan_labels TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '', "
+    "decision_reason TEXT NOT NULL DEFAULT '', content BYTEA NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, decided_at DOUBLE PRECISION, "
+    "retention_until DOUBLE PRECISION NOT NULL, UNIQUE (tenant_id, sha256))",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state "
+    "ON media_assets(tenant_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
+    "ON media_assets(tenant_id, retention_until)",
+)
+# #46 (P43): the review chain. The evidence is append-only: a row is written
+# once with who decided what, on which asset, and when it was opened, and a
+# later save resolves the same row in place (state, decision, note, decided_at)
+# on one column whitelist shared by every adapter. The asset row keeps the
+# current state, and this table keeps the path, so ``lares audit media --asset``
+# can reconstruct it without rewriting who reviewed what. ``decision_id`` is the audit handle; ``tenant_id`` keeps a queue
+# query inside one tenant even when two tenants store the same digest.
+MIGRATION_V38_MEDIA_REVIEWS = """
+CREATE TABLE IF NOT EXISTS media_reviews (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    queue TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_queue
+    ON media_reviews(tenant_id, queue, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_asset
+    ON media_reviews(tenant_id, asset_id, created_at);
+"""
+POSTGRES_V38_MEDIA_REVIEWS = (
+    "CREATE TABLE IF NOT EXISTS media_reviews ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, asset_id TEXT NOT NULL, "
+    "queue TEXT NOT NULL, state TEXT NOT NULL, reviewer TEXT NOT NULL, "
+    "decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', "
+    "decision_id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "decided_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_queue "
+    "ON media_reviews(tenant_id, queue, state, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_asset "
+    "ON media_reviews(tenant_id, asset_id, created_at)",
+)
+
+# P25g (#28): immutable experiment definitions (unique by character and name)
+# plus one exposure per (experiment, conversation), so replay is idempotent.
+MIGRATION_V39_PERSONA_EXPERIMENTS = """
+CREATE TABLE IF NOT EXISTS persona_experiments (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition_hash TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    UNIQUE(character_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_experiments_character
+    ON persona_experiments(character_id, created_at);
+CREATE TABLE IF NOT EXISTS persona_exposures (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    arm TEXT NOT NULL,
+    persona_version_id TEXT NOT NULL,
+    algorithm TEXT NOT NULL,
+    experiment_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(experiment_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation
+    ON persona_exposures(conversation_id, created_at);
+"""
+_V39_PERSONA_EXPERIMENTS_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS persona_experiments ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, name TEXT NOT NULL, "
+    "definition_hash TEXT NOT NULL, definition_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, "
+    "UNIQUE(character_id, name))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS persona_exposures ("
+    "id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, "
+    "conversation_id TEXT NOT NULL, arm TEXT NOT NULL, "
+    "persona_version_id TEXT NOT NULL, algorithm TEXT NOT NULL, "
+    "experiment_hash TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "UNIQUE(experiment_id, conversation_id))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+)
+POSTGRES_V39_PERSONA_EXPERIMENTS = _V39_PERSONA_EXPERIMENTS_STATEMENTS
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1429,18 +1584,203 @@ def persona_spec_from_card(card: Any) -> Dict[str, Any]:
     return spec.get("data") if isinstance(spec.get("data"), dict) else spec
 
 
-def next_persona_semver(semvers: Iterable[str]) -> str:
+def _semver_tuple(semver: Any) -> Tuple[int, int, int]:
+    try:
+        parts = tuple(int(part) for part in str(semver).split(".")[:3])
+    except (TypeError, ValueError):
+        return (0, 0, 0)
+    return parts if len(parts) == 3 else (0, 0, 0)
+
+
+def latest_persona_spec(rows: Iterable[Mapping[str, Any]]) -> Any:
+    """The spec of the highest-semver version, or ``None`` when absent."""
+
+    ordered = list(rows)
+    if not ordered:
+        return None
+    row = max(
+        ordered,
+        key=lambda item: (
+            _semver_tuple(item.get("semver")),
+            float(item.get("created_at") or 0.0),
+        ),
+    )
+    return row.get("spec")
+
+
+def _semver_is_mapping(value: Any) -> bool:
+    return isinstance(value, Mapping)
+
+
+def _semver_is_list(value: Any) -> bool:
+    return isinstance(value, (list, tuple))
+
+
+def _semver_container_kind(value: Any) -> str:
+    if _semver_is_mapping(value):
+        return "mapping"
+    if _semver_is_list(value):
+        return "list"
+    return "scalar"
+
+
+def _semver_list_key(value: Any) -> str:
+    try:
+        return canonical_spec_json(value)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _semver_mapping_identity(value: Mapping) -> Optional[str]:
+    if "id" not in value or value["id"] is None:
+        return None
+    return _semver_list_key(value["id"])
+
+
+def _semver_pair_containers(
+    previous: List[Any], current: List[Any], kind: str
+) -> List[Tuple[Any, Any]]:
+    """Pair edited containers only when they share stable identity.
+
+    Mapping entries are paired by the canonical value of their ``id`` key.
+    Entries without an ``id``, or with different ids, are treated as a
+    removal and an addition rather than an in-place edit.
+    """
+
+    if kind != "mapping":
+        left = sorted(previous, key=_semver_list_key)
+        right = sorted(current, key=_semver_list_key)
+        return list(zip(left, right))
+
+    old_by_identity: Dict[str, List[Any]] = {}
+    new_by_identity: Dict[str, List[Any]] = {}
+    for item in previous:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            old_by_identity.setdefault(identity, []).append(item)
+    for item in current:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            new_by_identity.setdefault(identity, []).append(item)
+
+    pairs: List[Tuple[Any, Any]] = []
+    for identity in sorted(set(old_by_identity) & set(new_by_identity)):
+        old_bucket = sorted(old_by_identity[identity], key=_semver_list_key)
+        new_bucket = sorted(new_by_identity[identity], key=_semver_list_key)
+        pairs.extend(zip(old_bucket, new_bucket))
+    return pairs
+
+
+def _semver_mapping_bump(previous: Mapping, current: Mapping) -> str:
+    removed = set(previous) - set(current)
+    if removed:
+        return "major"
+    bump = "minor" if set(current) - set(previous) else "patch"
+    for key in set(previous) & set(current):
+        nested = _semver_value_bump(previous[key], current[key])
+        if nested == "major":
+            return "major"
+        if nested == "minor":
+            bump = "minor"
+    return bump
+
+
+def _semver_value_bump(previous: Any, current: Any) -> str:
+    old_kind = _semver_container_kind(previous)
+    new_kind = _semver_container_kind(current)
+    if old_kind != new_kind:
+        return "major"
+    if old_kind == "mapping":
+        return _semver_mapping_bump(previous, current)
+    if old_kind == "list":
+        return _semver_list_bump(previous, current)
+    return "patch"
+
+
+def _semver_list_bump(previous: Sequence, current: Sequence) -> str:
+    old_items = list(previous)
+    new_items = list(current)
+    old_keys = [_semver_list_key(item) for item in old_items]
+    new_keys = [_semver_list_key(item) for item in new_items]
+
+    # Remove exact multiset matches first so duplicates and reordering are
+    # count-aware; what remains is either added/removed or edited in place.
+    remaining_new = Counter(new_keys)
+    old_left: List[Any] = []
+    for item, key in zip(old_items, old_keys):
+        if remaining_new[key] > 0:
+            remaining_new[key] -= 1
+        else:
+            old_left.append(item)
+    remaining_old = Counter(old_keys)
+    new_left: List[Any] = []
+    for item, key in zip(new_items, new_keys):
+        if remaining_old[key] > 0:
+            remaining_old[key] -= 1
+        else:
+            new_left.append(item)
+
+    if not old_left and not new_left:
+        return "patch"
+
+    bump = "patch"
+    for item in old_left:
+        if _semver_container_kind(item) == "scalar":
+            return "major"
+    for item in new_left:
+        if _semver_container_kind(item) == "scalar":
+            bump = "minor"
+
+    for kind in ("mapping", "list"):
+        old_group = [item for item in old_left
+                     if _semver_container_kind(item) == kind]
+        new_group = [item for item in new_left
+                     if _semver_container_kind(item) == kind]
+        if not old_group and not new_group:
+            continue
+        pairs = _semver_pair_containers(old_group, new_group, kind)
+        if len(old_group) > len(pairs):
+            return "major"
+        if len(new_group) > len(pairs):
+            bump = "minor"
+        for old, new in pairs:
+            nested = _semver_value_bump(old, new)
+            if nested == "major":
+                return "major"
+            if nested == "minor":
+                bump = "minor"
+    return bump
+
+
+def persona_semver_bump(previous: Any, current: Any) -> str:
+    """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
+
+    Removing a key/list entry (including one duplicate occurrence) or changing
+    a container type, at the top level or nested, is incompatible (major);
+    adding a key/list entry is compatible (minor); changing scalar values or
+    order is a patch. Nested mappings and lists, including mappings inside
+    lists, are inspected recursively; list mappings are paired only when they
+    share the same ``id``.
+    """
+
+    return _semver_value_bump(previous, current)
+
+def next_persona_semver(
+    semvers: Iterable[str], previous: Any = None, spec: Any = None
+) -> str:
+    """Next version: initial 1.0.0, otherwise bump from the spec diff."""
+
     best = (0, 0, 0)
     for semver in semvers:
-        try:
-            parts = tuple(int(part) for part in str(semver).split(".")[:3])
-        except (TypeError, ValueError):
-            continue
-        if len(parts) == 3 and parts > best:
-            best = parts
-    return "1.0.0" if best == (0, 0, 0) else "%d.%d.%d" % (
-        best[0], best[1], best[2] + 1
-    )
+        best = max(best, _semver_tuple(semver))
+    if best == (0, 0, 0):
+        return "1.0.0"
+    bump = persona_semver_bump(previous, spec) if previous is not None else "patch"
+    if bump == "major":
+        return "%d.0.0" % (best[0] + 1)
+    if bump == "minor":
+        return "%d.%d.0" % (best[0], best[1] + 1)
+    return "%d.%d.%d" % (best[0], best[1], best[2] + 1)
 
 
 def persona_version_id(character_id: str, spec_hash: str) -> str:
@@ -1999,6 +2339,33 @@ def _inbox_items_exist(conn: Any) -> None:
         raise RuntimeError("v28 did not build inbox_items")
 
 
+def _voice_exemplars_exist(conn: Any) -> None:
+    """v26 post-check: the step recorded last really built ``voice_exemplars``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "voice_exemplars" not in names:
+        raise RuntimeError("v26 did not build voice_exemplars")
+
+
+def _persona_experiments_exist(conn: Any) -> None:
+    """v39 post-check: the experiment catalog and exposure ledger exist."""
+
+    missing = [
+        name
+        for name in ("persona_experiments", "persona_exposures")
+        if not _table_exists(conn, name)
+    ]
+    if missing:
+        raise RuntimeError(f"v39 post-check: missing table(s) {missing}")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -2016,7 +2383,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 39
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2234,6 +2601,32 @@ STEPS: Tuple[Migration, ...] = (
         "audit ledger",
         (MIGRATION_V35_AUDIT,),
         POSTGRES_V35_AUDIT,
+    ),
+    Migration(
+        36,
+        "voice exemplars",
+        (MIGRATION_V36_VOICE_EXEMPLARS,),
+        POSTGRES_V36_VOICE_EXEMPLARS,
+        check_fn=_voice_exemplars_exist,
+    ),
+    Migration(
+        37,
+        "media quarantine store",
+        (MIGRATION_V37_MEDIA,),
+        POSTGRES_V37_MEDIA,
+    ),
+    Migration(
+        38,
+        "media review chain",
+        (MIGRATION_V38_MEDIA_REVIEWS,),
+        POSTGRES_V38_MEDIA_REVIEWS,
+    ),
+    Migration(
+        39,
+        "persona experiments and exposure ledger",
+        (MIGRATION_V39_PERSONA_EXPERIMENTS,),
+        POSTGRES_V39_PERSONA_EXPERIMENTS,
+        check_fn=_persona_experiments_exist,
     ),
 )
 

@@ -25,6 +25,7 @@ SCOPES: Tuple[str, ...] = (
     "chat:read",
     "memory:read",
     "memory:write",
+    "world:read",
     "admin",
     "billing:read",
 )

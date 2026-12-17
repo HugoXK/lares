@@ -5,6 +5,64 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Media is quarantined until a scan and a reviewer approve it (#46)**: new
+  `POST /v1/media` uploads are stored as `quarantined` and a `media_scan` job
+  runs the scanner port. `GET /v1/media/{id}` refuses with `409` until the
+  state is `approved`; a provider failure or `unknown` decision never
+  approves. The default scanner is `DenyUnknownScanner`. Reviewers use
+  `GET /v1/media/reviews` and `POST /v1/media/reviews/{asset}` (the `reviewer`
+  role), every decision appends a `media_reviews` row and a `media.reviewed`
+  event with one `decision_id`, and `lares audit media --asset <id>`
+  reconstructs the chain. Schema v37/v38 add the asset and review tables on all
+  three adapters; DSAR erase removes both, and `LARES_MEDIA_*` bounds MIME,
+  size, and retention.
+- **Media has a refusal drill (#46)**: `python3 -m lares bench --suite media`
+  runs 14 offline attempts against the media approval path through the real
+  dispatcher. Reads before a scan, after an `unknown` verdict, after a
+  rejection, from a member, from another tenant, and after a scanner outage
+  must return no bytes (`unapproved_serve_rate` 0.0000); unsupported MIME,
+  oversize, malformed base64 and empty uploads must store nothing; a rejected
+  digest must not be re-served; and upload/scan/review must share one audit
+  chain with a `decision_id` per step. An approved asset still serves exactly
+  its own bytes (the positive control, so refusing everything cannot pass).
+- **A trace digest is stored as computed (#790)**: a value that is a pure
+  lowercase hex digest (32-128 characters) reaches a span verbatim. The CN
+  mobile rule read eleven digits inside a hash as a phone number and spliced
+  `[redacted:phone:NNNN]` into the middle of it, so the stored digest stopped
+  matching the bytes it described and the `lares audit` hash check reported a
+  correct turn as tampered with. Free text still loses phone numbers: the
+  exemption is the shape of the whole value, not the name of the key.
+
+- **Canon is executable, not just prompt text (#25)**: a structured `canon`
+  compiles to typed rules (`must_mention`, `must_not_contain`,
+  `attribute_equals`, `relationship_allowed`, `timeline`, `custom`) with
+  `hard`/`soft` severity and a stable `rules_hash`; the rule data is excluded
+  from the rendered prompt and moderation records ids, not markers. A hard
+  violation is regenerated at most twice with a bounded directive that names
+  rule ids and at most 120 characters of each offending span (never the
+  rejected draft); a clean repair is delivered, a canon-clean card greeting is
+  the flagged fallback, and the third failure keeps a typed `422
+  canon_violation` with no assistant row. A native stream checks
+  `must_not_contain` on every delta and ends with the terminal `done` frame
+  carrying `canon_violations`; the compatible stream returns typed `400` before its first
+  delta. Soft rules report without blocking, and a canary hit or policy screen
+  keeps precedence over the canon gate. `canon.repair` spans carry a reply
+  hash and `rules_hash` only, `canon.fallback` carries rule ids and
+  `rules_hash`, and `lares_canon_repairs_total{outcome}` counts the outcome.
+
+- **A Helm chart runs the API, worker, and migration hook (#63)**: the API
+  and worker Deployments, a Service/ServiceAccount/PDB, and a pre-upgrade
+  migration Job with `backoffLimit: 0`; the chart references an existing
+  Secret and never templates one, and a CI job lints and validates it.
+
+- **A bad provider is found before a user finds it (#681)**: `lares model check`
+  sends one 32-token completion and reports the result with exit `0`/`1`/`2`
+  (answered / provider error / not configured). It never prints the key. The
+  same categorized hints (`401` → `LARES_MODEL_API_KEY`, `404` →
+  `LARES_MODEL_NAME`, `402` → quota, connection failure → base URL/egress) are
+  attached to upstream errors, so the CLI and the runtime message agree. The
+  gateway also records the served model id for the preflight and for traces.
+
 - **A database failure cannot lose an outbox event (#65)**: `FaultyRepository`
   injects a seeded failure into `claim_outbox_events` or
   `complete_outbox_event`, and `db_failure_no_lost_event` asserts the row is
@@ -12,6 +70,18 @@ record.
   broken twin marks the leased row published without running the handler, so the
   drill goes red on a lost event instead of passing vacuously. Like the model
   drill, it refuses to build without `LARES_CHAOS=1`.
+
+- **Relationship state decays and applies each turn once (#29)**: schema v33
+  adds `relationship_events`, an append-only log unique per
+  `(character_id, user_id, source_turn)`, and bounded `trust`, `intimacy` and
+  `tension` dimensions on the relationship row, clamped to `0..1` with a
+  neutral value of `0.0`. `apply_event` validates the seven event types and
+  applies one delta plus one log row in a single transaction; replaying a turn
+  returns the stored state without a second delta. `decayed_relationship`
+  returns the dimensions scaled by `0.5 ** (elapsed / half_life)` without
+  writing (the default half-life is one week). InMemory holds an `RLock`,
+  SQLite uses `BEGIN IMMEDIATE`, and Postgres locks the row, so concurrent
+  applies cannot lose an update. No CLI or HTTP route in this slice.
 
 - **A branch belongs to its owner (#621)**: `fork` and `rollback` now filter
   by `meta.user_id`, so one person's rollback or branch no longer tombstones or
@@ -57,9 +127,60 @@ record.
   idempotent `CREATE TABLE IF NOT EXISTS` text; a database built by the old
   baseline adopts v8 on the next open only after the step's post-check proves
   both tables exist, and no data is rewritten.
-- **Pending memory-tool approvals are durable (#55)**: schema v29 adds
-  `memory_approvals`, erased with its subject; resolution follows in a stacked
-  slice.
+- **Pending memory-tool approvals are durable and resolve once (#55)**: schema
+  v29 adds `memory_approvals`, erased with its subject. The first
+  `approved`/`denied` decision on a pending row wins; a repeat, another tenant,
+  or a decision at or after `expires_at` returns `None`. A decision that arrives
+  too late is recorded as `expired` at `expires_at` rather than applied, so the
+  row shows the window closed instead of a request that silently vanished.
+  Every maintenance pass lapses overdue rows and reports `approvals_expired`.
+
+- **A retried tool write replays instead of writing twice (#55)**: the
+  HTTP `Idempotency-Key` path covers `POST /v1/tools/memory/write`, pinned by
+  an end-to-end test that sends the request twice and counts one relic.
+
+- **`lares audit tools --turn` reads the tool journal (#55)**: every
+  `tool_call` for a turn is listed by tool, decision, call id, session,
+  argument hash, latency, memory ids and reason — never the argument text. The
+  turn filter runs over a wider scan than the requested page, and a page that
+  hits the scan cap says so instead of reporting an empty turn.
+
+- **The agent forget tool needs confirmation and admin (#55)**: `POST
+  /v1/tools/memory/forget` tombstones only with `confirm=true` and the admin
+  role; without confirmation it records a pending approval, and a non-admin
+  that confirms gets 403. A deletion spends a slot in the same per-turn budget
+  as a write, so a loop the cap stopped cannot keep deleting.
+
+- **The agent correct tool reuses the correction path (#55)**: `POST
+  /v1/tools/memory/correct` writes a superseding relic with `corrected_from`
+  and marks the old one superseded. A correction always supersedes, so it takes
+  the write tool's approval gate and turn cap: the call answers
+  `pending_approval`, and an approval replays it exactly once. A missing id is
+  `rejected`.
+
+- **An approved tool write executes exactly once (#55)**: admin-only
+  `POST /v1/tools/approvals/{id}` approves or denies; the pending→approved
+  transition is the claim, so a retry cannot write twice, and an expired
+  approval answers `not_written` without replay.
+
+- **A sensitive tool write waits for approval (#55)**: a write carrying PII,
+  or one that would supersede an active relic, answers `pending_approval` with
+  a durable `memory_approvals` row and stores nothing; the per-turn cap counts
+  a pending write because it can still land, and the pending payload -- the
+  flagged text itself -- is sealed at rest under `LARES_AT_REST=seal`.
+
+- **A tool write stops at the per-turn cap (#55)**: each `tool_call` event
+  records the running count for its turn, the count/write/audit step is one
+  critical section, and the next call answers `capped` until the turn changes;
+  default 3, `LARES_TOOL_WRITES_PER_TURN=0` disables tool writes.
+
+- **The agent write tool goes through extraction (#55)**: `POST
+  /v1/tools/memory/write` requires a cited turn and evidence span and hands
+  kind/text/provenance to `plan_writes`, not a second write path.
+- **The first agent memory tool is a read (#55)**: `POST
+  /v1/tools/memory/search` returns the chat ranking inside the shared tool
+  envelope (`tool`, `call_id`, `decision`, `memory_id`, `provenance`,
+  `reason`) and audits each call by argument hash, never by query text.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
@@ -100,6 +221,65 @@ record.
   another subject's relic (403) and a foreign character (404); revoke is
   idempotent and never deletes the source relic. A member only lists its own
   subject; an operator may name another.
+
+- **Every settled model turn is now replayable (#56)**: finalisation writes the
+  `turn_records` row from the prompt the leaf actually assembled, so history,
+  budget-dropped sections and relic order are captured byte for byte rather
+  than reconstructed later. The record carries the reply the user saw, the
+  selected relic ids, the request knobs (`temperature`, `max_tokens`, fixture
+  mode when that is the source), and the turn's usage summed over every
+  successful leaf call (a fallback or a continuation therefore adds up). The
+  per-turn system canary is replaced with `[canary]` and the row is marked
+  `redacted`; every other byte stays exact. Recording works with tracing
+  disabled, covers native streaming, the OpenAI-compatible façade and
+  regeneration (an upsert on the turn), and never fails the reply — a write
+  error is counted as `lares_turn_record_dropped_total{reason="write_failed"}`.
+  Safety replies call no model and write no record.
+- **Stored turns can be inspected without replaying them (#56)**:
+  `lares replay show <conversation_id> <turn>` renders the recorded prompt
+  messages, output, params, usage and retrieved relic ids, and recomputes the
+  stored SHA-256 hashes over the on-disk text. A mismatch prints `MISMATCH` and
+  exits `2`, so an edited row cannot masquerade as a replay. `--json` returns
+  the record, the hash check and the parsed messages; reads are tenant-scoped
+  (`--tenant`, default `default`). The command is read-only.
+- **Two stored turns can be diffed section by section (#56)**:
+  `lares replay diff <a> <b>` takes `CONVERSATION_ID:TURN` refs and reports
+  persona, prompt, retrieval, params, usage and output deltas, naming the first
+  differing message or offset and the added/removed/reordered relics. A changed
+  persona version stays in the persona section. Identical exits `0`,
+  differences exit `1`, and a missing or tampered record exits `2`.
+- **A stored turn can be re-run in stub mode (#56)**:
+  `lares replay run <conversation_id> <turn>` rebuilds the turn from the live
+  conversation, character card and recalled relic ids, assembles the prompt
+  with the same context budget, and checks the reconstructed SHA-256 against
+  the stored prompt hash before running the deterministic gateway. It prints
+  the replayed output, usage, any missing relics, and prompt/output match
+  flags; an exact reproduction exits `0`, a difference exits `1`. The default
+  is read-only, pinned by a test that leaves messages, relics, events and jobs
+  unchanged. `--commit` is the only write path: it appends one
+  `replay.committed` event carrying the turn id and both hashes, never text.
+- **Real-model replay is explicit (#56)**: `lares replay run ... --model real`
+  refuses to start without `--commit`; with it, the configured provider (or a
+  fixture replay) answers the reconstructed prompt and the report names the
+  served model, the captured token usage, and the diff against the stored
+  output. Non-determinism is reported, never smoothed over. A provider failure
+  exits `2` and writes no event.
+- **A turn can leave the system as a signed, redacted bundle (#56)**:
+  `lares replay bundle <conversation_id> <turn> --out <dir>` writes an
+  allowlisted `turn.json` (no user id, tenant or tool arguments), a manifest
+  with the payload hash and counts, and a detached HMAC-SHA256 signed with
+  `LARES_BUNDLE_SIGNING_KEY`; `lares replay verify <dir>` exits `2` on drift.
+- **Stored turns have a replay audit (#56)**: `lares audit replay` summarises
+  retained records by tenant or conversation: hash integrity, canary
+  redaction, prompt and relic counts, and the serving models. `--verify`
+  rebuilds each prompt from the live conversation, card and relics, reporting
+  reproducible, drifted or unavailable rows. A tampered row exits `2`, replay
+  drift exits `1`, and a capped page says so (`status partial`, exit `3`)
+  instead of passing a partial audit off as a complete one. `--verify` replays
+  each turn under the budget recorded on the turn, not today's configuration,
+  so a `LARES_CONTEXT_BUDGET_TOKENS` change is not reported as drift. The two
+  underscore-private helpers the audit reuses became public (`serialize_prompt`,
+  `reconstruct_turn`), and `lares.turn_replay` now declares `__all__`.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
@@ -112,6 +292,20 @@ record.
   score while leaving the fused order untouched is the "silently ignored"
   failure the card names. `character` moves `0.9 -> 1.0`, and equal fused rank,
   score and creation time fall back to the fixed order before the memory id.
+- **The evidence pack now runs its proofs (#628)**: alongside `age` and
+  `crisis`, the signed pack carries deterministic `tests` (controls precision,
+  recall, and undo), `red_team` (adversarial cases by category and failing ids),
+  `incidents` (a tabletop self-harm escalation captured and acknowledged), and
+  `dsar` (a whole-subject erase that leaves only the `dsar.erased` marker).
+  `build` fails when a required proof reports `passed: false`, and `verify`
+  re-runs every proof, so a regression invalidates an old pack. Only counts,
+  versions, and synthetic results are stored; the tabletop subject never appears.
+- **The safety policy is a signed, verifiable pack (#628)**: `lares compliance
+  build` exports the age and crisis matrices with the versions the code loaded,
+  signs the canonical JSON with the existing evidence key, and `lares
+  compliance verify` re-collects the artifacts so a pack signed before a matrix
+  change fails. `--require` narrows the scope and the pack records that list.
+  The pack carries no user id, message text, or verification evidence.
 - **Retrieval fuses BM25 and dense rankings (#624)**: `rank_candidates(...,
   fusion=True)` adds Okapi BM25 over the turn's visible pool and fuses it with
   the dense cosine ranking and a non-lexical quality signal by reciprocal-rank
@@ -130,12 +324,32 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **Forward-only payload backfill (#622)**: `lares crypto backfill` rewrites
+  the raw rows that still lack the sealed prefix in `messages`, `memories`,
+  `turn_traces.spans_json`, and `turn_traces.prompt_preview` through the
+  sealing wrappers (`--tenant`, `--batch`, `--dry-run`, `--json`). It uses the
+  erase-safe write variants, so it cannot resurrect a row erased while it runs.
+  Each table is paged by a keyset cursor, so an interrupted run resumes and a
+  refused row is counted in `skipped` instead of starving the rows behind it;
+  a second run reports the refusals and zero rewrites.
+- **At-rest coverage and shred proof (#622)**: `lares crypto check` scans the
+  raw `messages`, `memories`, `turn_traces.spans_json`, and
+  `turn_traces.prompt_preview` columns and reports sealed versus plaintext
+  counts per tenant. `--require-sealed` fails on any legacy row, and
+  `--require-shredded` fails while the tenant key is present or any plaintext
+  row remains. The scan never opens a value, so it still works after a key is
+  shredded.
 - **Trace prompt previews are sealed at rest (#622)**: `SealedTraces` seals
   `turn_traces.prompt_preview` under the trace row's tenant on save and merge,
   and opens it for `get`/`list` and the DSAR export. Merge stays inside the
-  adapter, so the sealed preview is copied whole and spans still merge by id.
-  Span attributes remain redacted structural data; encrypting `spans_json`
-  needs a merge-aware adapter seam and is tracked as a follow-up.
+  adapter, so the sealed preview is copied whole.
+- **Trace span attributes are sealed in the adapter (#622)**: SQLite and
+  Postgres seal `turn_traces.spans_json` with the row's tenant key and open it
+  before parsing, so redacted span attributes are no longer readable in the
+  database. Because the adapter opens the existing row before merging by span
+  id and seals the result, the read-merge-write stays in one transaction and a
+  late extraction still keeps the turn's earlier spans. Rows written before the
+  switch stay readable; a tampered or cross-tenant blob raises `CryptoError`.
 
 - **Memory text is sealed at rest too (#622)**: `SealedMemories` seals
   `memories.text` on save and update, and opens it in `get_memory` and

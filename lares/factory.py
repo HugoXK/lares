@@ -7,10 +7,11 @@ the same repository, gateway, and policy configuration.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from .age import AgeGate, load_matrix
 from .atrest import (
+    SealedApprovals,
     SealedMemories,
     SealedMessages,
     SealedTraces,
@@ -51,6 +52,23 @@ def build_oidc_verifier(config: Config):
     )
 
 
+def build_raw_repository(
+    config: Optional[Config] = None, *, at_rest: Optional[Any] = None
+) -> Repository:
+    """The adapter without the sealing wrappers.
+
+    ``crypto check`` reads raw columns on purpose: it must count sealed bytes
+    without opening them, which keeps it usable after a key shred.
+    """
+
+    config = config or Config.from_env()
+    if config.is_postgres:
+        from .postgres import PostgresRepository
+
+        return PostgresRepository(config.database_url, at_rest=at_rest)
+    return SqliteRepository(config.sqlite_path, at_rest=at_rest)
+
+
 def build_repository(
     config: Optional[Config] = None, *, metrics: Optional[Metrics] = None
 ) -> Repository:
@@ -60,21 +78,17 @@ def build_repository(
     # memory, and trace-preview text are sealed by wrappers above it.
     at_rest = build_at_rest(config, metrics=metrics)
     seam = at_rest if at_rest.enabled else None
-    if config.is_postgres:
-        from .postgres import PostgresRepository
-
-        repository: Repository = PostgresRepository(
-            config.database_url, at_rest=seam
-        )
-    else:
-        repository = SqliteRepository(config.sqlite_path, at_rest=seam)
+    repository = build_raw_repository(config, at_rest=seam)
     if not at_rest.enabled:
         return repository
     # Message text is sealed here, at the storage boundary, so every route --
     # including a branch copy or a DSAR export added later -- sees plaintext
     # and stores ciphertext (P46b-2a).
-    return SealedTraces(
-        SealedMemories(SealedMessages(repository, at_rest), at_rest), at_rest
+    return SealedApprovals(
+        SealedTraces(
+            SealedMemories(SealedMessages(repository, at_rest), at_rest), at_rest
+        ),
+        at_rest,
     )
 
 
@@ -153,8 +167,16 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         openai_models=dict(config.openai_models),
         consolidation_min_age_days=config.consolidation_min_age_days,
         retention_days=config.retention_days,
+        tool_writes_per_turn=config.tool_writes_per_turn,
         embedding_provider=build_provider(config),
         policy_version=config.policy_version,
         model_version=config.model_name,
         age_gate=age_gate,
+        model_required=config.model_required,
+        # The upload route refuses while this mode is ``seal``; pass the same
+        # config the repository seam was built from, so an embedder that
+        # constructs ``Config(at_rest_mode="seal")`` cannot slip past an env
+        # read that still says ``off``.
+        at_rest_mode=config.at_rest_mode,
+        world_fact_max_tokens=config.world_fact_max_tokens,
     )

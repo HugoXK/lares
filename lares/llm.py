@@ -24,6 +24,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Seque
 
 from .config import Config
 from .context_budget import Section as BudgetSection
+from .context_budget import estimate_tokens as estimate_context_tokens
 from .context_budget import plan as plan_sections
 from .errors import ModelFiltered, ModelTruncated, StreamIncomplete, UpstreamError
 from .fixtures import ChatRequest, FixtureStore
@@ -48,6 +49,29 @@ _CHUNK_RE = re.compile(r"\S+\s*|\s+")
 LOGGER = logging.getLogger("lares.llm")
 
 
+def provider_hint(status: Optional[int]) -> Optional[str]:
+    """A safe, actionable sentence for a provider HTTP status.
+
+    The message never contains a credential or the response body. It names the
+    likely cause so an operator can fix a 401/404/402 without reading code.
+    """
+
+    if status in (401, 403):
+        return "the provider rejected the API key (check LARES_MODEL_API_KEY)"
+    if status == 404:
+        return "the provider does not know this model (check LARES_MODEL_NAME)"
+    if status == 402:
+        return "the provider reports no quota or credit for this key"
+    if status == 429:
+        return "the provider is rate-limiting this key; retry later or raise the limit"
+    if status is not None and 500 <= status < 600:
+        return (
+            "the provider itself failed; check its status or configure "
+            "LARES_MODEL_FALLBACK_*"
+        )
+    return None
+
+
 def _untrusted_section(blocks: Sequence[str]) -> str:
     """The data rule followed by the blocks it governs.
 
@@ -64,6 +88,40 @@ def _memory_block(memories: Sequence[Memory]) -> str:
     return _untrusted_section(
         [wrap_retrieved("memory", memory.text) for memory in memories]
     )
+
+
+def world_fact_snapshot(spec: PersonaSpec) -> List[Dict[str, str]]:
+    """The replayable ``[{"id", "text"}]`` snapshot of a turn's world facts."""
+
+    return [
+        {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")}
+        for item in getattr(spec, "world_facts", None) or ()
+        if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+    ]
+
+
+def world_fact_content(text: str) -> str:
+    """One clearly delimited world fact, labelled untrusted data (#30 P27b)."""
+
+    return wrap_retrieved("world_fact", str(text or ""))
+
+
+def world_fact_block(facts: Sequence[Mapping[str, str]]) -> str:
+    """The turn's world knowledge: a header, the data rule, then the facts."""
+
+    return "## World knowledge\n" + _untrusted_section([world_fact_content(item["text"]) for item in facts])
+
+
+def world_fact_cost(text: str) -> int:
+    """Context-budget tokens one rendered world fact charges."""
+
+    return estimate_context_tokens(world_fact_content(text))
+
+
+def world_fact_header_cost() -> int:
+    """Context-budget tokens the shared world-knowledge header charges once."""
+
+    return estimate_context_tokens("## World knowledge\n" + _untrusted_section([]))
 
 
 def fit_history(
@@ -117,6 +175,11 @@ def _legacy_messages(
     system = spec.render_system_prompt()
     if memories:
         system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
+    facts = world_fact_snapshot(spec)
+    if facts:
+        # #30 P27b: world knowledge rides in the system message, cached with the
+        # persona and never reordered away.
+        system = f"{system}\n\n{world_fact_block(facts)}"
     messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
     messages.extend(fit_history(history or (), max_history_chars))
     messages.append({"role": "user", "content": user_text})
@@ -144,8 +207,14 @@ def _budgeted_messages(
 
     turns = _history_turns(history)
     relics = list(memories or ())
+    system_prompt = spec.render_system_prompt()
+    facts = world_fact_snapshot(spec)
+    if facts:
+        # #30 P27b: already capped at its own token budget by the service, so it
+        # is pinned with the persona rather than dropped silently.
+        system_prompt = f"{system_prompt}\n\n{world_fact_block(facts)}"
     sections = [
-        BudgetSection(name="system", text=spec.render_system_prompt(), droppable=False)
+        BudgetSection(name="system", text=system_prompt, droppable=False)
     ]
     for index, memory in enumerate(relics):
         sections.append(
@@ -161,13 +230,18 @@ def _budgeted_messages(
             )
         )
     count = len(turns)
+    newest = count - 1
     for index, (role, text) in enumerate(turns):
         sections.append(
             BudgetSection(
                 name=f"history:{index:04d}",
                 text=text,
                 utility=(index + 1) / count if count else 0.0,
-                droppable=True,
+                # The newest turn is the immediate context: dropping it hands a
+                # continuation a "continue from where you stopped" with nothing
+                # to continue, so the model restarts and the caller gets
+                # ``partial + a whole new answer`` (CR at a82b17dd).
+                droppable=index != newest,
                 item_id=f"history:{index:04d}",
             )
         )
@@ -253,8 +327,9 @@ def _record_prompt(
     model: str,
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
     budget_tokens: Optional[int] = None,
+    params: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, str]]:
-    """Assemble the prompt and publish its digest to the active turn trace."""
+    """Assemble the prompt and publish it to the active turn trace/replay."""
 
     collector = current_collector()
     allocation = None
@@ -266,6 +341,25 @@ def _record_prompt(
         messages = _legacy_messages(
             spec, memories, user_text, history, max_history_chars
         )
+    knobs = dict(params or {})
+    facts = world_fact_snapshot(spec)
+    if facts:
+        # #30 P27b: replay restores this snapshot instead of re-reading the
+        # world, so a retcon after the turn cannot rewrite an old prompt.
+        knobs.setdefault("world_facts", facts)
+    # The audit replays a stored turn with the budget it was assembled under;
+    # recording it here is what lets ``audit replay --verify`` tell a data
+    # change from a LARES_CONTEXT_BUDGET_TOKENS change. A turn assembled without
+    # a budget records ``None``: "no budget" is a decision too, so a verifier
+    # never has to guess today's value.
+    knobs.setdefault(
+        "budget_tokens", int(allocation.budget) if allocation is not None else None
+    )
+    knobs.setdefault("max_history_chars", int(max_history_chars))
+    if spec.relationship_state:
+        # #29: family posture is rendered into the prompt, so the replay
+        # record carries the exact instruction that shaped it.
+        knobs.setdefault("relationship_state", str(spec.relationship_state))
     if collector is None:
         return messages
     attributes: Dict[str, Any] = {
@@ -273,6 +367,8 @@ def _record_prompt(
         "message_count": len(messages),
         "history_messages": max(0, len(messages) - 2),
     }
+    if facts:
+        attributes["world_fact_count"] = len(facts)
     if allocation is not None:
         # An over-budget turn is a decision, not an error: it stays on the trace
         # with what was dropped and what the pinned sections cost, so an operator
@@ -287,7 +383,7 @@ def _record_prompt(
             }
         )
     with collector.span("prompt.assemble", attributes):
-        record_prompt(messages)
+        record_prompt(messages, params=knobs, model=model)
     return messages
 
 
@@ -559,6 +655,7 @@ class OpenAICompatibleGateway:
             model=self.model,
             max_history_chars=self.max_history_chars,
             budget_tokens=self.budget_tokens,
+            params={"temperature": self.temperature, "max_tokens": self.max_tokens},
         )
 
     def _request(self, body: Dict[str, Any]) -> urllib.request.Request:
@@ -589,9 +686,15 @@ class OpenAICompatibleGateway:
     ) -> UpstreamError:
         if detail is None:
             detail = cls._read_error_detail(error)
+        extra: Dict[str, Any] = {
+            "provider_status": error.code,
+            "detail": detail,
+        }
+        hint = provider_hint(error.code)
+        if hint:
+            extra["hint"] = hint
         return UpstreamError(
-            f"model provider returned HTTP {error.code}",
-            extra={"provider_status": error.code, "detail": detail},
+            f"model provider returned HTTP {error.code}", extra=extra
         )
 
     def _raise_if_cut(self, finish_reason: Optional[str]) -> None:
@@ -700,7 +803,15 @@ class OpenAICompatibleGateway:
             except UpstreamError:
                 raise
             except Exception as error:
-                raise UpstreamError(f"model call failed: {error}")
+                raise UpstreamError(
+                    f"model call failed: {error}",
+                    extra={
+                        "hint": (
+                            "check LARES_MODEL_BASE_URL and outbound "
+                            "connectivity from this host"
+                        )
+                    },
+                )
 
             try:
                 choice = payload["choices"][0]
@@ -713,6 +824,7 @@ class OpenAICompatibleGateway:
                 raise UpstreamError("model returned an empty reply")
             usage = _normalize_usage(payload.get("usage"))
             served_model = str(payload.get("model") or self.model)
+            self.last_model = served_model
             publish_leaf_usage(self, served_model, usage)
             if span is not None:
                 span["attributes"].update(
@@ -724,9 +836,15 @@ class OpenAICompatibleGateway:
                         self.provider,
                     )
                 )
-            self._raise_if_cut(
-                choice.get("finish_reason") if isinstance(choice, dict) else None
-            )
+            try:
+                self._raise_if_cut(
+                    choice.get("finish_reason") if isinstance(choice, dict) else None
+                )
+            except ModelTruncated as error:
+                # The caller needs the text a continuation would append to; a
+                # stream consumer already has it from the deltas.
+                error.extra["partial"] = text
+                raise
             return text
 
     def stream_reply(
@@ -817,7 +935,15 @@ class OpenAICompatibleGateway:
             except UpstreamError:
                 raise
             except Exception as error:
-                raise UpstreamError(f"model stream failed: {error}")
+                raise UpstreamError(
+                    f"model stream failed: {error}",
+                    extra={
+                        "hint": (
+                            "check LARES_MODEL_BASE_URL and outbound "
+                            "connectivity from this host"
+                        )
+                    },
+                )
 
             if not produced:
                 raise UpstreamError("model returned an empty stream")
@@ -827,6 +953,7 @@ class OpenAICompatibleGateway:
             # stream still cost the tokens it produced.
             usage = _normalize_usage(observed_usage)
             resolved_model = served_model or self.model
+            self.last_model = resolved_model
             publish_leaf_usage(self, resolved_model, usage)
             if span is not None:
                 span["attributes"].update(
@@ -908,6 +1035,7 @@ class FixtureGateway:
             model=self.model,
             max_history_chars=self.max_history_chars,
             budget_tokens=self.budget_tokens,
+            params={"temperature": self.temperature, "fixture_mode": self.mode},
         )
         return ChatRequest(
             model=self.model, messages=messages, temperature=self.temperature
@@ -986,6 +1114,11 @@ def build_gateway(
     resolved_include_usage = (
         config.stream_include_usage if config is not None else True
     )
+    resolved_continuations = (
+        max(0, min(8, int(config.model_continuations)))
+        if config is not None
+        else 0
+    )
     # One token budget for the whole turn (#23). ``None``/0 keeps the legacy
     # character cap, so an operator who never set it sees the old prompt.
     resolved_budget = (
@@ -999,40 +1132,76 @@ def build_gateway(
             return leaf
         return ObservedGateway(leaf, usage_recorder)
 
+    def continued(leaf: ModelGateway) -> ModelGateway:
+        if resolved_continuations <= 0:
+            return leaf
+        return ContinuingGateway(leaf, continuations=resolved_continuations)
+
+    # A half-configured provider is a typo, not a request for the demo: one of
+    # the pair set means the other was meant to be. Fail at startup instead of
+    # silently answering with the deterministic gateway (#681 P07d-5).
+    if bool(resolved_base) != bool(resolved_key):
+        raise ValueError(
+            "LARES_MODEL_BASE_URL and LARES_MODEL_API_KEY must be set together"
+        )
+    fallback_base = config.model_fallback_base_url if config else None
+    fallback_key = config.model_fallback_api_key if config else None
+    fallback_model = config.model_fallback_name if config else None
+    if bool(fallback_base) != bool(fallback_key):
+        raise ValueError(
+            "LARES_MODEL_FALLBACK_BASE_URL and LARES_MODEL_FALLBACK_API_KEY "
+            "must be set together"
+        )
+    mode = config.fixture_mode if config is not None else "off"
+    if (
+        not resolved_base
+        and config is not None
+        and config.model_required
+        and mode != "replay"
+    ):
+        raise ValueError(
+            "LARES_MODEL_REQUIRED is set but no model provider is configured; "
+            "set LARES_MODEL_BASE_URL and LARES_MODEL_API_KEY, or unset "
+            "LARES_MODEL_REQUIRED for a local demo"
+        )
+
     primary: ModelGateway
     if resolved_base and resolved_key:
-        primary = observed(
-            OpenAICompatibleGateway(
-                resolved_base,
-                resolved_key,
-                resolved_model,
-                timeout=resolved_timeout,
-                max_tokens=resolved_max_tokens,
-                budget_tokens=resolved_budget,
-                stream_include_usage=resolved_include_usage,
+        primary = continued(
+            observed(
+                OpenAICompatibleGateway(
+                    resolved_base,
+                    resolved_key,
+                    resolved_model,
+                    timeout=resolved_timeout,
+                    max_tokens=resolved_max_tokens,
+                    budget_tokens=resolved_budget,
+                    stream_include_usage=resolved_include_usage,
+                )
             )
         )
     else:
-        primary = observed(DeterministicGateway(budget_tokens=resolved_budget))
+        primary = continued(
+            observed(DeterministicGateway(budget_tokens=resolved_budget))
+        )
 
     retries = config.model_retries if config else 0
     backoff = config.model_retry_backoff if config else 0.2
     if retries > 0:
         primary = RetryingGateway(primary, retries=retries, backoff=backoff)
 
-    fallback_base = config.model_fallback_base_url if config else None
-    fallback_key = config.model_fallback_api_key if config else None
-    fallback_model = config.model_fallback_name if config else None
     if fallback_base and fallback_key:
-        secondary = observed(
-            OpenAICompatibleGateway(
-                fallback_base,
-                fallback_key,
-                fallback_model or resolved_model,
-                timeout=resolved_timeout,
-                max_tokens=resolved_max_tokens,
-                budget_tokens=resolved_budget,
-                stream_include_usage=resolved_include_usage,
+        secondary = continued(
+            observed(
+                OpenAICompatibleGateway(
+                    fallback_base,
+                    fallback_key,
+                    fallback_model or resolved_model,
+                    timeout=resolved_timeout,
+                    max_tokens=resolved_max_tokens,
+                    budget_tokens=resolved_budget,
+                    stream_include_usage=resolved_include_usage,
+                )
             )
         )
         if retries > 0:
@@ -1041,7 +1210,6 @@ def build_gateway(
             )
         primary = FallbackGateway(primary, secondary)
 
-    mode = config.fixture_mode if config is not None else "off"
     if mode != "off":
         store = fixture_store
         if store is None:
@@ -1057,6 +1225,168 @@ def build_gateway(
         )
 
     return primary
+
+
+#: A continuation is a narrow instruction, not a new turn. Models asked to
+#: "continue" often summarize or restart; both are worse than the cut answer.
+CONTINUE_PROMPT = (
+    "Continue the previous reply from exactly where it stopped. "
+    "Do not repeat what you already wrote, do not add a preamble, and do not "
+    "summarize. Output only the remaining text."
+)
+
+
+class ContinuingGateway:
+    """Append bounded continuations when a provider stops at its budget (#681).
+
+    A ``ModelTruncated`` is deterministic: the same request with the same
+    budget cuts at the same place, so retrying is waste. This wrapper instead
+    sends one more request with the partial reply in history and a narrow
+    "continue" turn. The assembled text is a single reply to the caller, so the
+    service screens and stores it exactly once. The default is off; an operator
+    opts in with ``LARES_MODEL_CONTINUATIONS`` and pays for the extra calls.
+    """
+
+    def __init__(self, inner: ModelGateway, *, continuations: int = 1) -> None:
+        self.inner = inner
+        self.continuations = max(0, min(8, int(continuations)))
+        self.name = f"continue({getattr(inner, 'name', type(inner).__name__)})"
+        self.provider = getattr(inner, "provider", "reference")
+
+    @staticmethod
+    def _history_with(
+        history: Sequence[Mapping[str, Any]],
+        prompt: str,
+        segment: str,
+    ) -> List[Dict[str, str]]:
+        return list(history) + [
+            {"role": "user", "text": prompt},
+            {"role": "assistant", "text": segment},
+        ]
+
+    @property
+    def model(self) -> Any:
+        """The served model id of the leaf, as the service reports it (#688)."""
+
+        return getattr(self.inner, "model", None)
+
+    def attach_metrics(self, metrics: Any) -> None:
+        """Share the metrics registry with the leaf under this wrapper (#688).
+
+        Without this hop the recorder below never sees the registry, so a
+        continued turn keeps its summed tokens but loses its usage metrics.
+        """
+
+        attach = getattr(self.inner, "attach_metrics", None)
+        if attach is not None:
+            attach(metrics)
+
+    @staticmethod
+    def _snapshot_prompt(collector: Any) -> Any:
+        """Capture the turn's own prompt before the first continuation (#688)."""
+
+        if collector is None:
+            return None
+        return (
+            getattr(collector, "replay_prompt", None),
+            dict(getattr(collector, "replay_params", {}) or {}),
+            getattr(collector, "prompt_hash", None),
+            getattr(collector, "prompt_preview", ""),
+        )
+
+    @staticmethod
+    def _restore_prompt(collector: Any, snapshot: Any) -> None:
+        """Put the turn's prompt back after a helper call overwrote it (#688).
+
+        ``record_prompt`` keeps the last leaf assembly, which is right for a
+        fallback (that call produced the reply) but wrong here: the durable
+        record would otherwise say the user's ask was "Continue the previous
+        reply…". Replay reads that record, so the turn's own prompt has to
+        survive the extra call.
+        """
+
+        if collector is None or snapshot is None:
+            return
+        prompt, params, digest, preview = snapshot
+        collector.replay_prompt = prompt
+        collector.replay_params = params
+        collector.prompt_hash = digest
+        collector.prompt_preview = preview
+
+    def reply(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Memory],
+        user_text: str,
+        history: Sequence[Mapping[str, Any]] = (),
+    ) -> str:
+        segments: List[str] = []
+        call_history = list(history)
+        prompt = user_text
+        collector = current_collector()
+        turn_prompt: Any = None
+        try:
+            for attempt in range(self.continuations + 1):
+                try:
+                    segment = self.inner.reply(
+                        spec, memories, prompt, call_history
+                    )
+                except ModelTruncated as error:
+                    segment = str(error.extra.get("partial") or "")
+                    if attempt >= self.continuations or not segment.strip():
+                        error.extra["partial"] = "".join(segments + [segment])
+                        raise
+                    if turn_prompt is None:
+                        turn_prompt = self._snapshot_prompt(collector)
+                    segments.append(segment)
+                    call_history = self._history_with(
+                        call_history, prompt, segment
+                    )
+                    prompt = CONTINUE_PROMPT
+                    continue
+                segments.append(segment)
+                return "".join(segments)
+            raise AssertionError("unreachable")  # pragma: no cover
+        finally:
+            self._restore_prompt(collector, turn_prompt)
+
+    def stream_reply(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Memory],
+        user_text: str,
+        history: Sequence[Mapping[str, Any]] = (),
+    ) -> Iterator[str]:
+        segments: List[str] = []
+        call_history = list(history)
+        prompt = user_text
+        collector = current_collector()
+        turn_prompt: Any = None
+        try:
+            for attempt in range(self.continuations + 1):
+                produced: List[str] = []
+                try:
+                    for delta in self.inner.stream_reply(
+                        spec, memories, prompt, call_history
+                    ):
+                        produced.append(str(delta))
+                        yield str(delta)
+                except ModelTruncated as error:
+                    segment = "".join(produced)
+                    if attempt >= self.continuations or not segment.strip():
+                        error.extra["partial"] = "".join(segments + [segment])
+                        raise
+                    if turn_prompt is None:
+                        turn_prompt = self._snapshot_prompt(collector)
+                    segments.append(segment)
+                    call_history = self._history_with(
+                        call_history, prompt, segment
+                    )
+                    prompt = CONTINUE_PROMPT
+                    continue
+                return
+        finally:
+            self._restore_prompt(collector, turn_prompt)
 
 
 class RetryingGateway:
