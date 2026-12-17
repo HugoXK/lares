@@ -71,6 +71,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/memories/do-not-remember` | add an admission rule |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove an admission rule |
 | GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
+| GET | `/v1/worlds/:worldId/facts` | operator read: one world's facts in timeline order with visibility and validity window |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
 | GET | `/v1/events` | life-log events; `session_id=`, `limit=` |
@@ -426,6 +427,10 @@ session. The endpoint is not an anonymous login form.
 - Characters and conversations are tenant-scoped. A cross-tenant read returns
   `404`, not `403`, so existence is not leaked.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.
+- `GET /v1/worlds/:worldId/facts` is an operator read: a session needs the
+  `admin` role and an API key needs the `world:read` scope (or `admin`). It
+  returns `private` and `secret` fact text, and a world in another tenant is
+  `404`, not `403`, so existence is not leaked.
 - `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role;
   the `auth.session.issued` class is operator-only.
 
