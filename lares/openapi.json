@@ -1082,6 +1082,11 @@
                   "text": {
                     "type": "string",
                     "maxLength": 8000
+                  },
+                  "scene": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Scene tag used to select consented voice exemplars for this turn."
                   }
                 }
               }
