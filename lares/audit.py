@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from .decision import canonical_json
 
@@ -193,6 +195,7 @@ def verify_chain(
     anchors: Optional[Mapping[str, str]] = None,
     allow_truncated_head: bool = False,
     allow_gaps: bool = False,
+    expected_start: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify a ledger range and name the first divergence.
 
@@ -231,6 +234,21 @@ def verify_chain(
         "last_hash": str(ordered[-1].get("hash", "")) if ordered else None,
         "first_divergence": None,
     }
+    if expected_start is not None:
+        first_seq = _seq_or_none(ordered[0]) if ordered else None
+        if first_seq != expected_start:
+            result["ok"] = False
+            result["first_divergence"] = _divergence(
+                expected_start,
+                REASON_GAP,
+                None,
+                "requested range starts at seq %d, first row is %s"
+                % (
+                    expected_start,
+                    "missing" if first_seq is None else first_seq,
+                ),
+            )
+            return result
     if not ordered:
         return result
 
@@ -298,3 +316,165 @@ def verify_chain(
 
     result["tenants"] = sorted({str(row.get("tenant_id")) for row in ordered})
     return result
+
+
+def manifest(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    generated_at: Optional[float] = None,
+) -> Dict[str, Any]:
+    """The header an export writes beside its rows.
+
+    ``first_seq`` and ``last_hash`` are the anchors a verifier needs when the
+    bundle starts mid-chain; ``count`` makes a silently truncated file fail.
+    """
+
+    ordered = sorted(rows, key=lambda row: int(row.get("seq", 0)))
+    return {
+        "first_seq": int(ordered[0]["seq"]) if ordered else None,
+        "last_seq": int(ordered[-1]["seq"]) if ordered else None,
+        "last_hash": str(ordered[-1]["hash"]) if ordered else GENESIS,
+        "count": len(ordered),
+        "generated_at": float(time.time() if generated_at is None else generated_at),
+    }
+
+
+def bundle_json(rows: Sequence[Mapping[str, Any]]) -> str:
+    """JSONL, one row per line, ordered by ``seq`` like the manifest.
+
+    The body is written in the same order ``manifest`` sorts for its anchors:
+    otherwise the first line of a valid export is not ``first_seq`` and the last
+    line is not ``last_hash``, and a verifier that streams the file instead of
+    loading it would reject a bundle this tool certified (#47 review).
+    """
+
+    ordered = sorted(rows, key=lambda row: int(row.get("seq", 0)))
+    return "".join(
+        json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in ordered
+    )
+
+
+def load_bundle(text: str) -> List[Dict[str, Any]]:
+    """Parse a JSONL bundle, refusing anything that is not a ledger row."""
+
+    rows: List[Dict[str, Any]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as error:
+            raise ValueError("bundle line %d is not JSON: %s" % (number, error))
+        if not isinstance(row, dict):
+            raise ValueError("bundle line %d is not an object" % number)
+        missing = [
+            field for field in HASHED_FIELDS + ("prev_hash", "hash") if field not in row
+        ]
+        if missing:
+            raise ValueError(
+                "bundle line %d is missing %s" % (number, ", ".join(missing))
+            )
+        rows.append(row)
+    return rows
+
+
+def verify_export(
+    rows: Sequence[Mapping[str, Any]],
+    header: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Re-verify a bundle from its rows and header alone.
+
+    A bundle that starts at ``first_seq > 1`` is anchored by that header; one
+    that starts at 1 must still begin at :data:`GENESIS`. The count and the
+    tail hash are checked as well, so a truncated or extended file is not
+    mistaken for a complete chain. An empty bundle has no tail row: it verifies
+    only against an empty manifest anchored at :data:`GENESIS` (#47 review).
+    """
+
+    first_seq = header.get("first_seq")
+    report = verify_chain(
+        rows,
+        allow_truncated_head=first_seq not in (None, 1),
+    )
+    problems: List[str] = []
+    if header.get("count") != report["count"]:
+        problems.append(
+            "manifest count %s, bundle %s" % (header.get("count"), report["count"])
+        )
+    expected_last_hash = GENESIS if report["count"] == 0 else report["last_hash"]
+    if header.get("last_hash") != expected_last_hash:
+        problems.append(
+            "manifest last_hash %s, bundle %s"
+            % (header.get("last_hash"), expected_last_hash)
+        )
+    if report["count"] == 0:
+        if first_seq is not None or header.get("last_seq") is not None:
+            problems.append(
+                "manifest first_seq %s, last_seq %s, bundle is empty"
+                % (first_seq, header.get("last_seq"))
+            )
+    elif report["first_seq"] != first_seq:
+        problems.append(
+            "manifest first_seq %s, bundle %s" % (first_seq, report["first_seq"])
+        )
+    report["manifest_ok"] = not problems
+    report["problems"] = problems
+    report["ok"] = bool(report["ok"] and not problems)
+    return report
+
+
+class BundleVerificationError(ValueError):
+    """A bundle was written but does not prove itself; the caller deletes it."""
+
+
+def write_bundle(
+    rows: Sequence[Mapping[str, Any]], out: str
+) -> tuple[Dict[str, Any], str]:
+    """Write ``out`` plus ``out.manifest.json`` and verify before publishing.
+
+    The bytes are created with ``0600`` in the destination directory, read back
+    from that temporary file and checked against the header, and only then moved
+    into place with ``os.replace``. An export that cannot prove itself removes
+    its own temporaries and leaves whatever was already at ``out`` untouched:
+    a failed export must never destroy the last bundle known good (#47 review).
+    """
+
+    out = os.path.abspath(out)
+    parent = os.path.dirname(out)
+    if not os.path.isdir(parent):
+        raise FileNotFoundError("output directory does not exist: %s" % parent)
+    header = manifest(rows)
+    manifest_path = out + ".manifest.json"
+    payloads = (
+        (out, bundle_json(rows)),
+        (
+            manifest_path,
+            json.dumps(header, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        ),
+    )
+    temporaries: List[str] = []
+    try:
+        for _path, text in payloads:
+            descriptor, temporary = tempfile.mkstemp(prefix=".audit-", dir=parent)
+            temporaries.append(temporary)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(temporary, 0o600)
+        with open(temporaries[0], encoding="utf-8") as handle:
+            reloaded = load_bundle(handle.read())
+        checked = verify_export(reloaded, header)
+        if not checked["ok"]:
+            detail = "; ".join(checked["problems"]) or str(
+                checked["first_divergence"]
+            )
+            raise BundleVerificationError(
+                "the exported bundle does not verify: %s" % detail
+            )
+        for temporary, (path, _text) in zip(temporaries, payloads):
+            os.replace(temporary, path)
+        temporaries.clear()
+    finally:
+        for temporary in temporaries:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return header, manifest_path

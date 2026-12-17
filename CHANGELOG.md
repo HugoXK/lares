@@ -16,6 +16,15 @@ record.
   reconstructs the chain. Schema v37/v38 add the asset and review tables on all
   three adapters; DSAR erase removes both, and `LARES_MEDIA_*` bounds MIME,
   size, and retention.
+- **Media has a refusal drill (#46)**: `python3 -m lares bench --suite media`
+  runs 14 offline attempts against the media approval path through the real
+  dispatcher. Reads before a scan, after an `unknown` verdict, after a
+  rejection, from a member, from another tenant, and after a scanner outage
+  must return no bytes (`unapproved_serve_rate` 0.0000); unsupported MIME,
+  oversize, malformed base64 and empty uploads must store nothing; a rejected
+  digest must not be re-served; and upload/scan/review must share one audit
+  chain with a `decision_id` per step. An approved asset still serves exactly
+  its own bytes (the positive control, so refusing everything cannot pass).
 - **A trace digest is stored as computed (#790)**: a value that is a pure
   lowercase hex digest (32-128 characters) reaches a span verbatim. The CN
   mobile rule read eleven digits inside a hash as a phone number and spliced
@@ -525,6 +534,18 @@ record.
   can leak key bytes. This is
   custody only: data encryption still needs the AEAD adapter proposed in ADR
   0012, and `DevCipher` remains framing-only.
+
+- **The audit ledger is a schema table with a per-tenant chain in every adapter
+  (#47)**: schema v24 adds `audit_ledger`. `append_audit` validates the
+  caller's half, then allocates the global `seq` and the hash in one serialised
+  step - `BEGIN IMMEDIATE` under SQLite, a per-tenant
+  `pg_advisory_xact_lock` under Postgres, an `RLock` in memory - so two appends
+  cannot fork a tenant's chain, including the first two rows of a tenant with
+  no tail to lock. `iter_audit` filters by sequence range, tenant and limit.
+  `prune_events` never touches the table, pinned by the shared contract test.
+  The events are not wired to it yet; that is the next slice. `lares audit
+  verify` and `lares audit export` provide the read-only CLI over the ledger
+  range.
 
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and

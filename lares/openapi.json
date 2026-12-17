@@ -47,6 +47,9 @@
     },
     {
       "name": "admin"
+    },
+    {
+      "name": "worlds"
     }
   ],
   "security": [
@@ -613,6 +616,87 @@
             "description": "Not found"
           }
         }
+      },
+      "patch": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Edit a Lar",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "personality": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "system_prompt": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "greeting": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "canon": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "drift_threshold": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 20
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CharacterDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "422": {
+            "description": "Contradictory or invalid canon"
+          }
+        }
       }
     },
     "/v1/characters/{characterId}/experiments": {
@@ -949,6 +1033,56 @@
         }
       }
     },
+    "/v1/characters/{characterId}/persona/upgrade": {
+      "post": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Preview or apply a bulk persona upgrade",
+        "description": "Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string",
+                    "description": "Target version for preview mode."
+                  },
+                  "token": {
+                    "type": "string",
+                    "description": "Signed c1. token from a preview; apply mode."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview with signed token, or applied batch with decision_id"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/v1/conversations": {
       "get": {
         "tags": [
@@ -1005,6 +1139,9 @@
                     "type": "string"
                   },
                   "user_id": {
+                    "type": "string"
+                  },
+                  "persona_version_id": {
                     "type": "string"
                   },
                   "experiment": {
@@ -1121,6 +1258,11 @@
                   "text": {
                     "type": "string",
                     "maxLength": 8000
+                  },
+                  "scene": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Scene tag used to select consented voice exemplars for this turn."
                   }
                 }
               }
@@ -1251,6 +1393,50 @@
         }
       }
     },
+    "/v1/conversations/{conversationId}/persona": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Switch conversation persona version",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "persona_version_id"
+                ],
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string"
+                  },
+                  "expected_persona_version_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upgraded"
+          }
+        }
+      }
+    },
     "/v1/memories/{memoryId}": {
       "patch": {
         "tags": [
@@ -1346,7 +1532,7 @@
         "tags": [
           "relationships"
         ],
-        "summary": "Affinity and level",
+        "summary": "Relationship state, decayed view, and recent events",
         "parameters": [
           {
             "name": "characterId",
@@ -1363,11 +1549,21 @@
               "type": "string",
               "default": "keeper"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "minimum": 0,
+              "maximum": 200
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Stored state, decayed dimensions, and decoded events"
           }
         }
       }
@@ -3224,6 +3420,35 @@
           }
         }
       }
+    },
+    "/v1/worlds/{worldId}/facts": {
+      "get": {
+        "tags": [
+          "worlds"
+        ],
+        "summary": "One world's facts for the caller's tenant (operator read)",
+        "parameters": [
+          {
+            "name": "worldId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The world and its facts in timeline order"
+          },
+          "403": {
+            "description": "The admin role or the world:read scope is required"
+          },
+          "404": {
+            "description": "No such world in the caller's tenant"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3995,6 +4220,44 @@
           },
           "persona": {
             "$ref": "#/components/schemas/CharacterPersona"
+          },
+          "drift": {
+            "type": "object",
+            "properties": {
+              "threshold": {
+                "type": "number"
+              },
+              "baseline_count": {
+                "type": "integer"
+              },
+              "samples": {
+                "type": "integer"
+              },
+              "ewma": {
+                "type": "number"
+              },
+              "alarm": {
+                "type": "boolean"
+              },
+              "baseline": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "features": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "z": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              }
+            }
           }
         }
       },

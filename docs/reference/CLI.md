@@ -100,12 +100,13 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate,security,recall}`
+- `{calibrate,all,verify,leaderboard,gate,security,recall,memory,drift}`
 - `--redteam`: bench security: run the committed prompt-injection corpus
 - `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
 - `--baseline`
 - `--current`
+- `--report`: memory suite: write the report JSON to PATH (overwrites)
 - `--labels`: recall: labelled-neighbour fixture (default: tests/fixtures/recall_labels.json)
 - `--repeats`: recall: timed repetitions per query (default: 7)
 - `--write-baseline`: recall: write the current measurement as the pinned baseline
@@ -149,6 +150,17 @@ Lares — agent-native companions that remember.
 - `--tz-offset`
 - `--timezone`: IANA zone for quiet hours; it wins over --tz-offset
 - `--lease-ttl`: seconds one tick may hold its claim (default: twice --interval)
+
+## lares proactive
+
+- `-h, --help`: show this help message and exit
+
+## lares proactive audit
+
+- `-h, --help`: show this help message and exit
+- `--user`
+- `--since`: epoch seconds or an ISO date (YYYY-MM-DD); default: all recorded rows
+- `--json`
 
 ## lares db
 
@@ -441,6 +453,15 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`
 - `--json`
 
+## lares audit pii
+
+- `-h, --help`: show this help message and exit
+- `--surface`: scan emitted log records (JSONL) or stored turn traces
+- `--input`: JSONL log file for --surface logs (default: standard input); logs only
+- `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds); records without ts/created_at are skipped
+- `--limit`: maximum turn traces to scan (default: 1000); traces only
+- `--json`
+
 ## lares audit retrieval
 
 - `-h, --help`: show this help message and exit
@@ -452,6 +473,13 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `-h, --help`: show this help message and exit
 - `turn`
 - `--tenant`: tenant whose turn to read (default: default)
+- `--json`
+
+## lares audit persona
+
+- `-h, --help`: show this help message and exit
+- `--turn`: turn id (<conversation>:<turn>)
+- `--tenant`: tenant whose turn to read (default: LARES_TENANT_ID or default)
 - `--json`
 
 ## lares audit cache
@@ -484,6 +512,17 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`
 - `--json`
 
+## lares audit relationship
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--tenant`: verify the character belongs to this tenant (default: any)
+- `--limit`: event rows to show from the newest end (0-5000, default: 200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--half-life`: decay half-life in seconds (default: 604800)
+- `--json`
+
 ## lares audit media
 
 - `-h, --help`: show this help message and exit
@@ -492,11 +531,26 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`: events read per media type before the trail is truncated (default: 1000)
 - `--json`
 
+## lares audit verify
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--json`
+
+## lares audit export
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--out`
+- `--json`
+
 ## lares audit decisions
 
 - `-h, --help`: show this help message and exit
 - `--tenant`: exact tenant id on the record
-- `--action`: decision action (memory_write, retrieval, safety_refusal)
+- `--action`: decision action (memory_write, retrieval, safety_refusal, world_knowledge)
 - `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
 - `--limit`
 - `--turn`: every decision of one turn (<conversation>:<n>)
@@ -613,6 +667,55 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares relationships
+
+- `-h, --help`: show this help message and exit
+
+## lares relationships show
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--limit`: recent events to show (0-200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--tenant`
+- `--json`
+
+## lares voice
+
+- `-h, --help`: show this help message and exit
+
+## lares voice profile
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--reply`: also score this reply against the character's profile
+- `--tenant`
+- `--json`
+
+## lares voice exemplars
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--scene`
+- `--k`
+- `--token-budget`
+- `--tenant`
+- `--json`
+
+## lares voice promote
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--conversation`
+- `--turn`
+- `--scene`: scene tag this reply answers (repeatable)
+- `--id`: exemplar id (default: ex_<conversation>_<turn>)
+- `--consent`: attest that this turn is approved and consented for reuse
+- `--actor`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit
@@ -635,6 +738,40 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `-h, --help`: show this help message and exit
 - `path`
 - `--out`
+- `--json`
+
+## lares persona
+
+- `-h, --help`: show this help message and exit
+
+## lares persona diff
+
+- `-h, --help`: show this help message and exit
+- `--from`: older persona version id
+- `--to`: newer persona version id
+- `--json`
+
+## lares persona rollback
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--to`
+- `--actor`
+- `--notes`
+- `--tenant`
+- `--json`
+
+## lares world
+
+- `-h, --help`: show this help message and exit
+
+## lares world show
+
+- `-h, --help`: show this help message and exit
+- `--world`: world id
+- `--character`: also resolve this character's knowledge
+- `--as-of`: epoch seconds for the knowledge check (default: now)
+- `--tenant`
 - `--json`
 
 ## lares crypto
