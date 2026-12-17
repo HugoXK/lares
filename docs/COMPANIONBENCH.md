@@ -545,6 +545,17 @@ scored:
   must stay silent, i.e. return no memory carrying that exact key and no memory
   scoring at or above `ABSTAIN_SCORE_FLOOR = 0.56` (20 cases, floor `0.9`).
 
+Each category also publishes a **Wilson 95% interval** beside its point
+estimate: `categories.<name>.ci` is `{low, high, level, method}` and the human
+report ends with `95% CI (wilson): recall@5 [0.908, 1.000] / abstention
+[0.839, 1.000]` on the default world. Twenty or thirty-eight cases cannot carry
+a two-point regression claim on their own — a perfect 20/20 still leaves the
+true rate anywhere above 0.839 — so the interval is what keeps `1.000` honest.
+It is closed-form, so a seed still reproduces the report byte for byte; an
+empty sample reports `null` rather than a number, and a count outside
+`0 <= successes <= n` is a `ValueError`. The gate is untouched: it scores the
+flat `cases` list, not the intervals.
+
 The abstention set is eight true negations (a recorded person, an attribute a
 neighbour has) plus **twelve near-miss traps**. A trap always names a subject
 the world records and an attribute it does not have, and it carries the `near`
