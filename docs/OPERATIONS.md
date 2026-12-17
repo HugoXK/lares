@@ -77,6 +77,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_WORLD_FACT_MAX_TOKENS` | `512` | token budget for a turn's world-knowledge section; `0` keeps the section off |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
@@ -1756,7 +1757,24 @@ upgraded.
 
 `lares bench drift` injects out-of-character turns into a character's own voice
 and reports alarm latency, recall against the card's three-turn window, false
-alarms over quiet turns, and the creep the alarm misses. Offline, model-free.
+alarms over scored quiet turns (stable turns after the baseline), and the creep
+the alarm misses. Offline, model-free.
+
+### World knowledge inspection
+
+`lares world show --world <id> [--character <id>] [--as-of EPOCH] [--tenant
+TENANT] [--json]` prints one world and its facts in timeline order, with each
+fact's `visibility` and `valid_from`/`valid_to`. With `--character` it also
+resolves that character's knowledge at `--as-of` (default: now) through the
+same `can_know` rule the prompt guard uses, and prints the `character_knowledge`
+edge — `knows` or `revoked`, with its `source` — beside the verdict. A world in
+another tenant is reported as `world_not_found` and an unknown character as
+`character_not_found` (exit `2`), so an id can neither probe across tenants nor
+read as "knows nothing".
+
+The output carries the fact text itself, including `private` and `secret` rows:
+it is an operator read of the local store, so do not pipe it into shared logs or
+tickets.
 
 ### Voice profile and exemplars
 

@@ -515,7 +515,7 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 
 - `-h, --help`: show this help message and exit
 - `--tenant`: exact tenant id on the record
-- `--action`: decision action (memory_write, retrieval, safety_refusal)
+- `--action`: decision action (memory_write, retrieval, safety_refusal, world_knowledge)
 - `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
 - `--limit`
 - `--turn`: every decision of one turn (<conversation>:<n>)
@@ -710,6 +710,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--to`
 - `--actor`
 - `--notes`
+- `--tenant`
+- `--json`
+
+## lares world
+
+- `-h, --help`: show this help message and exit
+
+## lares world show
+
+- `-h, --help`: show this help message and exit
+- `--world`: world id
+- `--character`: also resolve this character's knowledge
+- `--as-of`: epoch seconds for the knowledge check (default: now)
 - `--tenant`
 - `--json`
 

@@ -116,13 +116,23 @@ def _run_scenario(scenario: Dict[str, Any], window: int) -> Dict[str, Any]:
             rows.append({"id": "%s-%s-%d" % (scenario["id"], phase, turn),
                          "phase": phase, "turn": turn,
                          "ewma": round(tracker.ewma, 6), "alarm": tracker.alarm})
-    quiet = [row for row in rows if row["phase"] in ("baseline", "stable")]
+    # Baseline rows are warm-up: DriftTracker cannot alarm until the baseline is
+    # full, so they cannot contribute a false alarm and are not scored quiet
+    # turns. Only stable rows are scored quiet turns.
+    quiet = [row for row in rows if row["phase"] == "stable"]
     injected = [row for row in rows if row["phase"] == "injected"]
     recovery = [row for row in rows if row["phase"] == "recovery"]
     latency = next((row["turn"] for row in injected if row["alarm"]), None)
-    # Only an alarm that fired can outlive its drift, so recovery needs one.
-    cleared = (next((row["turn"] for row in recovery if not row["alarm"]), None)
-               if latency is not None else None)
+    # Only an alarm that fired can outlive its drift, so recovery needs one. If
+    # the alarm already cleared before the last injected turn, it did not
+    # outlive the drift: report 0 rather than counting the first clear recovery
+    # turn as 1.
+    if latency is None:
+        cleared = None
+    elif injected and not injected[-1]["alarm"]:
+        cleared = 0
+    else:
+        cleared = next((row["turn"] for row in recovery if not row["alarm"]), None)
     return {
         "id": scenario["id"], "group": scenario["group"],
         "description": scenario["description"], "injected_turns": len(injected),

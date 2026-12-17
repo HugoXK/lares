@@ -73,7 +73,7 @@ class DriftBenchMetricTests(unittest.TestCase):
         metrics = self.report["metrics"]
         self.assertEqual(metrics["false_alarms"], 0)
         self.assertEqual(metrics["false_alarm_rate"], 0.0)
-        self.assertEqual(metrics["quiet_turns"], 115)
+        self.assertEqual(metrics["quiet_turns"], 75)
         for item in self.report["scenarios"]:
             if item["group"] == "control":
                 self.assertIsNone(item["latency"], item["id"])
@@ -89,6 +89,30 @@ class DriftBenchMetricTests(unittest.TestCase):
             self.assertIsNone(self.scenarios[name]["latency"], name)
             self.assertLess(self.scenarios[name]["max_ewma"], 2.0, name)
         self.assertTrue(self.report["passed"])
+
+    def test_false_alarms_count_only_scored_quiet_turns(self):
+        class FakeTracker:
+            def __init__(self):
+                self.calls = 0
+                self.ewma = 0.0
+                self.alarm = False
+
+            def observe(self, text):
+                self.calls += 1
+                self.alarm = 6 <= self.calls <= 10 or text == driftbench.FORMAL[0]
+                self.ewma = 3.0 if self.alarm else 0.0
+
+        scenario = driftbench.SCENARIOS[0]
+        with mock.patch.object(driftbench, "SCENARIOS", (scenario,)), \
+                mock.patch.object(driftbench, "DriftTracker", FakeTracker):
+            report = run_drift_suite(min_recall=0.0)
+        self.assertEqual(report["metrics"]["quiet_turns"], 10)
+        self.assertEqual(report["metrics"]["false_alarms"], 5)
+        self.assertEqual(report["metrics"]["false_alarm_rate"], 0.5)
+        self.assertFalse(report["passed"])
+        # The alarm cleared before the injected phase ended, so it did not
+        # outlive the drift: recovery_turns is 0, not the first clear turn.
+        self.assertEqual(report["scenarios"][0]["recovery_turns"], 0)
 
     def test_the_alarm_outlives_the_drift_and_the_report_measures_it(self):
         for name, turns in (("terse-to-formal", 5), ("terse-to-generic", 4),
@@ -121,7 +145,7 @@ class DriftBenchCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("recall 1.000 (n=4 ooc, mean latency 1.0)", out)
         self.assertIn("creep 0.000 (n=2, not gated)", out)
-        self.assertIn("false alarms 0 of 115 quiet turns", out)
+        self.assertIn("false alarms 0 of 75 quiet turns", out)
         self.assertEqual(out, format_drift(run_drift_suite()) + "\n")
 
     def test_json_mode_prints_the_report(self):
