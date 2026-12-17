@@ -146,6 +146,57 @@ class IdempotencyReplayTests(unittest.TestCase):
         self.assertEqual(second[2]["Idempotent-Replayed"], "true")
         self.assertEqual(counter["n"], 1)
 
+    def test_a_tool_write_replay_does_not_write_twice(self):
+        self._serve()
+        character = json.loads(
+            self._request_raw(
+                "POST", "/v1/characters", json.dumps({"name": "Aurelia"})
+            )[1]
+        )
+        conversation_id = "conv_tool_idem"
+        self.repo.save_conversation(
+            {
+                "id": conversation_id,
+                "character_id": character["id"],
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "default",
+            }
+        )
+        self.repo.append_message(
+            {
+                "id": "msg_tool_idem",
+                "conversation_id": conversation_id,
+                "role": "user",
+                "text": "I like jasmine tea",
+                "turn": 1,
+                "sequence": 2,
+                "engine": None,
+                "created_at": 1.0,
+                "meta": {},
+            }
+        )
+        text = "My favourite tea is jasmine"
+        body = json.dumps(
+            {
+                "character_id": character["id"],
+                "kind": "preference",
+                "text": text,
+                "source_turn": 1,
+                "evidence": {"turn": 1, "start": 0, "end": len(text), "text": text},
+            }
+        )
+        first = self._request_raw("POST", "/v1/tools/memory/write", body, key="tool-key")
+        second = self._request_raw("POST", "/v1/tools/memory/write", body, key="tool-key")
+        self.assertEqual(first[0], 200)
+        self.assertEqual(json.loads(first[1])["decision"], "written")
+        self.assertEqual(second[1], first[1])
+        self.assertEqual(second[2]["Idempotent-Replayed"], "true")
+        self.assertEqual(len(self.app.repo.list_memories(character["id"])), 1)
+
     def test_an_expired_lease_is_taken_over_not_refused_forever(self):
         self._serve(idempotency_lease=0.1)
         with mock.patch.dict(

@@ -12,6 +12,8 @@ latency never depends on them.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import copy
 import functools
@@ -41,13 +43,18 @@ from typing import (
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, apikeys, dsar, flags, openai_compat
+from . import tools as memory_tools
 from .age import AgeGateRefused
+from .atrest import AT_REST_ENV
+from .atrest import OFF as AT_REST_OFF
+from .atrest import SEAL as AT_REST_SEAL
 from .auth import (
     ROLES,
     ControlTokenExpired,
     ControlTokenInvalid,
     authenticate,
     current_principal,
+    current_roles,
     current_tenant,
     require_role,
     require_scope,
@@ -91,7 +98,8 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
-from .crisis import SUPPORT_REPLY
+from .crisis import EVENT_TYPE as CRISIS_EVENT_TYPE
+from .crisis import SUPPORT_REPLY, escalation_payload
 from .crisis import classify as classify_crisis
 from .crisis import reply_for as crisis_reply
 from .crypto import INSECURE_KEYS_ENV
@@ -108,7 +116,15 @@ from .episodes import (
     episodes_enabled,
     summarize_episode,
 )
-from .errors import ApiError, BadRequest, Forbidden, LaresError, Unauthorized
+from .errors import (
+    ApiError,
+    BadRequest,
+    Conflict,
+    Forbidden,
+    LaresError,
+    NotFound,
+    Unauthorized,
+)
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -119,13 +135,33 @@ from .grounding import (
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .keyring import KEY_DIR_ENV, Keyring
-from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .llm import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    DeterministicGateway,
+    ModelGateway,
+    world_fact_cost,
+    world_fact_header_cost,
+)
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
 )
 from .maintenance import (
     run_maintenance as run_maintenance_pass,
+)
+from .media import (
+    QUARANTINED,
+    REJECTED,
+    REVIEW_QUEUES,
+    UNKNOWN,
+    MediaPolicy,
+    MediaRefused,
+    can_serve,
+    content_digest,
+    retention_deadline,
+    scan_asset,
+    state_after_review,
+    state_after_scan,
 )
 from .memory import (
     DEFAULT_HALF_LIFE,
@@ -173,12 +209,15 @@ from .persona import (
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    relationship_trace_attributes,
+    render_relationship_state,
     repair_spec,
     score_reply,
     validate_reply,
 )
+from .pii import detect as detect_pii
 from .planner import plan as plan_proactive
-from .proactive import Candidate
+from .proactive import Candidate, relationship_threshold, relationship_utility
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
 from .promptguard import (
@@ -188,9 +227,17 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
+from .relationship_policy import RELATIONSHIP_POLICY_VERSION
+from .relationships import (
+    DEFAULT_EVENT_LIMIT,
+    RelationshipQueryError,
+    check_event_limit,
+    relationship_view,
+)
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
+    PersonaVersionNotFound,
     Repository,
 )
 from .residency import ResidencyPolicy, request_region
@@ -203,6 +250,7 @@ from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
 from .store import API_KEY_COLUMNS, touch_last_used
 from .tracing import (
+    MAX_LIST_ITEMS,
     TraceCollector,
     capture_trace,
     current_collector,
@@ -258,6 +306,9 @@ CANARY_FALLBACK_REPLY = (
 FORGET_TOPIC_PREVIEW_SAMPLES = 50
 FORGET_TOPIC_CONFIRM_TTL = 300
 MAX_FORGET_TOPIC_LENGTH = 200
+#: How far back the per-turn write counter reads when the rows predate the
+#: stored count. Rows written by this release answer from the newest event.
+MAX_TOOL_EVENT_SCAN = 2000
 
 # The forget-topic preview takes the same filter language as a bulk preview,
 # minus `ids` and `status`: the id set comes from the topic match and the
@@ -423,6 +474,7 @@ BULK_PREVIEW_DIFFS = 50
 BULK_CONFIRM_TTL = 300
 BULK_PATCH_FIELDS = ("text", "importance", "pinned")
 BULK_OPERATIONS = ("patch", "delete")
+PERSONA_BULK_MAX = 200
 
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
@@ -453,7 +505,13 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "characters", "{character_id}", "persona", "upgrade"),
     ("v1", "retrieve"),
+    ("v1", "tools", "memory", "search"),
+    ("v1", "tools", "memory", "write"),
+    ("v1", "tools", "memory", "correct"),
+    ("v1", "tools", "memory", "forget"),
+    ("v1", "tools", "approvals", "{id}"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
     ("v1", "conversations", "{conversation_id}"),
@@ -461,6 +519,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "conversations", "{conversation_id}", "regenerate"),
     ("v1", "conversations", "{conversation_id}", "branch"),
     ("v1", "conversations", "{conversation_id}", "rollback"),
+    ("v1", "conversations", "{conversation_id}", "persona"),
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
@@ -477,6 +536,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "maintenance", "run"),
     ("v1", "maintenance", "schedule"),
     ("v1", "relationships", "{user_id}"),
+    ("v1", "worlds", "{world_id}", "facts"),
     ("v1", "proactive"),
     ("v1", "proactive", "decide"),
     ("v1", "events"),
@@ -487,6 +547,10 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "moderation", "block"),
     ("v1", "moderation", "logs"),
     ("v1", "turns", "{turn_id}", "trace"),
+    ("v1", "media"),
+    ("v1", "media", "{asset_id}"),
+    ("v1", "media", "reviews"),
+    ("v1", "media", "reviews", "{asset_id}"),
     ("v1", "turns", "{turn_id}", "retrieval"),
     ("v1", "webhooks", "{provider}"),
 )
@@ -663,9 +727,23 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     # missing from this table, so the scope that should serve it was refused
     # on the one route that exists to serve memory provenance.
     ("GET", ("v1", "memories", "*", "provenance"), "memory:read"),
+    ("GET", ("v1", "media", "reviews"), "media:review"),
+    ("POST", ("v1", "media", "reviews", "*"), "media:review"),
+    ("POST", ("v1", "media"), "media:write"),
+    ("GET", ("v1", "media", "*"), "media:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
+    ("POST", ("v1", "characters", "*", "persona", "upgrade"), "chat:write"),
+    ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
+    ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
+    ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
+    ("POST", ("v1", "tools", "memory", "forget"), "memory:write"),
+    ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
+    ("POST", ("v1", "conversations", "*", "persona"), "chat:write"),
+    # Reading a world's facts is its own scope: a key that may chat must not
+    # inherit the operator's view of every world in the tenant (#30 P27d).
+    ("GET", ("v1", "worlds", "*", "facts"), "world:read"),
     # Reading your own principal needs no scope: it is how a caller checks
     # which key it is holding and what that key may do.
     ("GET", ("v1", "auth", "me"), ""),
@@ -810,6 +888,25 @@ def _canary_free(record: Any, text: str) -> str:
         return text
     return redact_canaries(text)
 
+def _gateway_is_deterministic(gateway: Any) -> bool:
+    """True when every path that can answer is the local reference gateway.
+
+    Wrappers are transparent: a retried demo is still a demo, while a fallback
+    with a real secondary provider is not.
+    """
+
+    if isinstance(gateway, DeterministicGateway):
+        return True
+    primary = getattr(gateway, "primary", None)
+    secondary = getattr(gateway, "secondary", None)
+    if primary is not None and secondary is not None:
+        return _gateway_is_deterministic(primary) and _gateway_is_deterministic(
+            secondary
+        )
+    inner = getattr(gateway, "inner", None)
+    return inner is not None and _gateway_is_deterministic(inner)
+
+
 class App:
     """Repository-backed Lares service."""
 
@@ -843,6 +940,12 @@ class App:
         residency: Optional[ResidencyPolicy] = None,
         age_gate: Optional[Any] = None,
         scope_weights: Optional[Mapping[str, float]] = None,
+        model_required: bool = False,
+        tool_writes_per_turn: int = memory_tools.DEFAULT_WRITES_PER_TURN,
+        media_scanner: Optional[Any] = None,
+        media_policy: Optional[MediaPolicy] = None,
+        at_rest_mode: Optional[str] = None,
+        world_fact_max_tokens: int = 512,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -874,6 +977,22 @@ class App:
         # the other retrieval knobs, and a bad value refuses to start.
         self.mmr_lambda = resolve_mmr_lambda(os.environ.get(MMR_ENV))
         self.scope_weights = resolve_scope_weights(scope_weights)
+        # #46: the scanner port stays optional; ``None`` is the deny-unknown
+        # adapter, so a deployment that configures nothing quarantines.
+        self.media_scanner = media_scanner
+        self._media_policy = media_policy
+        # The media port has no sealing wrapper yet: ``media_assets.content``
+        # is a raw column while messages, memories, approvals, traces and
+        # previews go through the seam. A ``seal`` deployment would therefore
+        # hold uploads in clear while ``crypto check`` reported the payload
+        # surfaces sealed, so the upload route refuses until the sealing slice
+        # lands (slice 4a review). Read at construction like the API-key
+        # switch, so a request cannot turn the check off.
+        self.at_rest_mode = (
+            str(os.environ.get(AT_REST_ENV, AT_REST_OFF)).strip().lower()
+            if at_rest_mode is None
+            else str(at_rest_mode).strip().lower()
+        )
         self._scope_weights_fixed = scope_weights is not None
         self._scope_weights_raw = (
             None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
@@ -913,12 +1032,23 @@ class App:
             Callable[[str, Sequence[str]], None]
         ] = []
         self.gateway: ModelGateway = gateway or DeterministicGateway()
+        # #681 P07d-5: a production deployment that requires a provider must
+        # also report the demo as not ready, not only refuse at startup. The
+        # flag is carried on the app so /ready can be honest about an app that
+        # was constructed by an embedder or a test.
+        self.model_required = bool(model_required)
         self.budget = budget
         self._clock = clock or time.time
         self.async_extraction = bool(async_extraction)
         self.history_max_chars = max(0, int(history_max_chars))
         self.consolidation_min_age_days = max(0.0, float(consolidation_min_age_days))
         self.retention_days = max(0.0, float(retention_days))
+        #: #55: how many write-tool calls one turn may land. The lock makes the
+        #: count-then-write step atomic inside this process; the SQLite
+        #: deployment is a single writer, so that is the deployment boundary
+        #: the cap protects. ``0`` disables tool writes.
+        self.tool_writes_per_turn = max(0, int(tool_writes_per_turn))
+        self._tool_write_lock = threading.Lock()
         self.embedding_provider: EmbeddingProvider = (
             embedding_provider or build_provider()
         )
@@ -952,6 +1082,9 @@ class App:
             or getattr(self.gateway, "name", None)
             or type(self.gateway).__name__
         )
+        # #30 P27b: the token budget one turn's world knowledge may spend; ``0``
+        # turns the section off, the default fits a few dozen short facts.
+        self.world_fact_max_tokens = max(0, int(world_fact_max_tokens))
         attach = getattr(self.gateway, "attach_metrics", None)
         if attach is not None:
             attach(self.metrics)
@@ -1662,6 +1795,809 @@ class App:
             "conflicts": memory_conflicts(considered),
         }
 
+    def memory_tool_search(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_search``: the chat read, wrapped in the tool envelope.
+
+        Delegating to ``self.retrieve`` is the point, not a shortcut: a tool
+        that ranked its own pool would drift from chat, and the diff test that
+        pins both to the same ids would stop meaning anything. The call is
+        audited by argument hash, never by query text.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        arguments = {
+            key: payload[key]
+            for key in ("character_id", "query", "top_k", "budget_tokens",
+                        "branch", "conversation_id", "user_id")
+            if key in payload
+        }
+        try:
+            result = self.retrieve(payload)
+        except ApiError as error:
+            self._record_tool_call(
+                "search", call_id, arguments, "rejected", started,
+                reason=error.code,
+            )
+            raise
+        ids = [str(item["id"]) for item in result["items"]]
+        self._record_tool_call(
+            "search", call_id, arguments, "not_written", started, memory_ids=ids
+        )
+        return memory_tools.envelope(
+            tool="search",
+            decision="not_written",
+            call_id=call_id,
+            reason="returned %d relics" % len(ids),
+            memories=result["items"],
+            citations=result["citations"],
+            branch=result["branch"],
+            conflicts=result["conflicts"],
+        )
+
+    def memory_tool_write(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_write``: the extraction pipeline behind an agent call.
+
+        Turn, text and provenance go to ``plan_writes``/``_apply_plan``.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        arguments = {
+            key: payload[key]
+            for key in ("character_id", "kind", "text", "source_turn",
+                        "source_turn_id", "source_id", "evidence", "user_id")
+            if key in payload
+        }
+        def answered(decision: str, reason: str, **extra: Any) -> Dict[str, Any]:
+            # Name the relic the call touched, like the search handler does: a
+            # row with ``memory_ids: []`` cannot be correlated afterwards, and
+            # the per-turn write cap counts accepted rows by turn *and* relic.
+            memory = extra.get("memory")
+            memory_id = extra.get("memory_id")
+            if memory_id is None and isinstance(memory, dict):
+                memory_id = memory.get("id")
+            self._record_tool_call(
+                "write", call_id, arguments, decision, started, reason=reason,
+                memory_ids=[str(memory_id)] if memory_id else (),
+                turn=extra.get("turn"),
+                writes_this_turn=extra.get("writes_this_turn"),
+                session_id=extra.get("conversation_id"),
+            )
+            return memory_tools.envelope(
+                tool="write", decision=decision, call_id=call_id, reason=reason,
+                **extra,
+            )
+
+        character = self._require_character(
+            require_str(payload, "character_id", max_length=MAX_USER_ID)
+        )
+        kind = ensure_allowed(
+            require_str(payload, "kind", max_length=MAX_NAME), KINDS, "kind"
+        )
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+        evidence = payload.get("evidence")
+        reason = evidence_error(evidence)
+        if reason is not None:
+            return answered("rejected", reason)
+        raw_turn = payload.get("source_turn", payload.get("source_turn_id"))
+        if isinstance(raw_turn, bool) or not isinstance(raw_turn, (int, str)):
+            return answered("rejected", "source_turn_missing")
+
+        caller = self._member_scope()
+        declared = optional_str(payload, "user_id", max_length=MAX_USER_ID)
+        if caller is not None and declared is not None and declared != caller:
+            raise ApiError(403, "forbidden", "user_id does not match the caller")
+        try:
+            if isinstance(raw_turn, int):
+                conversation, turn, source_id = self._resolve_turn_number(
+                    character["id"],
+                    raw_turn,
+                    optional_str(payload, "source_id", max_length=MAX_USER_ID),
+                    caller,
+                    declared,
+                )
+            else:
+                conversation, turn, source_id = self._resolve_source_turn(
+                    character["id"], raw_turn
+                )
+        except ApiError as error:
+            if error.status == 403:
+                self._record_tool_call(
+                    "write", call_id, arguments, "rejected", started,
+                    reason=error.code,
+                )
+                raise
+            return answered("rejected", error.code)
+
+        owner = str(conversation.get("user_id") or "")
+        if caller is not None and owner and owner != caller:
+            self._record_tool_call(
+                "write", call_id, arguments, "rejected", started,
+                reason="forbidden",
+            )
+            raise ApiError(403, "forbidden", "user_id does not match the caller")
+        if declared is not None and owner and owner != declared:
+            return answered("rejected", "source_turn_belongs_to_another_user")
+        if int(evidence.get("turn")) != turn:
+            # The span and the cited turn must be the same event; accepting a
+            # span from another turn would store a proof of the wrong thing.
+            return answered("rejected", "evidence_turn_mismatch")
+        if screen(text, self.policy)["action"] == "block":
+            return answered("rejected", "policy_blocked")
+
+        conversation_id = str(conversation["id"])
+        user_id = owner or caller or "keeper"
+        branch = str(conversation.get("branch_id") or "main")
+        tenant_id = current_tenant()
+        novel_turn = {"turn": turn, "conversation_id": conversation_id}
+        # One critical section covers the count, the write and the audit row that
+        # the next count reads. Ending it at the write would let two callers read
+        # the same pre-append count and both take the last slot.
+        with self._tool_write_lock:
+            writes = self._tool_writes_this_turn(conversation_id, turn)
+            if writes >= self.tool_writes_per_turn:
+                return answered(
+                    "capped",
+                    "per-turn write cap of %d reached" % self.tool_writes_per_turn,
+                    writes_this_turn=writes,
+                    **novel_turn,
+                )
+            plan = plan_writes(
+                self.repo.list_memories(
+                    character["id"], branch=branch, tenant_id=tenant_id
+                ),
+                [{"kind": kind, "text": text, "evidence": dict(evidence)}],
+                branch_id=branch,
+                source_turn=turn,
+                source_id=source_id,
+                created_at=self.now(),
+                meta={
+                    "character_id": character["id"],
+                    "user_id": user_id,
+                    "conversation_id": conversation_id,
+                    "source": "tool",
+                },
+            )
+            rejected = next(
+                (row for row in plan.decisions if row.action == "rejected"), None
+            )
+            if rejected is not None:
+                return answered("rejected", rejected.reason_code)
+            if not plan.writes and not plan.superseded:
+                skipped = plan.decisions[0] if plan.decisions else None
+                return answered(
+                    "not_written",
+                    skipped.reason_code if skipped is not None else "no_change",
+                    memory_id=skipped.memory_id if skipped is not None else None,
+                    writes_this_turn=writes,
+                    **novel_turn,
+                )
+            sensitive = sorted(
+                {"pii:" + str(row["pii_class"]) for row in detect_pii(text)}
+                | {
+                    "evidence:pii:" + str(row["pii_class"])
+                    for row in detect_pii(str(evidence.get("text") or ""))
+                }
+            )
+            if plan.superseded:
+                sensitive.append("supersedes:%d" % len(plan.superseded))
+            if sensitive:
+                # Nothing is written and the plan is discarded: a person must
+                # approve storing PII or replacing a relic, and the approval
+                # replays the request rather than a stale in-memory plan.
+                approval = self.repo.save_memory_approval(
+                    {
+                        "tenant_id": tenant_id,
+                        "user_id": user_id,
+                        "character_id": character["id"],
+                        "tool": "write",
+                        "payload": {
+                            "call_id": call_id,
+                            "character_id": character["id"],
+                            "user_id": user_id,
+                            "conversation_id": conversation_id,
+                            "branch_id": branch,
+                            "source_turn": turn,
+                            "source_id": source_id,
+                            "kind": kind,
+                            "text": text,
+                            "evidence": dict(evidence),
+                        },
+                    }
+                )
+                return answered(
+                    "pending_approval",
+                    "; ".join(sensitive),
+                    # A pending write can still land, so it takes a slot: the
+                    # next call reads this count and the loop stops here too.
+                    writes_this_turn=writes + 1,
+                    approval_id=approval["id"],
+                    provenance={
+                        "source_turn": turn,
+                        "source_id": source_id,
+                        "conversation_id": conversation_id,
+                    },
+                    **novel_turn,
+                )
+            record = ExtractionRecord(
+                conversation_id=conversation_id,
+                character_id=character["id"],
+                user_id=user_id,
+                branch_id=branch,
+                turn=turn,
+                text=text,
+                source_id=source_id,
+                tenant_id=tenant_id,
+                created_at=self.now(),
+            )
+            self._apply_plan(plan, record)
+            memory = plan.writes[0] if plan.writes else None
+            if memory is None:
+                return answered(
+                    "not_written",
+                    "no_change",
+                    writes_this_turn=writes,
+                    **novel_turn,
+                )
+            return answered(
+                "written",
+                "written from turn provenance",
+                memory_id=memory.id,
+                provenance={
+                    "source_turn": turn,
+                    "source_id": source_id,
+                    "conversation_id": conversation_id,
+                },
+                memory=memory.to_dict(),
+                writes_this_turn=writes + 1,
+                **novel_turn,
+            )
+
+    def _tool_writes_this_turn(self, conversation_id: str, turn: int) -> int:
+        """Accepted write-tool calls for one turn, read from the newest event.
+
+        Every write event records the count it leaves behind, so the newest
+        event of the turn answers the question in one page, and the lock can
+        hold the read, the write and the append together. Older rows (written
+        before the count was stored) are counted in place instead. A page that
+        cannot reach the turn boundary refuses to guess and answers the cap: a
+        loop budget that can be reset by cheap traffic is not a budget.
+        """
+
+        page = self.repo.list_events(
+            session_id=conversation_id,
+            event_type=memory_tools.TOOL_EVENT_TYPE,
+            limit=MAX_TOOL_EVENT_SCAN,
+        )
+        counted = 0
+        saw_turn = False
+        for event in page:
+            payload = event.get("payload") or {}
+            if payload.get("tool") not in ("write", "correct", "forget"):
+                # A correction writes a relic for the turn it corrects, and a
+                # deletion is destructive, so both are charged and counted
+                # like a write.
+                continue
+            event_turn = payload.get("turn")
+            if event_turn is None:
+                continue
+            event_turn = int(event_turn)
+            if event_turn < int(turn):
+                return counted
+            if event_turn > int(turn):
+                continue
+            saw_turn = True
+            recorded = payload.get("writes_this_turn")
+            if recorded is not None:
+                return int(recorded)
+            if payload.get("decision") in memory_tools.WRITE_DECISIONS:
+                counted += 1
+        if saw_turn:
+            if len(page) >= MAX_TOOL_EVENT_SCAN:
+                # A full page of legacy rows: the older boundary is out of reach.
+                return self.tool_writes_per_turn
+            return counted
+        if page and int(
+            (page[-1].get("payload") or {}).get("turn") or 0
+        ) > int(turn):
+            # Filled with a later turn's calls: the boundary is out of reach.
+            return self.tool_writes_per_turn
+        return 0
+
+    def memory_tool_correct(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_correct``: a superseding relic a person approves first.
+
+        ``correct_memory`` owns the rule (new relic carries ``corrected_from``,
+        the old one becomes ``superseded``, the new one inherits the original
+        provenance), but a correction always supersedes and can carry PII, the
+        two things the write tool makes a person approve. So this tool takes the
+        same gate: it validates the request, records a ``pending_approval`` row
+        and lets ``POST /v1/tools/approvals/{id}`` replay it. A missing id is an
+        honest ``rejected`` answer, not a 404 that hides the tool contract.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        arguments = {
+            key: payload[key]
+            for key in ("memory_id", "text", "call_id")
+            if key in payload
+        }
+
+        def answered(decision: str, reason: str, **extra: Any) -> Dict[str, Any]:
+            memory_id = extra.get("memory_id")
+            self._record_tool_call(
+                "correct", call_id, arguments, decision, started, reason=reason,
+                memory_ids=[str(memory_id)] if memory_id else (),
+                turn=extra.get("turn"),
+                writes_this_turn=extra.get("writes_this_turn"),
+                session_id=extra.get("conversation_id"),
+            )
+            return memory_tools.envelope(
+                tool="correct", decision=decision, call_id=call_id, reason=reason,
+                **extra,
+            )
+
+        try:
+            old = self._correction_target(
+                require_str(payload, "memory_id", max_length=MAX_USER_ID),
+                require_str(payload, "text", max_length=MAX_TEXT),
+            )
+        except ApiError as error:
+            if error.status in (403, 404):
+                return answered("rejected", error.code)
+            raise
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+        tenant_id = current_tenant()
+        character_id = str(old.meta.get("character_id") or "")
+        conversation_id = str(old.meta.get("conversation_id") or "")
+        turn = old.source_turn
+        # A correction always supersedes, and the replacement text can carry
+        # PII: both are approval-gated on the write tool, so they are here too.
+        sensitive = sorted(
+            {"pii:" + str(row["pii_class"]) for row in detect_pii(text)}
+            | {"supersedes:1"}
+        )
+        writes = 0
+        # The claim, the charge and the write are one critical section, like the
+        # write tool: a correction writes a relic for the turn it corrects.
+        with self._tool_write_lock:
+            if conversation_id and turn is not None:
+                writes = self._tool_writes_this_turn(conversation_id, turn)
+                if writes >= self.tool_writes_per_turn:
+                    return answered(
+                        "capped",
+                        "per-turn write cap of %d reached"
+                        % self.tool_writes_per_turn,
+                        writes_this_turn=writes,
+                        turn=turn,
+                        conversation_id=conversation_id,
+                    )
+            approval = self.repo.save_memory_approval(
+                {
+                    "tenant_id": tenant_id,
+                    "user_id": str(old.meta.get("user_id") or ""),
+                    "character_id": character_id,
+                    "tool": "correct",
+                    "payload": {
+                        "call_id": call_id,
+                        "memory_id": old.id,
+                        "text": text,
+                        "character_id": character_id,
+                        "user_id": str(old.meta.get("user_id") or ""),
+                        "conversation_id": conversation_id,
+                        "branch_id": old.branch_id,
+                        "source_turn": turn,
+                        "source_id": old.source_id,
+                    },
+                }
+            )
+            return answered(
+                "pending_approval",
+                "; ".join(sensitive),
+                writes_this_turn=writes + 1,
+                approval_id=approval["id"],
+                memory_id=old.id,
+                turn=turn,
+                conversation_id=conversation_id,
+                provenance={
+                    "source_turn": turn,
+                    "source_id": old.source_id,
+                    "corrected_from": old.id,
+                },
+            )
+
+    def _correction_target(self, memory_id: str, text: str) -> Memory:
+        """Validate one correction without writing: the guards ``correct`` has."""
+
+        old = self.repo.get_memory(memory_id, tenant_id=current_tenant())
+        if old is None:
+            raise ApiError(404, "not_found", "memory not found")
+        character_id = old.meta.get("character_id")
+        if current_principal() and character_id:
+            self._require_character(str(character_id))
+        caller = self._member_scope()
+        owner = str(old.meta.get("user_id") or "")
+        if caller is not None and owner and owner != caller:
+            raise ApiError(404, "not_found", "memory not found")
+        return old
+
+    def memory_tool_forget(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_forget``: destructive, so it needs confirmation *and* admin.
+
+        A call that passes ``confirm=true`` without the admin role is refused
+        with 403. A call without confirmation records a pending approval and
+        leaves the relic untouched; an admin resolves it through ``POST
+        /v1/tools/approvals/{id}``, so the request is not a dead end. Deleting
+        spends the same turn budget as a write: a loop the cap already stopped
+        cannot keep deleting, and the slot is charged with the deletion.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        memory_id = require_str(payload, "memory_id", max_length=MAX_USER_ID)
+        arguments = {
+            key: payload[key]
+            for key in ("memory_id", "confirm", "call_id")
+            if key in payload
+        }
+        confirmed = payload.get("confirm") is True
+        if confirmed:
+            try:
+                require_role("admin")
+            except Forbidden:
+                self._record_tool_call(
+                    "forget", call_id, arguments, "rejected", started,
+                    reason="forbidden",
+                )
+                raise
+        memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
+        if memory is None:
+            self._record_tool_call(
+                "forget", call_id, arguments, "rejected", started,
+                reason="not_found",
+            )
+            return memory_tools.envelope(
+                tool="forget", decision="rejected", call_id=call_id,
+                reason="not_found",
+            )
+        conversation_id = str(memory.meta.get("conversation_id") or "")
+        turn = memory.source_turn
+        reasons = ["confirm_required"]
+        if "admin" not in current_roles():
+            reasons.append("admin_required")
+        # The budget read, the deletion and the audit row are one critical
+        # section, like the write tool: two callers cannot both spend the last
+        # slot of a turn.
+        with self._tool_write_lock:
+            writes = (
+                self._tool_writes_this_turn(conversation_id, turn)
+                if conversation_id and turn is not None
+                else 0
+            )
+            if writes >= self.tool_writes_per_turn:
+                capped = "per-turn write cap of %d reached" % (
+                    self.tool_writes_per_turn,
+                )
+                self._record_tool_call(
+                    "forget", call_id, arguments, "capped", started,
+                    reason=capped,
+                    turn=turn,
+                    writes_this_turn=writes,
+                    session_id=conversation_id or None,
+                )
+                return memory_tools.envelope(
+                    tool="forget", decision="capped", call_id=call_id,
+                    reason=capped, writes_this_turn=writes,
+                )
+            if confirmed:
+                try:
+                    self.delete_memory(memory_id)
+                except ApiError as error:
+                    self._record_tool_call(
+                        "forget", call_id, arguments, "rejected", started,
+                        reason=error.code,
+                    )
+                    if error.status == 404:
+                        return memory_tools.envelope(
+                            tool="forget", decision="rejected", call_id=call_id,
+                            reason=error.code,
+                        )
+                    raise
+                self._record_tool_call(
+                    "forget", call_id, arguments, "written", started,
+                    memory_ids=[memory_id], reason="forgotten",
+                    turn=turn, writes_this_turn=writes + 1,
+                    session_id=conversation_id or None,
+                )
+                return memory_tools.envelope(
+                    tool="forget",
+                    decision="written",
+                    call_id=call_id,
+                    reason="forgotten",
+                    memory_id=memory_id,
+                    writes_this_turn=writes + 1,
+                )
+            approval = self.repo.save_memory_approval(
+                {
+                    "tenant_id": current_tenant(),
+                    "user_id": str(memory.meta.get("user_id") or ""),
+                    "character_id": str(memory.meta.get("character_id") or ""),
+                    "tool": "forget",
+                    "payload": {
+                        "call_id": call_id,
+                        "memory_id": memory_id,
+                        "character_id": str(memory.meta.get("character_id") or ""),
+                        "user_id": str(memory.meta.get("user_id") or ""),
+                        "conversation_id": conversation_id,
+                        "branch_id": memory.branch_id,
+                        "source_turn": turn,
+                        "source_id": memory.source_id,
+                    },
+                }
+            )
+            self._record_tool_call(
+                "forget", call_id, arguments, "pending_approval", started,
+                memory_ids=[memory_id], reason=";".join(reasons),
+                turn=turn, writes_this_turn=writes + 1,
+                session_id=conversation_id or None,
+            )
+            return memory_tools.envelope(
+                tool="forget",
+                decision="pending_approval",
+                call_id=call_id,
+                reason=";".join(reasons),
+                memory_id=memory_id,
+                approval_id=approval["id"],
+                writes_this_turn=writes + 1,
+            )
+
+    def resolve_tool_approval(
+        self, approval_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Resolve one pending tool approval; only the winner executes it.
+
+        The store transition is the claim: ``resolve_memory_approval`` turns
+        ``pending`` into ``approved`` for exactly one caller, so a retry or a
+        second admin cannot write twice. An expired row is never replayed.
+        """
+
+        require_role("admin")
+        status = require_str(payload, "status", max_length=16)
+        if status not in ("approved", "denied"):
+            raise ApiError(400, "bad_request", "status must be approved or denied")
+        tenant_id = current_tenant()
+        approval = self.repo.get_memory_approval(approval_id, tenant_id=tenant_id)
+        if approval is None:
+            raise ApiError(404, "not_found", "approval not found")
+        payload = approval.get("payload") or {}
+        call_id = str(payload.get("call_id") or approval_id)
+        started = time.monotonic()
+        turn = payload.get("source_turn")
+        turn = int(turn) if isinstance(turn, int) and not isinstance(turn, bool) else None
+        conversation_id = payload.get("conversation_id")
+
+        def answered(decision: str, reason: str, **extra: Any) -> Dict[str, Any]:
+            return memory_tools.envelope(
+                tool=approval["tool"],
+                decision=decision,
+                call_id=call_id,
+                reason=reason,
+                approval_id=approval_id,
+                **extra,
+            )
+
+        def audited(decision: str, reason: str, writes: int, **extra: Any):
+            # A resolution is a tool decision like any other: the audit row is
+            # what the next call's cap reads, and what an operator can correlate
+            # with the pending row it settles.
+            memory_id = extra.get("memory_id")
+            self._record_tool_call(
+                str(approval["tool"]),
+                call_id,
+                {},
+                decision,
+                started,
+                memory_ids=[str(memory_id)] if memory_id else (),
+                reason=reason,
+                turn=turn,
+                writes_this_turn=writes,
+                session_id=str(conversation_id) if conversation_id else None,
+            )
+            return answered(decision, reason, **extra)
+
+        # The claim and the replay are one critical section: a concurrent tool
+        # write in the same turn must not read a count that predates this row.
+        with self._tool_write_lock:
+            writes = (
+                self._tool_writes_this_turn(str(conversation_id), turn)
+                if conversation_id and turn is not None
+                else 0
+            )
+            resolved = self.repo.resolve_memory_approval(
+                approval_id, tenant_id, status, self.now()
+            )
+            if resolved is None:
+                current = self.repo.get_memory_approval(
+                    approval_id, tenant_id=tenant_id
+                ) or approval
+                reason = (
+                    "expired" if current["status"] == "expired" else "already_resolved"
+                )
+                return audited(
+                    "not_written", reason, writes,
+                    approval_status=current["status"],
+                )
+            if status == "denied":
+                return audited(
+                    "not_written", "denied", writes, approval_status="denied"
+                )
+            if resolved["tool"] == "write":
+                memory_id, reason = self._apply_approved_write(resolved)
+            elif resolved["tool"] == "correct":
+                memory_id, reason = self._apply_approved_correction(resolved)
+            elif resolved["tool"] == "forget":
+                memory_id, reason = self._apply_approved_forget(resolved)
+            else:
+                return audited(
+                    "not_written", "unsupported_tool", writes,
+                    approval_status="approved",
+                )
+            # The pending answer already took this slot, so the replay uses it
+            # instead of charging the turn twice.
+            provenance = {
+                "source_turn": resolved["payload"].get("source_turn"),
+                "source_id": resolved["payload"].get("source_id"),
+                "conversation_id": resolved["payload"].get("conversation_id"),
+            }
+            if resolved["tool"] == "correct":
+                provenance["corrected_from"] = resolved["payload"].get("memory_id")
+            return audited(
+                "written" if memory_id else "not_written",
+                reason,
+                writes,
+                approval_status="approved",
+                memory_id=memory_id,
+                provenance=provenance,
+            )
+
+    def _apply_approved_write(
+        self, approval: Dict[str, Any]
+    ) -> Tuple[Optional[str], str]:
+        """Replay one approved write through the pipeline; never bypasses it."""
+
+        payload = approval.get("payload") or {}
+        tenant_id = str(approval["tenant_id"])
+        character_id = str(payload.get("character_id") or "")
+        conversation = self.repo.get_conversation(
+            str(payload.get("conversation_id") or ""), tenant_id=tenant_id
+        )
+        if conversation is None or conversation.get("character_id") != character_id:
+            return None, "conversation_gone"
+        turn = int(payload.get("source_turn") or 0)
+        branch = str(payload.get("branch_id") or conversation.get("branch_id") or "main")
+        text = str(payload.get("text") or "")
+        evidence = payload.get("evidence")
+        if evidence_error(evidence) is not None or not text:
+            return None, "payload_invalid"
+        existing = self.repo.list_memories(
+            character_id, branch=branch, tenant_id=tenant_id
+        )
+        plan = plan_writes(
+            existing,
+            [{"kind": payload.get("kind"), "text": text, "evidence": evidence}],
+            branch_id=branch,
+            source_turn=turn,
+            source_id=payload.get("source_id"),
+            created_at=self.now(),
+            meta={
+                "character_id": character_id,
+                "user_id": payload.get("user_id"),
+                "conversation_id": conversation["id"],
+                "source": "tool",
+            },
+        )
+        if not plan.writes and not plan.superseded:
+            skipped = plan.decisions[0] if plan.decisions else None
+            return (
+                skipped.memory_id if skipped is not None else None,
+                skipped.reason_code if skipped is not None else "no_change",
+            )
+        record = ExtractionRecord(
+            conversation_id=str(conversation["id"]),
+            character_id=character_id,
+            user_id=str(payload.get("user_id") or "keeper"),
+            branch_id=branch,
+            turn=turn,
+            text=text,
+            source_id=str(payload.get("source_id") or ""),
+            tenant_id=tenant_id,
+            created_at=self.now(),
+        )
+        self._apply_plan(plan, record)
+        memory = plan.writes[0] if plan.writes else None
+        return (memory.id if memory is not None else None, "written from turn provenance")
+
+    def _apply_approved_correction(
+        self, approval: Dict[str, Any]
+    ) -> Tuple[Optional[str], str]:
+        """Replay one approved correction; the supersede rule still owns it."""
+
+        payload = approval.get("payload") or {}
+        memory_id = str(payload.get("memory_id") or "")
+        text = str(payload.get("text") or "")
+        if not memory_id or not text:
+            return None, "payload_invalid"
+        try:
+            self._correction_target(memory_id, text)
+            result = self.correct_memory(memory_id, {"text": text})
+        except ApiError as error:
+            return None, error.code
+        return str(result["memory"]["id"]), "corrected"
+
+    def _apply_approved_forget(
+        self, approval: Dict[str, Any]
+    ) -> Tuple[Optional[str], str]:
+        """Replay one approved forget: the deletion stays the only writer."""
+
+        payload = approval.get("payload") or {}
+        memory_id = str(payload.get("memory_id") or "")
+        if not memory_id:
+            return None, "payload_invalid"
+        try:
+            self.delete_memory(memory_id)
+        except ApiError as error:
+            return None, error.code
+        return memory_id, "forgotten"
+
+    def _record_tool_call(
+        self,
+        tool: str,
+        call_id: str,
+        arguments: Dict[str, Any],
+        decision: str,
+        started: float,
+        *,
+        memory_ids: Sequence[str] = (),
+        reason: Optional[str] = None,
+        turn: Optional[int] = None,
+        writes_this_turn: Optional[int] = None,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """Append the audit event; the argument itself never enters the row."""
+
+        self.repo.append_event(
+            {
+                "type": memory_tools.TOOL_EVENT_TYPE,
+                "payload": memory_tools.event_payload(
+                    tool=tool,
+                    call_id=call_id,
+                    decision=decision,
+                    arguments=arguments,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    memory_ids=memory_ids,
+                    reason=reason,
+                    turn=turn,
+                    writes_this_turn=writes_this_turn,
+                ),
+                "session_id": session_id,
+                "created_at": self.now(),
+            }
+        )
+
     def _attribution(
         self,
         reply: str,
@@ -1747,6 +2683,36 @@ class App:
         """Same-shaped record for a scorer that failed (#291 review B1)."""
 
         return self._fixed_record("unavailable", None, None)
+
+    def _record_crisis(
+        self, context: Dict[str, Any], crisis: Any
+    ) -> None:
+        """Append the post-incident record and count the escalation.
+
+        The record carries the input hash, severity, region and resource ids,
+        never the message text. It travels through ``_append_event`` so the
+        configured crisis webhook is the human handoff; the record itself is
+        erased with the subject because it names ``user_id``.
+        """
+
+        if crisis is None:
+            return
+        self.metrics.inc(
+            "lares_crisis_escalations_total",
+            labels={"severity": crisis.severity},
+        )
+        self._append_event(
+            CRISIS_EVENT_TYPE,
+            escalation_payload(
+                context["user_id"],
+                crisis,
+                context["text"],
+                conversation_id=context["conversation"]["id"],
+                turn=context["turn"],
+                now=self.now(),
+            ),
+            session_id=context["conversation"]["id"],
+        )
 
     def _crisis_reply(self, context: Dict[str, Any]) -> str:
         """The fixed reply for a support turn, with its regional resources."""
@@ -2813,7 +3779,20 @@ class App:
             "created_at": self.now(),
             "tenant_id": current_tenant(),
         }
-        self.repo.save_conversation(conversation)
+        if payload.get("persona_version_id") is not None:
+            conversation["persona_version_id"] = require_str(
+                payload, "persona_version_id", max_length=128
+            )
+        else:
+            versions = self.repo.list_persona_versions(character["id"])
+            if versions:
+                conversation["persona_version_id"] = versions[-1]["id"]
+        try:
+            self.repo.save_conversation(conversation)
+        except PersonaVersionNotFound:
+            raise ApiError(
+                404, "persona_version_not_found", "persona version not found"
+            ) from None
         return self._conversation_summary(conversation)
 
     def list_conversations(self, character_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -2828,10 +3807,12 @@ class App:
         return self._conversation_summary(self._require_conversation(conversation_id))
 
     def get_turn_trace(self, turn_id: str) -> Dict[str, Any]:
-        """Read one turn's local provenance, tenant-scoped.
+        """Read one turn's local provenance, tenant- and subject-scoped.
 
         ``turnId`` is the composite ``<conversation_id>:<turn>`` the service
-        has always used to identify a turn.
+        has always used to identify a turn. A trace can carry relationship
+        dimensions, so a member may read only a conversation its own subject
+        owns; admins and service tokens keep the wider read.
         """
 
         trace = self.repo.get_turn_trace(
@@ -2841,7 +3822,8 @@ class App:
             raise ApiError(404, "not_found", "turn trace not found")
         conversation_id = trace.get("conversation_id")
         if conversation_id:
-            self._require_conversation(str(conversation_id))
+            conversation = self._require_conversation(str(conversation_id))
+            self._admission_subject(conversation["user_id"])
         return trace
 
     def get_turn_retrieval(self, turn_id: str) -> Dict[str, Any]:
@@ -2893,7 +3875,354 @@ class App:
             "turn": int(conversation["turn"]),
             "message_count": len(self.repo.list_messages(conversation["id"])),
             "created_at": conversation["created_at"],
+            "persona_version_id": conversation.get("persona_version_id"),
         }
+
+    def _conversation_persona(
+        self, conversation: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], PersonaSpec, Optional[Dict[str, Any]]]:
+        """Compile the pinned version; legacy unpinned rows use the current card.
+
+        World facts are attached separately once a turn has passed validation,
+        screening, admission and budget checks (#30 P27b), so a refused request
+        cannot write a ``world_knowledge`` decision.
+        """
+
+        character = self._require_character(conversation["character_id"])
+        version_id = conversation.get("persona_version_id")
+        version = None
+        if version_id:
+            try:
+                version = self.repo.get_persona_version(str(version_id))
+            except PersonaVersionNotFound:
+                raise ApiError(
+                    409, "persona_version_missing",
+                    "conversation pins a persona version that no longer exists",
+                ) from None
+            if version["character_id"] != conversation["character_id"]:
+                raise ApiError(
+                    409, "persona_version_mismatch",
+                    "persona version belongs to another character",
+                )
+        spec = PersonaSpec.from_card(version["spec"] if version else character["card"])
+        return character, spec, version
+
+    def _attach_world_facts(
+        self,
+        spec: PersonaSpec,
+        character_id: str,
+        *,
+        now: float,
+        conversation_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Attach only the world facts this character may know right now (#30).
+
+        ``world_facts_for`` is the retrieval contract; the per-fact ``can_know``
+        re-check at this boundary keeps a wrong adapter from crossing the
+        knowledge line, as the exemplar path re-checks consent. One audited
+        decision carries the input hash and the scores, never the fact text.
+        """
+
+        tenant_id = current_tenant()
+        rows = self.repo.world_facts_for(character_id, now, tenant_id=tenant_id)
+        if not rows:
+            return []
+        candidates: List[List[str]] = []
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            candidates.append([
+                fact_id,
+                hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            ])
+        candidates.sort()
+        candidates_hash = hashlib.sha256(
+            json.dumps(candidates, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        header_cost = world_fact_header_cost()
+        selected: List[Dict[str, str]] = []
+        used, dropped, rejected = 0, 0, 0
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            if not self.repo.can_know(character_id, fact_id, now, tenant_id=tenant_id):
+                rejected += 1
+                continue
+            cost = world_fact_cost(text)
+            # The shared block header (and its untrusted-data rule) is paid
+            # once, by the first selected fact, and counts against the cap.
+            overhead = 0 if selected else header_cost
+            if self.world_fact_max_tokens <= 0 or used + overhead + cost > self.world_fact_max_tokens:
+                dropped += 1
+                continue
+            selected.append({"id": fact_id, "text": text})
+            used += cost + overhead
+        spec.world_facts = selected
+        selected_tokens = used
+        collector = current_collector()
+        decision = DecisionRecord.build(
+            tenant_id=str(getattr(collector, "tenant_id", None) or tenant_id or "default"),
+            actor="system",
+            action="world_knowledge",
+            subject=character_id,
+            inputs={
+                "script": "world_knowledge", "character_id": character_id,
+                "conversation_id": conversation_id, "as_of": float(now),
+                "token_budget": self.world_fact_max_tokens,
+                "candidates_hash": candidates_hash,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "candidate_count": float(len(rows)), "selected_count": float(len(selected)),
+                "selected_tokens": float(selected_tokens),
+                "header_tokens": float(header_cost if selected else 0),
+                "token_budget": float(self.world_fact_max_tokens),
+                "dropped_count": float(dropped), "rejected_count": float(rejected),
+            },
+            outcome="attached" if selected else "empty",
+            trace_id=getattr(collector, "trace_id", None) or new_request_id(),
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
+        return selected
+
+    @staticmethod
+    def _persona_trace_attributes(
+        version: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if version is None:
+            return {}
+        return {"persona_version_id": version["id"],
+                "persona_spec_hash": version["spec_hash"],
+                "persona_rules_hash": version["rules_hash"]}
+
+    def upgrade_conversation_persona(
+        self, conversation_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Explicitly switch a conversation to another version of its Lar (#28).
+
+        ``expected_persona_version_id`` makes the switch a compare-and-set;
+        switching to the current version is an idempotent no-op.
+        """
+        conversation = self._require_conversation(conversation_id)
+        self._require_character(conversation["character_id"])
+        target_id = require_str(payload, "persona_version_id", max_length=128)
+        expected = payload.get("expected_persona_version_id")
+        if expected is not None:
+            expected = require_str(payload, "expected_persona_version_id", max_length=128)
+        current = conversation.get("persona_version_id")
+        try:
+            target = self.repo.get_persona_version(target_id)
+        except PersonaVersionNotFound:
+            raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+        if target["character_id"] != conversation["character_id"]:
+            raise ApiError(404, "persona_version_not_found", "persona version not found")
+        if expected is not None and str(current or "") != expected:
+            raise ApiError(
+                409, "persona_version_conflict",
+                "conversation persona changed; re-read and retry",
+            )
+        if target_id == current:
+            return {
+                "conversation": self._conversation_summary(conversation),
+                "previous_persona_version_id": current,
+                "decision_id": None,
+                "changed": False,
+            }
+        actor = str(current_principal().get("sub") or "operator")
+        tenant = current_tenant()
+        if not self.repo.compare_and_set_conversation_persona(
+            conversation_id, tenant_id=tenant, expected=current, target=target_id
+        ):
+            raise ApiError(
+                409, "persona_version_conflict",
+                "conversation persona changed; re-read and retry",
+            )
+        decision = DecisionRecord.build(
+            tenant_id=tenant, actor=actor, action="persona_upgrade",
+            subject=conversation_id,
+            inputs={"conversation_id": conversation_id,
+                    "character_id": conversation["character_id"],
+                    "from_persona_version_id": current,
+                    "to_persona_version_id": target_id},
+            policy_version=self.policy_version, model_version=self.model_version,
+            scores={}, outcome="upgraded",
+            trace_id=current_trace_id() or new_request_id(), created_at=self.now())
+        decision_id = (
+            record_decision(self.repo, decision, session_id=conversation_id)
+            or decision.decision_id
+        )
+        self._append_event(
+            "conversation.persona.upgraded",
+            {"actor": actor, "tenant_id": tenant, "decision_id": decision_id,
+             "target": conversation_id,
+             "character_id": conversation["character_id"],
+             "before": current, "after": target_id, "semver": target["semver"],
+             "spec_hash": target["spec_hash"], "rules_hash": target["rules_hash"]},
+            session_id=conversation_id,
+        )
+        updated = self._require_conversation(conversation_id)
+        return {
+            "conversation": self._conversation_summary(updated),
+            "previous_persona_version_id": current,
+            "decision_id": decision_id,
+            "changed": True,
+        }
+
+    def bulk_upgrade_character_persona(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Preview or apply a bulk persona upgrade for a character (#28).
+
+        A preview signs the affected conversation ids and their current pins;
+        apply re-checks every pin atomically and rolls the whole batch back if
+        any conversation moved. Nothing is written by a preview.
+        """
+        character = self._require_character(character_id)
+        tenant = current_tenant()
+        if payload.get("token") is None:
+            target_id = require_str(payload, "persona_version_id", max_length=128)
+            try:
+                target = self.repo.get_persona_version(target_id)
+            except PersonaVersionNotFound:
+                raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+            if target["character_id"] != character["id"]:
+                raise ApiError(404, "persona_version_not_found", "persona version not found")
+            affected = sorted(
+                (item for item in self.repo.list_conversations(character_id, tenant_id=tenant)
+                 if item.get("persona_version_id") != target_id),
+                key=lambda item: item["id"],
+            )
+            if len(affected) > PERSONA_BULK_MAX:
+                raise ApiError(
+                    422, "too_many_conversations",
+                    "bulk persona upgrade supports at most {} conversations".format(PERSONA_BULK_MAX),
+                )
+            by_current: Dict[str, int] = {}
+            for item in affected:
+                key = str(item.get("persona_version_id") or "unpinned")
+                by_current[key] = by_current.get(key, 0) + 1
+            claims = {
+                "op": "persona_bulk_upgrade",
+                "character_id": character_id,
+                "to": target_id,
+                "pins": [[item["id"], item.get("persona_version_id")] for item in affected],
+                "tid": tenant,
+                "sub": str(current_principal().get("sub") or ""),
+            }
+            token, expires_at = sign_control(
+                claims, self._bulk_secret(), ttl=BULK_CONFIRM_TTL, now=self.now()
+            )
+            return {
+                "dry_run": True,
+                "character_id": character_id,
+                "persona_version_id": target_id,
+                "semver": target["semver"],
+                "matched": len(affected),
+                "by_current_version": by_current,
+                "samples": [
+                    {"id": item["id"],
+                     "persona_version_id": item.get("persona_version_id"),
+                     "user_id": item.get("user_id")}
+                    for item in affected[:BULK_PREVIEW_SAMPLES]
+                ],
+                "token": token,
+                "expires_at": expires_at,
+            }
+        token = require_str(payload, "token", max_length=500000)
+        try:
+            claims = verify_control(token, self._bulk_secret(), now=self.now())
+        except ControlTokenExpired as error:
+            raise ApiError(410, "preview_expired", str(error))
+        except Exception as error:
+            raise ApiError(403, "invalid_token", str(error))
+        if claims.get("op") != "persona_bulk_upgrade":
+            raise ApiError(403, "invalid_token", "token was minted for another operation")
+        if claims.get("character_id") != character_id:
+            raise ApiError(403, "invalid_token", "token was minted for another character")
+        if claims.get("tid") != tenant:
+            raise ApiError(403, "invalid_token", "token was minted for another tenant")
+        if str(claims.get("sub") or "") != str(current_principal().get("sub") or ""):
+            raise ApiError(403, "invalid_token", "token was minted for another principal")
+        target_id = str(claims.get("to") or "")
+        try:
+            target = self.repo.get_persona_version(target_id)
+        except PersonaVersionNotFound:
+            raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+        if target["character_id"] != character_id:
+            raise ApiError(404, "persona_version_not_found", "persona version not found")
+        raw_pins = claims.get("pins")
+        if not isinstance(raw_pins, list) or len(raw_pins) > PERSONA_BULK_MAX:
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        expected: Dict[str, Optional[str]] = {}
+        for item in raw_pins:
+            if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            pin = item[1]
+            if pin is not None and not isinstance(pin, str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            expected[item[0]] = pin
+        if len(expected) != len(raw_pins):
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        if expected and not self.repo.bulk_upgrade_conversation_persona(
+            character_id, tenant_id=tenant, expected=expected, target=target_id
+        ):
+            stale = []
+            for conversation_id, pin in expected.items():
+                row = self.repo.get_conversation(conversation_id, tenant_id=tenant)
+                if (row is None or row.get("character_id") != character_id
+                        or row.get("persona_version_id") != pin):
+                    stale.append(conversation_id)
+            stale.sort()
+            raise ApiError(
+                409, "preview_stale",
+                "the preview is stale for: " + ", ".join(stale),
+                extra={"ids": stale},
+            )
+        result: Dict[str, Any] = {
+            "dry_run": False,
+            "character_id": character_id,
+            "persona_version_id": target_id,
+            "semver": target["semver"],
+            "spec_hash": target["spec_hash"],
+            "rules_hash": target["rules_hash"],
+            "changed": len(expected),
+            "conversation_ids": sorted(expected),
+            "decision_id": None,
+        }
+        if not expected:
+            return result
+        actor = str(current_principal().get("sub") or "operator")
+        decision = DecisionRecord.build(
+            tenant_id=tenant, actor=actor, action="persona_bulk_upgrade",
+            subject=character_id,
+            inputs={"character_id": character_id,
+                    "conversation_ids": sorted(expected),
+                    "to_persona_version_id": target_id,
+                    "from_persona_version_ids": sorted({
+                        str(pin) for pin in expected.values() if pin is not None
+                    })},
+            policy_version=self.policy_version, model_version=self.model_version,
+            scores={"conversations": len(expected)}, outcome="upgraded",
+            trace_id=current_trace_id() or new_request_id(), created_at=self.now())
+        decision_id = record_decision(self.repo, decision) or decision.decision_id
+        for conversation_id in sorted(expected):
+            self._append_event(
+                "conversation.persona.upgraded",
+                {"actor": actor, "tenant_id": tenant, "decision_id": decision_id,
+                 "target": conversation_id, "character_id": character_id,
+                 "before": expected[conversation_id], "after": target_id,
+                 "semver": target["semver"], "spec_hash": target["spec_hash"],
+                 "rules_hash": target["rules_hash"], "bulk": True},
+                session_id=conversation_id,
+            )
+        result["decision_id"] = decision_id
+        return result
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         self._require_conversation(conversation_id)
@@ -3122,6 +4451,16 @@ class App:
                 written.append(memory)
                 self._memories_changed()
 
+        def undo_written() -> None:
+            for memory in written:
+                status, meta = before[memory.id]
+                memory.status = status
+                memory.meta = dict(meta)
+                # Restore only a row that still exists: an erase that removed
+                # it after this call wrote must not get its relic re-inserted.
+                if self.repo.save_memory_if_present(memory):
+                    self._memories_changed()
+
         messages = [
             message
             for message in self.repo.list_messages(conversation_id)
@@ -3136,17 +4475,17 @@ class App:
         # worse: the erase would land after a check that already passed and
         # the rollback would report success over an erased conversation.
         if not self.repo.replace_messages(conversation_id, messages):
-            for memory in written:
-                status, meta = before[memory.id]
-                memory.status = status
-                memory.meta = dict(meta)
-                # Restore only a row that still exists: an erase that removed
-                # it after this call wrote must not get its relic re-inserted.
-                if self.repo.save_memory_if_present(memory):
-                    self._memories_changed()
+            undo_written()
             raise ApiError(404, "not_found", "conversation not found")
-        conversation["turn"] = to_turn
-        self.repo.save_conversation(conversation)
+        # Only advance the turn counter: a concurrent persona upgrade committed
+        # while this rollback was working must not be overwritten by our stale
+        # conversation snapshot. Missing/foreign rows still answer typed 404.
+        if not self.repo.save_conversation_turn(
+            conversation_id, tenant_id=current_tenant(), turn=to_turn
+        ):
+            undo_written()
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation = self._require_conversation(conversation_id)
 
         self._append_event(
             "conversation.rolled_back",
@@ -3409,8 +4748,8 @@ class App:
         """Shared chat-path prelude: validate, screen, admit, persist the turn."""
 
         conversation = self._require_conversation(conversation_id)
-        character = self._require_character(conversation["character_id"])
-        spec = PersonaSpec.from_card(character["card"])
+        character, spec, version = self._conversation_persona(conversation)
+        persona_trace = self._persona_trace_attributes(version)
         # System-only marker for this turn. It is scanned in the reply,
         # memory writes, and the stored trace; a hit is a critical event.
         canary = new_canary()
@@ -3444,6 +4783,7 @@ class App:
         # Safety support replies cost nothing, so a budget rejection must not
         # turn a self-harm message away. Everything else is gated before the
         # turn is persisted, so a 402 leaves no dangling user message.
+        relationship_trace: Dict[str, Any] = {}
         if verdict["action"] != "support":
             # Admission control runs after the safety verdict and before the
             # turn is persisted (#356): a principal that may not speak for this
@@ -3454,6 +4794,17 @@ class App:
                 conversation["user_id"], "chat", now, session_id=conversation["id"]
             )
             self._check_budget(conversation, character, now)
+            # #29: render the relationship state valid at this turn's clock
+            # into the prompt and the trace. Reading the decayed view writes
+            # nothing, so a refused or read-only turn cannot create a
+            # relationship row. A support turn is deliberately admitted
+            # without an owner check, so it must not read or attach another
+            # subject's relationship state.
+            relationship = self.repo.decayed_relationship(
+                character["id"], conversation["user_id"], now
+            )
+            spec.relationship_state = render_relationship_state(relationship)
+            relationship_trace = relationship_trace_attributes(relationship)
 
         history = self._history(conversation_id)
         # The self-harm reply outranks everything else, so that turn is not
@@ -3463,10 +4814,29 @@ class App:
             if verdict["action"] == "support"
             else self._injection_verdict(conversation, history, text)
         )
+        # Attach world facts only when this accepted turn will actually build a
+        # prompt. Refused (4xx/policy) and support/injection-refusal turns write
+        # no ``world_knowledge`` decision (#30 P27b).
+        if verdict["action"] != "support" and not (
+            injection and injection["blocked"]
+        ):
+            self._attach_world_facts(
+                spec,
+                conversation["character_id"],
+                now=now,
+                conversation_id=conversation.get("id"),
+            )
 
-        conversation["turn"] = int(conversation["turn"]) + 1
-        self.repo.save_conversation(conversation)
-        turn = int(conversation["turn"])
+        turn = int(conversation["turn"]) + 1
+        if not self.repo.save_conversation_turn(
+            conversation_id,
+            tenant_id=str(
+                conversation.get("tenant_id") or current_tenant() or "default"
+            ),
+            turn=turn,
+        ):
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation["turn"] = turn
         branch = conversation["branch_id"]
         user_id = conversation["user_id"]
 
@@ -3474,6 +4844,7 @@ class App:
             "conversation": conversation,
             "character": character,
             "spec": spec,
+            "persona_trace": persona_trace,
             "text": text,
             "verdict": verdict,
             "crisis": crisis,
@@ -3483,6 +4854,7 @@ class App:
             "user_id": user_id,
             "injection": injection,
             "canary": canary,
+            "relationship_trace": relationship_trace,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -3520,7 +4892,7 @@ class App:
 
     # --------------------------------------------------------------- provenance
     def _start_trace(self, context: Dict[str, Any]) -> Any:
-        return start_turn_trace(
+        trace = start_turn_trace(
             self.repo,
             conversation_id=context["conversation"]["id"],
             turn=context["turn"],
@@ -3532,6 +4904,9 @@ class App:
             exporter=self.trace_exporter,
             sample_rate=self.trace_sample_rate,
         )
+        trace.set(context.get("persona_trace") or {})
+        trace.set(context.get("relationship_trace") or {})
+        return trace
 
     def _count_trace_drop(self, reason: str) -> None:
         """Count a dropped trace without letting the counter break the turn."""
@@ -3652,6 +5027,39 @@ class App:
                 extra={"canon_error": str(error)},
             ) from error
 
+    @staticmethod
+    def _canon_eval_attributes(
+        rules: Any, attempt: int, outcome: str,
+        found: Sequence[Dict[str, Any]], *, streamed: bool = False,
+        evaluated: Optional[Sequence[Any]] = None,
+    ) -> Dict[str, Any]:
+        """Bounded trace fields for one canon evaluation (#25).
+
+        ``rules`` is the compiled ruleset that supplies ``rules_hash``;
+        ``evaluated`` is the subset that actually ran for this outcome and
+        defaults to the full set when omitted.
+        """
+
+        items = list(found)
+        checked = rules if evaluated is None else evaluated
+        rule_ids = [rule.rule_id for rule in checked]
+        attrs: Dict[str, Any] = {
+            "attempt": attempt, "outcome": outcome,
+            "rules": rule_ids, "rules_count": len(rule_ids),
+            "rules_truncated": len(rule_ids) > MAX_LIST_ITEMS,
+            "rules_hash": rules.rules_hash,
+            "violations": [
+                {"rule_id": item["rule_id"], "severity": item["severity"]}
+                for item in items[:MAX_LIST_ITEMS]
+            ],
+            "violations_count": len(items),
+            "hard": sum(1 for item in items if item["severity"] == "hard"),
+            "soft": sum(1 for item in items if item["severity"] == "soft"),
+        }
+        if streamed:
+            attrs["streamed"] = True
+        return attrs
+
     def _repair_canon(
         self,
         spec: PersonaSpec,
@@ -3685,22 +5093,38 @@ class App:
         screened = False
         leaked = False
         collector = current_collector()
+
+        def record_evaluation(
+            attempt: int, outcome: str, found: Sequence[Dict[str, Any]],
+            evaluated: Optional[Sequence[Any]] = None,
+        ) -> None:
+            if collector is not None:
+                attrs = self._canon_eval_attributes(
+                    rules, attempt, outcome, found, evaluated=evaluated)
+                with collector.span("canon.evaluate", attrs):
+                    pass
+
         for index in range(MAX_CANON_REPAIRS + 1):
             if canary and scan_output(candidate, [canary]):
                 leaked = True
+                # Canon was never run on a leaked candidate.
+                record_evaluation(index + 1, "canary", [], evaluated=())
                 break
             delivered, verdict = self._screen_reply(candidate)
             if verdict["action"] != "allow":
                 screened = True
+                # A policy-screened candidate never reaches canon.
+                record_evaluation(index + 1, "screened", [], evaluated=())
                 break
+            found = validate_reply(delivered, {}, rules)
             hard = [
-                item
-                for item in validate_reply(delivered, {}, rules)
-                if item["severity"] == "hard"
+                item for item in found if item["severity"] == "hard"
             ]
             if not hard:
                 repaired_to_clean = True
+                record_evaluation(index + 1, "clean", found)
                 break
+            record_evaluation(index + 1, "violation", found)
             attempts.append(
                 {
                     "attempt": index + 1,
@@ -3795,7 +5219,12 @@ class App:
                        extra={"violations": hard, "rules_hash": rules.rules_hash})
 
     def _record_stream_canon(
-        self, context: Dict[str, Any], violations: Sequence[Dict[str, Any]]
+        self,
+        context: Dict[str, Any],
+        violations: Sequence[Dict[str, Any]],
+        *,
+        trace: Optional[Any] = None,
+        evaluated: Optional[Sequence[Any]] = None,
     ) -> None:
         """Record a streamed hard violation; only rule ids are stored (#25)."""
 
@@ -3810,6 +5239,15 @@ class App:
                 "created_at": self.now(),
             }
         )
+        collector = trace if trace is not None else current_collector()
+        if collector is None:
+            return
+        rules = self._canon_rules(context["spec"])
+        attrs = self._canon_eval_attributes(
+            rules, 1, "violation", violations, streamed=True,
+            evaluated=evaluated)
+        with collector.span("canon.evaluate", attrs):
+            pass
 
     def _finalize_reply(
         self,
@@ -3999,15 +5437,16 @@ class App:
                 {"turn": context["turn"], "engine": "safety"},
                 session_id=conversation_id,
             )
+            self._record_crisis(context, context.get("crisis"))
             return {
                 "reply": reply,
                 "engine": "safety",
                 "memories_used": [],
                 "critic": None,
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": context["turn"],
                 **self._no_claims(reply),
             }
@@ -4462,6 +5901,7 @@ class App:
             {"turn": turn, "engine": "safety"},
             session_id=context["conversation"]["id"],
         )
+        self._record_crisis(context, context.get("crisis"))
         for chunk in (reply,):
             yield {"event": "chunk", "text": chunk}
         yield {
@@ -4472,9 +5912,9 @@ class App:
                 "critic": None,
                 "memories_used": [],
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": turn,
                 **self._no_claims(reply),
             },
@@ -4586,6 +6026,7 @@ class App:
             rules = compile_canon(context["spec"])
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
+            canon_evaluated: Optional[Sequence[Any]] = None
             try:
                 stream = streamer(
                     context["spec"],
@@ -4606,6 +6047,7 @@ class App:
                     violation = guard.feed(delta)
                     if violation is not None:
                         canon_blocked = [violation]
+                        canon_evaluated = guard.prefix_rules
                         break
                     if not canary:
                         yield {"event": "chunk", "text": delta}
@@ -4631,6 +6073,7 @@ class App:
                     violation = guard.finish()
                     if violation is not None:
                         canon_blocked = [violation]
+                        canon_evaluated = guard.rules
                 if canon_blocked is None and not leaked and rules:
                     # Whole-reply rules (must_mention, timeline, ...) can only
                     # be decided once the reply is complete. Like the
@@ -4645,6 +6088,8 @@ class App:
                             for item in validate_reply(screened, {}, rules)
                             if item["severity"] == "hard"
                         ] or None
+                        if canon_blocked is not None:
+                            canon_evaluated = rules
                 if canon_blocked is not None:
                     # Same terminal shape as the rest of the streaming paths
                     # (#774): the text is already on the wire, so the answer is
@@ -4682,7 +6127,8 @@ class App:
                     # The partial text is already on the wire; the turn is
                     # rejected and no assistant message is stored, exactly as
                     # the non-streaming hard gate would do.
-                    self._record_stream_canon(context, canon_blocked)
+                    self._record_stream_canon(
+                        context, canon_blocked, evaluated=canon_evaluated)
                     return
                 reply = "".join(parts)
                 if not reply.strip():
@@ -5261,7 +6707,7 @@ class App:
             else []
         )
         if hard:
-            self._record_stream_canon(context, hard)
+            self._record_stream_canon(context, hard, trace=trace)
             trace.status = "error"
             self._finish_trace(trace)
             raise openai_compat.compat_error(
@@ -5366,13 +6812,22 @@ class App:
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
         conversation = self._require_conversation(conversation_id)
-        character = self._require_character(conversation["character_id"])
-        spec = PersonaSpec.from_card(character["card"])
+        # Regenerating mints a turn and calls the model on the conversation's
+        # behalf, so the caller must first be admitted to its subject. This is
+        # before the persona/relationship reads and before any trace is started.
+        self._admission_subject(conversation["user_id"])
+        character, spec, version = self._conversation_persona(conversation)
+        persona_trace = self._persona_trace_attributes(version)
         # Regenerate takes its own turn, so it mints the same system-only
         # marker the chat prelude does: the prompt carries it, the reply and
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        relationship = self.repo.decayed_relationship(
+            character["id"], conversation["user_id"], self.now()
+        )
+        spec.relationship_state = render_relationship_state(relationship)
+        relationship_trace = relationship_trace_attributes(relationship)
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -5406,6 +6861,12 @@ class App:
             self.now(),
             turn_id=str(turn),
         )
+        self._attach_world_facts(
+            spec,
+            conversation["character_id"],
+            now=self.now(),
+            conversation_id=conversation_id,
+        )
         trace = start_turn_trace(
             self.repo,
             conversation_id=conversation_id,
@@ -5426,8 +6887,10 @@ class App:
                 "turn": turn,
                 "engine": self._engine_name(),
                 "regenerated": True,
+                **persona_trace,
             }
         )
+        trace.set(relationship_trace)
         with capture_trace(trace):
             try:
                 candidates: List[Dict[str, Any]] = []
@@ -8103,11 +9566,128 @@ class App:
         self.repo.save_relationship(relationship)
         return relationship
 
-    def get_relationship(
-        self, character_id: str, user_id: str = "keeper"
+    def reset_relationship(
+        self, character_id: str, user_id: str = "keeper", *,
+        confirm: Any = "", reason: Any = "", actor: Any = "operator",
+        now: Optional[float] = None,
     ) -> Dict[str, Any]:
+        """Reset a relationship to neutral after explicit confirmation (#29)."""
+
+        from . import relationship_reset
+
+        character = self._require_character(character_id)
+        try:
+            return relationship_reset.reset_relationship(
+                self.repo, character_id, user_id, confirm=confirm,
+                reason=reason, actor=actor,
+                tenant_id=str(character.get("tenant_id") or current_tenant()),
+                policy_version=self.policy_version,
+                model_version=self.model_version,
+                now=self.now() if now is None else now,
+                trace_id=current_trace_id() or new_request_id())
+        except relationship_reset.RelationshipResetError as error:
+            raise ApiError(error.status, error.code, str(error)) from error
+
+    def get_world_facts(self, world_id: str) -> Dict[str, Any]:
+        """One world's facts for the caller's tenant (#30 P27d).
+
+        The payload carries ``private`` and ``secret`` fact text, so this is an
+        operator read and not a chat read: a session needs the ``admin`` role
+        and a key needs the ``world:read`` scope (or ``admin``). ``get_world``
+        is tenant-filtered and ``list_world_facts`` joins on the tenant, so a
+        world in another tenant is a 404 rather than an empty list: an id
+        cannot probe across tenants.
+        """
+
+        require_scope("world:read")
+        if current_principal().get("mode") != "api_key":
+            require_role("admin")
+        tenant_id = current_tenant()
+        world = self.repo.get_world(world_id, tenant_id=tenant_id)
+        if world is None:
+            raise ApiError(404, "world_not_found", "world not found")
+        return {
+            "world": {
+                "id": world["id"],
+                "name": world["name"],
+                "tenant_id": world.get("tenant_id") or tenant_id,
+            },
+            "facts": [
+                {
+                    "id": row["id"],
+                    "fact": row["fact"],
+                    "visibility": row["visibility"],
+                    "valid_from": row.get("valid_from"),
+                    "valid_to": row.get("valid_to"),
+                }
+                for row in self.repo.list_world_facts(world_id, tenant_id=tenant_id)
+            ],
+        }
+
+    def get_relationship(
+        self,
+        character_id: str,
+        user_id: str = "keeper",
+        *,
+        limit: int = DEFAULT_EVENT_LIMIT,
+    ) -> Dict[str, Any]:
+        """Return stored state, decayed dimensions, and recent events (#29)."""
+
         self._require_character(character_id)
-        return self._relationship(character_id, user_id)
+        return relationship_view(
+            self.repo,
+            character_id,
+            user_id,
+            now=self.now(),
+            limit=limit,
+        )
+
+    def apply_relationship_event(
+        self,
+        character_id: str,
+        user_id: str,
+        event_type: str,
+        source_turn: int,
+        *,
+        conversation_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Apply one deterministic relationship transition and audit it (#29)."""
+        self._require_character(character_id)
+        if (isinstance(source_turn, bool) or not isinstance(source_turn, int)
+                or source_turn < 0):
+            raise ApiError(400, "bad_request", "source_turn must be a non-negative integer")
+        if conversation_id is not None:
+            conversation = self._require_conversation(conversation_id)
+            if (conversation["character_id"] != character_id
+                    or conversation.get("user_id") != user_id):
+                raise ApiError(400, "bad_request", "conversation does not belong to this relationship")
+        stamp = self.now() if now is None else float(now)
+        try:
+            transition, state = self.repo.apply_transition(
+                character_id, user_id, event_type, source_turn,
+                conversation_id=conversation_id, now=stamp,
+            )
+        except ValueError as error:
+            raise ApiError(400, "bad_request", str(error))
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(), actor="system",
+            action="relationship_transition", subject=character_id,
+            inputs={"character_id": character_id, "user_id": user_id,
+                    "type": event_type, "source_turn": source_turn,
+                    "conversation_id": conversation_id},
+            policy_version=RELATIONSHIP_POLICY_VERSION,
+            model_version=self.model_version,
+            scores=transition.decision_scores(), outcome=transition.reason,
+            trace_id=current_trace_id() or new_request_id(), created_at=stamp,
+        )
+        decision_id = record_decision(self.repo, decision, session_id=conversation_id)
+        return {
+            "applied": transition.applied, "reason": transition.reason,
+            "type": event_type, "delta": transition.delta,
+            "multiplier": transition.multiplier, "state": state,
+            "decision_id": decision_id or decision.decision_id,
+        }
 
     # -------------------------------------------------------------- proactivity
     def decide_proactive(
@@ -8214,6 +9794,28 @@ class App:
 
         character_id = payload.get("character_id")
         user_id = payload.get("user_id")
+        if character_id and current_principal():
+            self._require_character(str(character_id))
+        relationship = None
+        if (isinstance(character_id, str) and character_id
+                and isinstance(user_id, str) and user_id):
+            # The relationship read is user-scoped: naming another subject is
+            # a read admission decision, not a free lookup (#803 review B1).
+            if current_principal():
+                self._admission_subject(user_id)
+            decayed = self.repo.decayed_relationship(character_id, user_id, now)
+            relationship = {
+                "trust": round(float(decayed["trust"]), 6),
+                "tension": round(float(decayed["tension"]), 6),
+            }
+            for candidate in candidates:
+                candidate.trust = relationship["trust"]
+                candidate.tension = relationship["tension"]
+        threshold = relationship_threshold(
+            threshold,
+            trust=relationship["trust"] if relationship else 0.0,
+            tension=relationship["tension"] if relationship else 0.0,
+        )
 
         # The base policy already drops opt-outs, mute/snooze, quiet hours and
         # an explicit sent_today. Restraint is the second gate: it reads the
@@ -8309,7 +9911,11 @@ class App:
         result = {
             "selected": [asdict(candidate) for candidate in selected],
             "utilities": [
-                {"kind": candidate.kind, "utility": candidate_utility(candidate)}
+                {
+                    "kind": candidate.kind,
+                    "utility": candidate_utility(candidate),
+                    "relationship": relationship_utility(candidate),
+                }
                 for candidate in candidates
             ],
             "restraint": outcomes,
@@ -8339,11 +9945,13 @@ class App:
                     "min_gap": min_gap,
                     "opt_in": bool(state.get("opt_in", True)),
                     "quiet": [quiet_hours[0], quiet_hours[1]],
+                    "relationship_trust": relationship["trust"] if relationship else 0.0,
+                    "relationship_tension": relationship["tension"] if relationship else 0.0,
                 }
             )
-
-        if character_id and current_principal():
-            self._require_character(str(character_id))
+        result["threshold"] = threshold
+        if relationship is not None:
+            result["relationship"] = relationship
 
         # P34a: a selected send is composed from one relic the caller already
         # has, and the plan is recorded with the decision so the row explains
@@ -8705,6 +10313,322 @@ class App:
     ) -> List[Dict[str, Any]]:
         return self.repo.list_events(session_id, limit, event_type=event_type)
 
+    # ------------------------------------------------------------------ media
+    def media_policy(self) -> MediaPolicy:
+        if self._media_policy is None:
+            self._media_policy = MediaPolicy.from_env()
+        return self._media_policy
+
+    @staticmethod
+    def _media_refused(error: MediaRefused) -> ApiError:
+        status = {
+            "unsupported_mime": 415,
+            "empty_asset": 422,
+            "too_large": 413,
+            "invalid_policy": 500,
+        }.get(error.code, 422)
+        return ApiError(status, error.code, str(error))
+
+    @staticmethod
+    def _decode_media(body: Mapping[str, Any]) -> bytes:
+        encoded = body.get("content_base64")
+        if not isinstance(encoded, str):
+            raise BadRequest("content_base64 is required")
+        try:
+            return base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            raise BadRequest("content_base64 is not valid base64")
+
+    @staticmethod
+    def _deduplicated_media(
+        asset: Mapping[str, Any], digest: str
+    ) -> Dict[str, Any]:
+        """The answer for bytes the tenant already stored.
+
+        Both the pre-check and the adapter's digest conflict answer with this
+        shape, so a client that retried during the concurrent window sees the
+        same body as one that arrived a moment later.
+        """
+
+        return {
+            "asset_id": asset["id"],
+            "state": asset["state"],
+            "sha256": digest,
+            "mime": asset["mime"],
+            "size": asset["size"],
+            "deduplicated": True,
+        }
+
+    def upload_media(self, body: Mapping[str, Any]) -> Dict[str, Any]:
+        """Store bytes in quarantine and queue a scan; never serve them yet."""
+
+        require_scope("media:write")
+        if self.at_rest_mode == AT_REST_SEAL:
+            # ``media_assets.content`` has no seam wrapper, so a sealed
+            # deployment would persist the upload in clear while
+            # ``crypto check`` reported every payload surface sealed. Refusing
+            # is the honest answer until that column is sealed.
+            raise ApiError(
+                503,
+                "media_sealing_unavailable",
+                "media uploads are refused while LARES_AT_REST=seal: "
+                "media_assets.content is not sealed yet",
+            )
+        tenant = current_tenant()
+        user_id = str(current_principal().get("sub") or "")
+        data = self._decode_media(body)
+        policy = self.media_policy()
+        try:
+            mime = policy.check_upload(str(body.get("mime") or ""), len(data))
+        except MediaRefused as error:
+            raise self._media_refused(error)
+        digest = content_digest(data)
+        existing = self.repo.find_media_asset(tenant, digest)
+        if existing is not None:
+            return self._deduplicated_media(existing, digest)
+        now = self.now()
+        asset_id = "asset_" + uuid.uuid4().hex
+        asset = {
+            "id": asset_id,
+            "tenant_id": tenant,
+            "user_id": user_id,
+            "sha256": digest,
+            "mime": mime,
+            "size": len(data),
+            "state": QUARANTINED,
+            "scan_labels": [],
+            "decision": UNKNOWN,
+            "decision_reason": "scan pending",
+            "content": data,
+            "created_at": now,
+            "decided_at": None,
+            "retention_until": retention_deadline(now, policy),
+        }
+        try:
+            self.repo.save_media_asset(asset)
+        except ValueError:
+            # Two uploads of the same bytes can both miss the read above. The
+            # adapter's per-tenant digest uniqueness is the real gate, so the
+            # loser answers the row the winner stored instead of a 500.
+            existing = self.repo.find_media_asset(tenant, digest)
+            if existing is None:
+                raise ApiError(
+                    409,
+                    "media_conflict",
+                    "an asset with this digest was created and removed "
+                    "while the upload was being stored",
+                )
+            return self._deduplicated_media(existing, digest)
+        job = self.repo.enqueue_job(
+            {
+                "type": "media_scan",
+                "tenant_id": tenant,
+                "payload": {"asset_id": asset_id},
+            }
+        )
+        self._append_event(
+            "media.uploaded",
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant,
+                "sha256": digest,
+                "mime": mime,
+                "size": len(data),
+                "decision_id": job["id"],
+            },
+        )
+        return {
+            "asset_id": asset_id,
+            "state": QUARANTINED,
+            "sha256": digest,
+            "mime": mime,
+            "size": len(data),
+            "job_id": job["id"],
+            "deduplicated": False,
+        }
+
+    def get_media(self, asset_id: str) -> Dict[str, Any]:
+        """Return bytes only for an approved asset; quarantine is a 409."""
+
+        require_scope("media:read")
+        asset = self.repo.get_media_asset(asset_id, current_tenant())
+        if asset is None:
+            raise NotFound("media asset not found")
+        if not can_serve(asset["state"]):
+            raise ApiError(
+                409,
+                "media_not_ready",
+                "asset is %s; bytes are served only after approval" % asset["state"],
+                extra={"state": asset["state"]},
+            )
+        return {
+            "asset_id": asset["id"],
+            "state": asset["state"],
+            "mime": asset["mime"],
+            "size": asset["size"],
+            "sha256": asset["sha256"],
+            "created_at": asset["created_at"],
+            "decided_at": asset["decided_at"],
+            "content_base64": base64.b64encode(asset["content"]).decode("ascii"),
+        }
+
+    def scan_media_asset(self, asset_id: str, tenant_id: str) -> Dict[str, Any]:
+        """Run the scanner port once and persist its verdict."""
+
+        asset = self.repo.get_media_asset(asset_id, tenant_id)
+        if asset is None:
+            return {"asset_id": asset_id, "skipped": "asset not found"}
+        outcome = scan_asset(self.media_scanner, asset["content"], asset["mime"])
+        state = state_after_scan(outcome)
+        decision_id = "scan_" + uuid.uuid4().hex
+        updated = self.repo.transition_media_asset(
+            asset_id,
+            tenant_id,
+            (QUARANTINED,),
+            {
+                "state": state,
+                "scan_labels": list(outcome.labels),
+                "decision": outcome.decision,
+                "decision_reason": outcome.reason,
+                "decided_at": self.now(),
+            },
+        )
+        if updated is None:
+            # A reviewer (or an earlier scan attempt) already moved the asset.
+            # Overwriting it would erase a human decision with a late verdict.
+            return {"asset_id": asset_id, "skipped": "state changed during scan"}
+        self._append_event(
+            "media.scanned",
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant_id,
+                "state": state,
+                "decision": outcome.decision,
+                "decision_id": decision_id,
+                "labels": list(outcome.labels),
+                "scores": dict(outcome.scores),
+                "sha256": asset["sha256"],
+            },
+        )
+        return {"asset_id": asset_id, "state": state, "decision_id": decision_id}
+
+    def list_media_reviews(self, query: Mapping[str, Any]) -> Dict[str, Any]:
+        require_scope("media:review")
+        self._require_reviewer()
+        queue = str((query.get("queue") or ["media"])[0])
+        if queue not in REVIEW_QUEUES:
+            raise BadRequest("unknown review queue %r" % queue)
+        try:
+            limit = min(100, max(1, int((query.get("limit") or ["50"])[0])))
+        except (TypeError, ValueError):
+            raise BadRequest("limit must be an integer")
+        wanted = str((query.get("state") or [QUARANTINED])[0])
+        if wanted not in (QUARANTINED, REJECTED):
+            raise BadRequest("the queue lists quarantined or rejected assets")
+        assets = self.repo.list_media_assets(current_tenant(), wanted)[:limit]
+        return {
+            "queue": queue,
+            "state": wanted,
+            "assets": [
+                {
+                    "asset_id": row["id"],
+                    "sha256": row["sha256"],
+                    "mime": row["mime"],
+                    "size": row["size"],
+                    "state": row["state"],
+                    "scan_labels": row["scan_labels"],
+                    "decision_reason": row["decision_reason"],
+                    "created_at": row["created_at"],
+                }
+                for row in assets
+            ],
+        }
+
+    def review_media(self, asset_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
+        require_scope("media:review")
+        self._require_reviewer()
+        tenant = current_tenant()
+        asset = self.repo.get_media_asset(asset_id, tenant)
+        if asset is None:
+            raise NotFound("media asset not found")
+        note = str(body.get("note") or "")[:2000]
+        try:
+            state = state_after_review(asset["state"], str(body.get("decision") or ""))
+        except MediaRefused as error:
+            if error.code == "invalid_state":
+                raise Conflict(str(error))
+            raise BadRequest(str(error))
+        decision_id = "dec_" + uuid.uuid4().hex
+        review_id = "review_" + uuid.uuid4().hex
+        now = self.now()
+        # The read above chose the transition; the store performs it. Of two
+        # reviewers who both read a quarantined asset only one moves it, and
+        # the loser gets ``None`` -- and therefore no review row -- instead of
+        # overwriting the winner's decision with a second, contradictory line.
+        claimed = self.repo.claim_media_asset(
+            asset_id,
+            tenant,
+            # Pin the transition to the state this request actually read. A
+            # union of the reviewable states would let a rejection (which can
+            # leave the asset rejected) satisfy the claim for a second reviewer
+            # who read ``quarantined``, and their approval would land on top.
+            from_states=(str(asset["state"]),),
+            to_state=state,
+            decision=state,
+            decision_reason=note or "reviewed",
+            decided_at=now,
+        )
+        if claimed is None:
+            current = self.repo.get_media_asset(asset_id, tenant)
+            if current is None:
+                raise NotFound("media asset not found")
+            raise Conflict(
+                "asset in state %r cannot be reviewed" % current["state"]
+            )
+        asset = claimed
+        self.repo.save_media_review(
+            {
+                "id": review_id,
+                "tenant_id": tenant,
+                "asset_id": asset_id,
+                "queue": "media",
+                "state": state,
+                "reviewer": str(current_principal().get("sub") or ""),
+                "decision": state,
+                "note": note,
+                "decision_id": decision_id,
+                "created_at": now,
+                "decided_at": now,
+            }
+        )
+        self._append_event(
+            "media.reviewed",
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant,
+                "decision": state,
+                "state": state,
+                "reviewer": str(current_principal().get("sub") or ""),
+                "note": note,
+                "decision_id": decision_id,
+                "review_id": review_id,
+                "sha256": asset["sha256"],
+            },
+        )
+        return {
+            "asset_id": asset_id,
+            "state": state,
+            "decision": state,
+            "decision_id": decision_id,
+            "review_id": review_id,
+        }
+
+    @staticmethod
+    def _require_reviewer() -> None:
+        roles = current_roles()
+        if "reviewer" not in roles and "admin" not in roles:
+            raise Forbidden("role 'reviewer' is required")
+
     def _append_event(
         self,
         event_type: str,
@@ -8923,6 +10847,7 @@ class App:
                       "detail": "not evaluated: repository check failed"}
             ),
             "mode": self._readiness_mode(),
+            "model": self._readiness_model(),
         }
         states = {check["status"] for check in checks.values()}
         if "not_ready" in states:
@@ -8938,6 +10863,24 @@ class App:
             "checks": checks,
             "stats": stats,
         }
+
+    def _readiness_model(self) -> Dict[str, Any]:
+        """A required provider that resolved to the demo is not ready.
+
+        ``build_gateway`` refuses this combination at startup, but an app can
+        also be constructed directly (an embedder, a test, an older wiring).
+        The row makes the demo visible instead of letting a health check call it
+        healthy.
+        """
+
+        engine = self._engine_name()
+        if self.model_required and _gateway_is_deterministic(self.gateway):
+            return {
+                "status": "not_ready",
+                "engine": engine,
+                "detail": "no model provider is configured",
+            }
+        return {"status": "ok", "engine": engine}
 
     @staticmethod
     def _readiness_keyring(stats: Mapping[str, Any]) -> Dict[str, Any]:
@@ -9769,6 +11712,29 @@ class App:
             if method == "POST" and parts == ["v1", "auth", "session"]:
                 return 201, self.create_session(body)
 
+            if (
+                method == "GET"
+                and parts == ["v1", "media", "reviews"]
+            ):
+                return 200, self.list_media_reviews(query)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "media", "reviews"]
+            ):
+                return 200, self.review_media(parts[3], body)
+
+            if method == "POST" and parts == ["v1", "media"]:
+                return 202, self.upload_media(body)
+
+            if (
+                method == "GET"
+                and len(parts) == 3
+                and parts[:2] == ["v1", "media"]
+            ):
+                return 200, self.get_media(parts[2])
+
             if method == "GET" and parts == ["v1", "auth", "me"]:
                 return 200, dict(current_principal())
 
@@ -9861,6 +11827,25 @@ class App:
             if method == "POST" and parts == ["v1", "retrieve"]:
                 return 200, self.retrieve(body)
 
+            if method == "POST" and parts == ["v1", "tools", "memory", "search"]:
+                return 200, self.memory_tool_search(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "write"]:
+                return 200, self.memory_tool_write(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "correct"]:
+                return 200, self.memory_tool_correct(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "forget"]:
+                return 200, self.memory_tool_forget(body)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "tools", "approvals"]
+            ):
+                return 200, self.resolve_tool_approval(parts[3], body)
+
             if method == "POST" and parts == ["v1", "safety", "screen"]:
                 return 200, self.screen_text(body)
 
@@ -9883,6 +11868,14 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
                 return 200, self.get_character(parts[2])
+
+            if (
+                method == "POST"
+                and len(parts) == 5
+                and parts[:2] == ["v1", "characters"]
+                and parts[3:] == ["persona", "upgrade"]
+            ):
+                return 200, self.bulk_upgrade_character_persona(parts[2], body)
 
             if (
                 method == "POST"
@@ -9933,6 +11926,14 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "conversations"]:
                 return 200, self.get_conversation(parts[2])
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "persona"
+            ):
+                return 200, self.upgrade_conversation_persona(parts[2], body)
 
             if (
                 method == "GET"
@@ -10083,9 +12084,23 @@ class App:
                     recurring_interval=interval,
                 )
 
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "worlds"]
+                and parts[3] == "facts"
+            ):
+                return 200, self.get_world_facts(parts[2])
+
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "relationships"]:
                 user_id = query.get("user_id", ["keeper"])[0]
-                return 200, self.get_relationship(parts[2], user_id)
+                try:
+                    limit = check_event_limit(
+                        self._query_int(query, "limit", DEFAULT_EVENT_LIMIT)
+                    )
+                except RelationshipQueryError as error:
+                    raise ApiError(400, "bad_request", str(error))
+                return 200, self.get_relationship(parts[2], user_id, limit=limit)
 
             if method == "POST" and parts == ["v1", "proactive", "decide"]:
                 return 200, self.decide_proactive(body)

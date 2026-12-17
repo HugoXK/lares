@@ -1097,7 +1097,136 @@ MIGRATION_V36_VOICE_EXEMPLARS = (
     ";\n".join(_V36_VOICE_EXEMPLAR_STATEMENTS) + ";"
 )
 POSTGRES_V36_VOICE_EXEMPLARS = _V36_VOICE_EXEMPLAR_STATEMENTS
+# #46 (P43): media is unsafe until a scan approves it. The asset row keeps the
+# bytes and the scan evidence in one place so a review, an erase or a retention
+# sweep is one statement. ``sha256`` is unique per tenant, not globally: a
+# dedupe hit must never hand tenant B the id of tenant A's upload. ``user_id``
+# is the DSAR key; ``tenant_id`` is the access-control key, so neither can be
+# derived from the other. ``content`` is BLOB (SQLite) / BYTEA (Postgres).
+# Main took v26..v36 while this branch waited, so the store lands as v37.
+MIGRATION_V37_MEDIA = """
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    scan_labels TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL DEFAULT '',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    content BLOB NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL,
+    retention_until REAL NOT NULL,
+    UNIQUE (tenant_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state
+    ON media_assets(tenant_id, state);
+CREATE INDEX IF NOT EXISTS idx_media_assets_retention
+    ON media_assets(tenant_id, retention_until);
+"""
+POSTGRES_V37_MEDIA = (
+    "CREATE TABLE IF NOT EXISTS media_assets ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, "
+    "user_id TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime TEXT NOT NULL, "
+    "size BIGINT NOT NULL, state TEXT NOT NULL, "
+    "scan_labels TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '', "
+    "decision_reason TEXT NOT NULL DEFAULT '', content BYTEA NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, decided_at DOUBLE PRECISION, "
+    "retention_until DOUBLE PRECISION NOT NULL, UNIQUE (tenant_id, sha256))",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state "
+    "ON media_assets(tenant_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
+    "ON media_assets(tenant_id, retention_until)",
+)
+# #46 (P43): the review chain. The evidence is append-only: a row is written
+# once with who decided what, on which asset, and when it was opened, and a
+# later save resolves the same row in place (state, decision, note, decided_at)
+# on one column whitelist shared by every adapter. The asset row keeps the
+# current state, and this table keeps the path, so ``lares audit media --asset``
+# can reconstruct it without rewriting who reviewed what. ``decision_id`` is the audit handle; ``tenant_id`` keeps a queue
+# query inside one tenant even when two tenants store the same digest.
+MIGRATION_V38_MEDIA_REVIEWS = """
+CREATE TABLE IF NOT EXISTS media_reviews (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    queue TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_queue
+    ON media_reviews(tenant_id, queue, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_asset
+    ON media_reviews(tenant_id, asset_id, created_at);
+"""
+POSTGRES_V38_MEDIA_REVIEWS = (
+    "CREATE TABLE IF NOT EXISTS media_reviews ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, asset_id TEXT NOT NULL, "
+    "queue TEXT NOT NULL, state TEXT NOT NULL, reviewer TEXT NOT NULL, "
+    "decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', "
+    "decision_id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "decided_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_queue "
+    "ON media_reviews(tenant_id, queue, state, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_asset "
+    "ON media_reviews(tenant_id, asset_id, created_at)",
+)
 
+# P25g (#28): immutable experiment definitions (unique by character and name)
+# plus one exposure per (experiment, conversation), so replay is idempotent.
+MIGRATION_V39_PERSONA_EXPERIMENTS = """
+CREATE TABLE IF NOT EXISTS persona_experiments (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition_hash TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    UNIQUE(character_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_experiments_character
+    ON persona_experiments(character_id, created_at);
+CREATE TABLE IF NOT EXISTS persona_exposures (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    arm TEXT NOT NULL,
+    persona_version_id TEXT NOT NULL,
+    algorithm TEXT NOT NULL,
+    experiment_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(experiment_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation
+    ON persona_exposures(conversation_id, created_at);
+"""
+_V39_PERSONA_EXPERIMENTS_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS persona_experiments ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, name TEXT NOT NULL, "
+    "definition_hash TEXT NOT NULL, definition_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, "
+    "UNIQUE(character_id, name))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS persona_exposures ("
+    "id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, "
+    "conversation_id TEXT NOT NULL, arm TEXT NOT NULL, "
+    "persona_version_id TEXT NOT NULL, algorithm TEXT NOT NULL, "
+    "experiment_hash TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "UNIQUE(experiment_id, conversation_id))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+)
+POSTGRES_V39_PERSONA_EXPERIMENTS = _V39_PERSONA_EXPERIMENTS_STATEMENTS
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -2038,6 +2167,18 @@ def _voice_exemplars_exist(conn: Any) -> None:
         raise RuntimeError("v26 did not build voice_exemplars")
 
 
+def _persona_experiments_exist(conn: Any) -> None:
+    """v39 post-check: the experiment catalog and exposure ledger exist."""
+
+    missing = [
+        name
+        for name in ("persona_experiments", "persona_exposures")
+        if not _table_exists(conn, name)
+    ]
+    if missing:
+        raise RuntimeError(f"v39 post-check: missing table(s) {missing}")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -2055,7 +2196,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 39
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2280,6 +2421,25 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V36_VOICE_EXEMPLARS,),
         POSTGRES_V36_VOICE_EXEMPLARS,
         check_fn=_voice_exemplars_exist,
+    ),
+    Migration(
+        37,
+        "media quarantine store",
+        (MIGRATION_V37_MEDIA,),
+        POSTGRES_V37_MEDIA,
+    ),
+    Migration(
+        38,
+        "media review chain",
+        (MIGRATION_V38_MEDIA_REVIEWS,),
+        POSTGRES_V38_MEDIA_REVIEWS,
+    ),
+    Migration(
+        39,
+        "persona experiments and exposure ledger",
+        (MIGRATION_V39_PERSONA_EXPERIMENTS,),
+        POSTGRES_V39_PERSONA_EXPERIMENTS,
+        check_fn=_persona_experiments_exist,
     ),
 )
 

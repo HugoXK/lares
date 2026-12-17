@@ -52,6 +52,12 @@ _PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:\+?\d[\d ()-]{8,}\d)(?![A-Za-z0-9_])"
 )
 _EXTRA_REDACTIONS: Tuple["re.Pattern[str]", ...] = ()
+# A digest is an integrity handle, not prose. Lowercase hex cannot spell a
+# phone number, an address or a name, but the CN mobile rule reads eleven
+# digits inside one as a number and splices a token into the hash, so a stored
+# digest stops being the digest of anything (#790). Values of this exact shape
+# are stored verbatim.
+_HEX_DIGEST_RE = re.compile(r"[0-9a-f]{32,128}")
 
 
 def configure_redaction(patterns: Sequence[str] = ()) -> None:
@@ -191,7 +197,14 @@ def capture_trace(collector: Optional["TraceCollector"]) -> Iterator[Optional["T
 def redact_text(value: str) -> str:
     """Default PII redaction for anything that enters a span."""
 
-    text = str(value)
+    # Canaries run before PII rules: random hex can contain a digit run the CN
+    # phone rule matches, and splicing it breaks the ``CANARY-`` match so most
+    # of the marker would survive into a trace preview.
+    text = redact_canaries(str(value))
+    if _HEX_DIGEST_RE.fullmatch(text):
+        # #790: a digest that reaches a span must keep its bytes, or the hash
+        # check in ``lares audit`` reports a correct turn as tampered with.
+        return text
     text = _BEARER_RE.sub("Bearer [redacted]", text)
     text = _API_KEY_RE.sub("[redacted-key]", text)
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
@@ -260,7 +273,7 @@ def _safe_redact(value: str) -> str:
     """
 
     try:
-        return redact_canaries(redact_text(value))
+        return redact_text(value)
     except Exception:
         return "[redaction-failed]"
 

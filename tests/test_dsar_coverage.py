@@ -520,6 +520,40 @@ def _seed(repo, tag: str):
             "expires_at": 10.0,
         }
     )
+    # #46: the asset row is the bytes; erasing the uploader must remove it.
+    repo.save_media_asset(
+        {
+            "id": "media-" + tag,
+            "tenant_id": "default",
+            "user_id": user,
+            "sha256": (tag + "0" * 64)[:64],
+            "mime": "image/jpeg",
+            "size": 10,
+            "state": "quarantined",
+            "scan_labels": ["unknown"],
+            "decision": "unknown",
+            "decision_reason": "coverage",
+            "content": b"subject-media",
+            "created_at": 1.0,
+            "decided_at": None,
+            "retention_until": 2.0,
+        }
+    )
+    repo.save_media_review(
+        {
+            "id": "review-" + tag,
+            "tenant_id": "default",
+            "asset_id": "media-" + tag,
+            "queue": "media",
+            "state": "approved",
+            "reviewer": "moderator",
+            "decision": "approved",
+            "note": "coverage",
+            "decision_id": "decision-" + tag,
+            "created_at": 1.0,
+            "decided_at": 1.0,
+        }
+    )
     return user, character, conversation, memory
 
 
@@ -575,6 +609,8 @@ def _assert_erased(test, repo, ids) -> None:
         [item for item in repo.list_proactive(character) if item.get("user_id") == user],
         [],
     )
+    test.assertIsNone(repo.get_media_asset("media-" + user[2:]))
+    test.assertIsNone(repo.get_media_review("review-" + user[2:]))
     test.assertIsNone(repo.get_idempotency("idem-" + user[2:]))
     test.assertEqual(
         [item for item in repo.list_outbox_events(limit=100)

@@ -9,7 +9,11 @@ prompt (a safety reply) writes nothing.
 import json
 import unittest
 
-from lares.llm import DeterministicGateway, OpenAICompatibleGateway
+from lares.llm import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    DeterministicGateway,
+    OpenAICompatibleGateway,
+)
 from lares.repository import InMemoryRepository
 from lares.tracing import capture_trace, record_prompt, start_turn_trace
 from lares.usage import publish_leaf_usage
@@ -127,7 +131,16 @@ class ReplayCaptureTests(unittest.TestCase):
         self.assertEqual(trace.replay_prompt, messages)
         self.assertEqual(
             trace.replay_params,
-            {"temperature": 0.2, "max_tokens": 64, "model": "m1"},
+            {
+                "temperature": 0.2,
+                "max_tokens": 64,
+                "model": "m1",
+                # The record explains its own assembly: without these a
+                # verifier would fill in today's configuration and call an
+                # operator's config change drift (#700 CR).
+                "budget_tokens": None,
+                "max_history_chars": DEFAULT_MAX_HISTORY_CHARS,
+            },
         )
 
     def test_usage_accumulates_across_the_turns_leaf_calls(self):

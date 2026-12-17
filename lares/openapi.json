@@ -43,7 +43,13 @@
       "name": "moderation"
     },
     {
+      "name": "media"
+    },
+    {
       "name": "admin"
+    },
+    {
+      "name": "worlds"
     }
   ],
   "security": [
@@ -79,6 +85,36 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/tools/memory/search": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Search relics as an agent tool",
+        "description": "The same ranked read as POST /v1/retrieve, wrapped in the P52 tool envelope (tool, call_id, decision, memory_id, provenance, reason). Read-only: decision is always not_written and the call is audited by argument hash, never by query text.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrieveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result with ranked relics"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -320,6 +356,176 @@
         "responses": {
           "200": {
             "description": "Counts per repository section"
+          }
+        }
+      }
+    },
+    "/v1/media": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Upload media into quarantine",
+        "description": "Stores the asset as quarantined and enqueues a media_scan job; bytes are not served until a scan and, if needed, a reviewer approve them.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "content_base64",
+                  "mime"
+                ],
+                "properties": {
+                  "content_base64": {
+                    "type": "string",
+                    "format": "byte"
+                  },
+                  "mime": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted; the asset is quarantined"
+          },
+          "400": {
+            "description": "Missing or malformed base64"
+          },
+          "413": {
+            "description": "Asset exceeds the media policy size"
+          },
+          "415": {
+            "description": "MIME type is not accepted"
+          },
+          "422": {
+            "description": "Empty asset"
+          }
+        }
+      }
+    },
+    "/v1/media/{assetId}": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Fetch approved media bytes",
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Approved asset with content_base64"
+          },
+          "404": {
+            "description": "Unknown asset in this tenant"
+          },
+          "409": {
+            "description": "Asset is quarantined or rejected"
+          }
+        }
+      }
+    },
+    "/v1/media/reviews": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "List quarantined assets awaiting review",
+        "parameters": [
+          {
+            "name": "queue",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "media"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Redacted asset metadata; never the bytes"
+          },
+          "403": {
+            "description": "Reviewer role required"
+          }
+        }
+      }
+    },
+    "/v1/media/reviews/{assetId}": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Approve or reject a quarantined asset",
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "decision"
+                ],
+                "properties": {
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "rejected"
+                    ]
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decision recorded with a decision_id"
+          },
+          "403": {
+            "description": "Reviewer role required"
+          },
+          "404": {
+            "description": "Unknown asset in this tenant"
+          },
+          "409": {
+            "description": "Asset is already approved"
           }
         }
       }
@@ -574,6 +780,56 @@
         }
       }
     },
+    "/v1/characters/{characterId}/persona/upgrade": {
+      "post": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Preview or apply a bulk persona upgrade",
+        "description": "Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string",
+                    "description": "Target version for preview mode."
+                  },
+                  "token": {
+                    "type": "string",
+                    "description": "Signed c1. token from a preview; apply mode."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview with signed token, or applied batch with decision_id"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/v1/conversations": {
       "get": {
         "tags": [
@@ -630,6 +886,9 @@
                     "type": "string"
                   },
                   "user_id": {
+                    "type": "string"
+                  },
+                  "persona_version_id": {
                     "type": "string"
                   }
                 }
@@ -872,6 +1131,50 @@
         }
       }
     },
+    "/v1/conversations/{conversationId}/persona": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Switch conversation persona version",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "persona_version_id"
+                ],
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string"
+                  },
+                  "expected_persona_version_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upgraded"
+          }
+        }
+      }
+    },
     "/v1/memories/{memoryId}": {
       "patch": {
         "tags": [
@@ -967,7 +1270,7 @@
         "tags": [
           "relationships"
         ],
-        "summary": "Affinity and level",
+        "summary": "Relationship state, decayed view, and recent events",
         "parameters": [
           {
             "name": "characterId",
@@ -984,11 +1287,21 @@
               "type": "string",
               "default": "keeper"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "minimum": 0,
+              "maximum": 200
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Stored state, decayed dimensions, and decoded events"
           }
         }
       }
@@ -2599,6 +2912,280 @@
         "tags": [
           "admin"
         ]
+      }
+    },
+    "/v1/tools/memory/write": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Write a relic as an agent tool",
+        "description": "The extraction write pipeline behind an agent call. source_turn must resolve to a user turn of this character and evidence must be a well-formed span of that turn; kind, text and provenance are the only inputs, so status, importance and branch are chosen by the pipeline, never by the caller. The call is audited by argument hash.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "character_id",
+                  "kind",
+                  "text",
+                  "evidence"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "character_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "source_turn": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    ],
+                    "description": "Turn number, <conversation>:<turn>, or a user-message id."
+                  },
+                  "source_id": {
+                    "type": "string"
+                  },
+                  "evidence": {
+                    "type": "object",
+                    "required": [
+                      "turn",
+                      "start",
+                      "end",
+                      "text"
+                    ],
+                    "properties": {
+                      "turn": {
+                        "type": "integer"
+                      },
+                      "start": {
+                        "type": "integer"
+                      },
+                      "end": {
+                        "type": "integer"
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "call_id": {
+                    "type": "string"
+                  },
+                  "source_turn_id": {
+                    "type": "string",
+                    "description": "Alias for ``source_turn`` when the caller only has the id."
+                  },
+                  "user_id": {
+                    "type": "string"
+                  }
+                },
+                "description": "A relic written from a cited turn. ``source_turn`` is optional: without it the call answers 200 with decision ``rejected`` and reason ``source_turn_missing``, so the contract does not make a 400 out of it."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written or not_written"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/tools/approvals/{id}": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Resolve a memory-tool approval",
+        "description": "Admin only. approved replays the stored write through the extraction pipeline exactly once; the store transition is the claim, so a retry or a second admin answers not_written. denied writes nothing, and an expired approval is never replayed and reports not_written.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "denied"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written or not_written"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/tools/memory/correct": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Correct a relic as an agent tool",
+        "description": "Writes a superseding relic that carries corrected_from and marks the old one superseded; the new relic inherits the original turn provenance. A missing id is rejected. Audited by argument hash.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "memory_id",
+                  "text"
+                ],
+                "properties": {
+                  "memory_id": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "call_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written or rejected"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/tools/memory/forget": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Forget a relic as an agent tool",
+        "description": "Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "memory_id"
+                ],
+                "properties": {
+                  "memory_id": {
+                    "type": "string"
+                  },
+                  "confirm": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "call_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written, pending_approval or rejected"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/worlds/{worldId}/facts": {
+      "get": {
+        "tags": [
+          "worlds"
+        ],
+        "summary": "One world's facts for the caller's tenant (operator read)",
+        "parameters": [
+          {
+            "name": "worldId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The world and its facts in timeline order"
+          },
+          "403": {
+            "description": "The admin role or the world:read scope is required"
+          },
+          "404": {
+            "description": "No such world in the caller's tenant"
+          }
+        }
       }
     }
   },

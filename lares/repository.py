@@ -45,6 +45,7 @@ from .audit import (
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
+from .experiments import parse_experiment
 from .extractor import evidence_error
 from .memory import (
     Memory,
@@ -72,7 +73,9 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .relationship_policy import plan_transition
 from .runtime import LarState
+from .store import _is_unique_violation
 from .tracing import merge_trace_records
 from .usage import (
     model_price_changed,
@@ -306,6 +309,27 @@ class PersonaVersionNotFound(LookupError):
     def __init__(self, version_id: str) -> None:
         super().__init__(f"persona version not found: {version_id}")
         self.version_id = version_id
+
+
+class _PersonaBulkConflict(Exception):
+    """A bulk persona CAS lost a race; the caller rolls back the batch."""
+class PersonaExperimentNotFound(LookupError):
+    """No persona experiment has the requested character and name (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"persona experiment not found: {name}")
+        self.name = name
+
+
+class PersonaExperimentConflict(ValueError):
+    """An experiment name is already bound to a different definition (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"persona experiment {name!r} already exists with a different "
+            "definition"
+        )
+        self.name = name
 
 
 def migration_lock_wait(default: float = 30.0) -> float:
@@ -1466,6 +1490,90 @@ class _PersonaVersionStore:
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(self._persona_rows(character_id),
                       key=lambda row: (row["created_at"], row["id"]))
+
+
+_PERSONA_EXPERIMENT_FIELDS = (
+    "id", "character_id", "name", "definition_hash", "definition_json",
+    "created_at", "created_by",
+)
+
+
+def _persona_experiment_record(
+    character_id: str, experiment: Any, created_by: str
+) -> Dict[str, Any]:
+    definition = {
+        "name": experiment.name,
+        "salt": experiment.salt,
+        "arms": [
+            {"name": a.name, "persona_version_id": a.persona_version_id,
+             "weight": a.weight}
+            for a in experiment.arms
+        ],
+    }
+    return {
+        "id": "pex_" + uuid.uuid4().hex[:16],
+        "character_id": character_id, "name": experiment.name,
+        "definition_hash": experiment.definition_hash,
+        "definition": definition,
+        "definition_json": json.dumps(
+            definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ),
+        "created_at": time.time(), "created_by": str(created_by or "system"),
+    }
+
+
+class _PersonaExperimentStore:
+    """Immutable experiment definitions shared by both adapters (#28)."""
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+    def save_persona_experiment(
+        self, *, character_id: str, payload: Mapping[str, Any],
+        created_by: str = "system",
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        experiment = parse_experiment(payload)
+        for arm in experiment.arms:
+            version = self.get_persona_version(arm.persona_version_id)
+            if version["character_id"] != character_id:
+                raise PersonaVersionNotFound(arm.persona_version_id)
+        existing = self._experiment_find(character_id, experiment.name)
+        if existing is not None:
+            if existing["definition_hash"] != experiment.definition_hash:
+                raise PersonaExperimentConflict(experiment.name)
+            return existing
+        record = _persona_experiment_record(
+            character_id, experiment, created_by
+        )
+        self._experiment_insert(record)
+        stored = self._experiment_find(character_id, experiment.name)
+        if stored is None:
+            raise RuntimeError("persona experiment insert was ignored without a row")
+        if stored["definition_hash"] != experiment.definition_hash:
+            raise PersonaExperimentConflict(experiment.name)
+        return stored
+    def get_persona_experiment(
+        self, character_id: str, name: str
+    ) -> Dict[str, Any]:
+        row = self._experiment_find(str(character_id or ""), str(name or ""))
+        if row is None:
+            raise PersonaExperimentNotFound(str(name))
+        return row
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
+        return sorted(
+            self._experiment_rows(str(character_id or "")),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+
+
 # P27a (#30): the four visibility levels a world fact may carry. Only
 # ``public`` is free: ``faction``, ``private`` and ``secret`` all need an
 # explicit knowledge edge, because there is no faction-membership table yet
@@ -1550,6 +1658,13 @@ RELATIONSHIP_EVENT_TYPES = frozenset(
     {"promise_kept", "promise_broken", "vulnerability", "conflict", "repair",
      "boundary_violation", "milestone"}
 )
+#: Recorded by an explicit, confirmed reset; never accepted by ``apply_event``.
+RELATIONSHIP_RESET_EVENT = "reset"
+
+
+class RelationshipAuditError(RuntimeError):
+    """The reset audit callback failed, so the reset transaction was rolled back."""
+
 
 
 def _relationship_bound(value: Any) -> float:
@@ -1593,6 +1708,98 @@ class _RelationshipStore:
 
     def _lock_relationship(self, character_id: str, user_id: str) -> None:
         """Serialise concurrent applies; ``BEGIN IMMEDIATE`` covers SQLite."""
+
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Lock only an existing row; Postgres overrides to avoid upserting."""
+
+        self._lock_relationship(character_id, user_id)
+        return self.get_relationship(character_id, user_id)
+
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+        audit: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Reset one relationship to neutral and append an auditable event.
+
+        Requires ``confirmed is True`` plus a non-empty actor and reason, and
+        returns ``None`` without writing when no relationship exists. The
+        state write, the reset event and any ``audit`` decision share one
+        locked transaction; ``audit`` receives the reset result and must
+        return a decision id or ``None``, which raises
+        :class:`RelationshipAuditError` and rolls the reset back. Existing
+        events remain append-only, and their delta is the negative of the
+        stored state so replaying the log lands back at neutral.
+        """
+
+        if confirmed is not True:
+            raise ValueError("relationship reset requires explicit confirmation")
+        clean_actor = str(actor or "").strip()
+        clean_reason = str(reason or "").strip()
+        if not clean_actor:
+            raise ValueError("relationship reset requires an actor")
+        if not clean_reason:
+            raise ValueError("relationship reset requires a reason")
+        stamp = time.time() if now is None else float(now)
+        if not math.isfinite(stamp):
+            raise ValueError("relationship reset time must be finite")
+        event_id = "rev_" + uuid.uuid4().hex[:16]
+        with self.transaction():
+            current = self._lock_existing_relationship(character_id, user_id)
+            if current is None:
+                return None
+            previous = copy.deepcopy(current)
+            delta = {
+                dimension: -float(current.get(dimension) or 0.0)
+                for dimension in RELATIONSHIP_DIMENSIONS
+            }
+            reset = _relationship_record(
+                {
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "updated_at": stamp,
+                }
+            )
+            self.save_relationship(reset)
+            self._insert_relationship_event(
+                {
+                    "id": event_id,
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "type": RELATIONSHIP_RESET_EVENT,
+                    "delta_json": json.dumps(
+                        delta, sort_keys=True, separators=(",", ":")
+                    ),
+                    "source_turn": 0,
+                    "conversation_id": None,
+                    "created_at": stamp,
+                }
+            )
+            result = {
+                "state": copy.deepcopy(reset),
+                "previous": previous,
+                "delta": delta,
+                "event_id": event_id,
+                "actor": clean_actor,
+                "reason": clean_reason,
+                "reset_at": stamp,
+            }
+            if audit is not None:
+                decision_id = audit(result)
+                if not isinstance(decision_id, str) or not decision_id.strip():
+                    raise RelationshipAuditError(
+                        "relationship reset could not be audited"
+                    )
+                result["decision_id"] = decision_id
+        return result
 
     def apply_event(
         self,
@@ -1643,6 +1850,41 @@ class _RelationshipStore:
                 }
             )
         return copy.deepcopy(state)
+
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Plan and apply one transition under the same relationship lock."""
+        turn = int(source_turn)
+        stamp = time.time() if now is None else float(now)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id})
+            transition = plan_transition(
+                event_type, state,
+                self.list_relationship_events(character_id, user_id),
+                now=stamp, source_turn=turn, conversation_id=conversation_id,
+            )
+            if not transition.applied:
+                return transition, copy.deepcopy(state)
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(transition.delta.get(dimension) or 0.0)
+                )
+            state["updated_at"] = stamp
+            self.save_relationship(state)
+            self._insert_relationship_event({
+                "id": "rev_" + uuid.uuid4().hex[:16],
+                "character_id": character_id, "user_id": user_id,
+                "type": event_type,
+                "delta_json": json.dumps(transition.delta, sort_keys=True, separators=(",", ":")),
+                "source_turn": turn, "conversation_id": conversation_id,
+                "created_at": stamp,
+            })
+        return transition, copy.deepcopy(state)
 
     def list_relationship_events(
         self, character_id: str, user_id: str
@@ -2321,6 +2563,49 @@ def style_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float
     return round(1.0 / (1.0 + distance), 4)
 
 
+def score_style(reply: str, target: Any) -> Dict[str, Any]:
+    """Score one reply against a target style (P24b, #27).
+
+    ``target`` is either the text to compare against or a style vector already
+    computed by :func:`compute_style_vector`. ``similarity`` uses the same
+    ``1 / (1 + distance)`` as exemplar ranking; ``mismatches`` lists at most
+    three features with a non-zero scaled distance, so an operator can see
+    what to fix without reading all six scalars. Deterministic for one pair.
+    """
+
+    reply_style = compute_style_vector(reply)
+    target_style = (
+        dict(target)
+        if isinstance(target, Mapping)
+        else compute_style_vector(str(target or ""))
+    )
+    left = _style_numbers(reply_style)
+    right = _style_numbers(target_style)
+    mismatches = []
+    for index, key in enumerate(_STYLE_SCALARS):
+        scale = _STYLE_SCALES.get(key, 1.0)
+        distance = abs(right[index] - left[index])
+        if distance:
+            mismatches.append(
+                {
+                    "feature": key,
+                    "reply": round(left[index] * scale, 6),
+                    "target": round(right[index] * scale, 6),
+                    "delta": round(
+                        (right[index] - left[index]) * scale, 6
+                    ),
+                    "distance": round(distance, 6),
+                }
+            )
+    mismatches.sort(key=lambda item: (-item["distance"], item["feature"]))
+    return {
+        "similarity": style_similarity(reply_style, target_style),
+        "mismatches": mismatches[:3],
+        "reply_style": reply_style,
+        "target_style": target_style,
+    }
+
+
 def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
     """Average the six scalars and return them in vector units.
 
@@ -2527,6 +2812,19 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
 
     def save_conversation(self, conversation: Dict[str, Any]) -> None: ...
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool: ...
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool: ...
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        """Atomically apply ``expected`` pins to ``target``; all or nothing."""
+
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
@@ -2559,6 +2857,14 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
     def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def save_persona_experiment(
+        self, *, character_id: str, payload: Mapping[str, Any],
+        created_by: str = "system",
+    ) -> Dict[str, Any]: ...
+    def get_persona_experiment(
+        self, character_id: str, name: str
+    ) -> Dict[str, Any]: ...
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]: ...
     def diff_persona_versions(
         self, old_id: str, new_id: str
     ) -> List[Tuple[str, Any, Any]]: ...
@@ -2625,6 +2931,13 @@ class Repository(Protocol):
     ) -> Dict[str, Any]:
         """One receipt per dedupe key; a replay keeps ``attempts``."""
 
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a suppression receipt, or return an existing one untouched."""
+
     def get_delivery(
         self, delivery_id: str, *, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
@@ -2682,6 +2995,30 @@ class Repository(Protocol):
         self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
     ) -> List[Dict[str, Any]]:
         """Consented picks: scene match, then style; one per scene tag."""
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Mark unread/snoozed read; a repeat leaves ``read_at`` untouched."""
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Dismiss without deleting; a repeat keeps the first timestamp."""
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        """Hide until ``until``; refuses a missing, dismissed or started row.
+
+        Dismissal and "started" are terminal: snoozing them would rewrite the
+        state to ``snoozed``, and the row would then come back once the clock
+        passed ``until`` while still carrying ``dismissed_at``. A read row can
+        be snoozed -- rescheduling is the point of the verb. A past or equal
+        instant raises ``ValueError``, but only for a row that could be
+        snoozed: a missing id returns ``False`` first, like every other
+        missing-id path in the store.
+        """
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -2768,6 +3105,10 @@ class Repository(Protocol):
         status: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]: ...
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]: ...
+    def expire_memory_approvals(self, now: float) -> int: ...
 
 
 
@@ -2779,9 +3120,24 @@ class Repository(Protocol):
         delta: Dict[str, Any], source_turn: int,
         conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]: ...
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]: ...
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]: ...
     def decayed_relationship(
         self, character_id: str, user_id: str, now: float,
         half_life: float = RELATIONSHIP_HALF_LIFE,
@@ -2955,6 +3311,13 @@ class Repository(Protocol):
         turn: int,
         tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]: ...
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        """Newest-first records, scoped before the limit is applied."""
     def prune_turn_records(self, before: float) -> int: ...
 
     def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -3014,7 +3377,46 @@ class Repository(Protocol):
     def is_blocked(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> bool: ...
-
+    def save_media_asset(self, asset: Dict[str, Any]) -> None: ...
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]: ...
+    def save_media_review(self, review: Dict[str, Any]) -> None: ...
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]: ...
     def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]: ...
     def set_feature_flag(
         self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
@@ -3229,7 +3631,16 @@ class Repository(Protocol):
     def close(self) -> None: ...
 
 
-class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
+# #46: the two refusals every media adapter owes its caller. Both are
+# ``ValueError`` - a UNIQUE constraint is a caller error, not a driver fault -
+# and both are worded once here so the memory and SQL adapters cannot drift.
+_MEDIA_DIGEST_TAKEN = "media digest already stored for this tenant"
+_MEDIA_ID_TAKEN = "media asset id already stored for another tenant"
+
+
+class InMemoryRepository(
+    _PersonaVersionStore, _PersonaExperimentStore, _RelationshipStore
+):
     """Thread-unsafe in-memory adapter for tests and single-process demos."""
 
     # Its transaction journal covers the outbox only, not domain collections,
@@ -3243,6 +3654,8 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.scenes: Dict[str, Dict[str, Any]] = {}
         self.persona_versions: Dict[str, Dict[str, Any]] = {}
+        self.persona_experiments: Dict[str, Dict[str, Any]] = {}
+        self.persona_exposures: Dict[str, Dict[str, Any]] = {}
         self.messages: Dict[str, List[Dict[str, Any]]] = {}
         self.memories: Dict[str, Memory] = {}
         # (tenant, memory, kind, grantee) -> share row; a revoked row stays
@@ -3270,6 +3683,8 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.transactions: List[Dict[str, Any]] = []
         self.moderation: List[Dict[str, Any]] = []
         self.feature_flags: Dict[str, Dict[str, Any]] = {}
+        self.media_assets: Dict[str, Dict[str, Any]] = {}
+        self.media_reviews: Dict[str, Dict[str, Any]] = {}
         self.blocks: set = set()
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
@@ -3382,7 +3797,70 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         value = copy.deepcopy(conversation)
         value.setdefault("tenant_id", "default")
         value["persona_version_id"] = self._resolve_conversation_pin(value)
-        self.conversations[value["id"]] = value
+        with self._list_lock:
+            self.conversations[value["id"]] = value
+
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        """Persist only the turn counter, preserving any concurrent pin write.
+
+        A legacy row whose pin is still ``NULL`` is pinned to the character's
+        latest version in the same locked step; an explicit upgrade can never
+        be overwritten by a stale conversation snapshot.
+        """
+
+        with self._list_lock:
+            row = self.conversations.get(str(conversation_id))
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            updated = copy.deepcopy(row)
+            updated["turn"] = int(turn)
+            if updated.get("persona_version_id") is None:
+                versions = self.list_persona_versions(row["character_id"])
+                if versions:
+                    updated["persona_version_id"] = versions[-1]["id"]
+            self.conversations[str(conversation_id)] = updated
+            return True
+
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool:
+        with self._list_lock:
+            row = self.conversations.get(conversation_id)
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            if row.get("persona_version_id") != expected:
+                return False
+            updated = copy.deepcopy(row)
+            updated["persona_version_id"] = target
+            self.conversations[conversation_id] = updated
+            return True
+
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        with self._list_lock:
+            rows = {}
+            for conversation_id, pin in expected.items():
+                row = self.conversations.get(str(conversation_id))
+                if (row is None
+                        or str(row.get("tenant_id") or "default") != str(tenant_id)
+                        or row.get("character_id") != character_id
+                        or row.get("persona_version_id") != pin):
+                    return False
+                rows[str(conversation_id)] = row
+            for conversation_id, row in rows.items():
+                updated = copy.deepcopy(row)
+                updated["persona_version_id"] = target
+                self.conversations[conversation_id] = updated
+            return True
 
     def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
         return copy.deepcopy(self.persona_versions.get(version_id))
@@ -3402,6 +3880,28 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
 
     def _persona_insert(self, record: Dict[str, Any]) -> None:
         self.persona_versions[record["id"]] = copy.deepcopy(record)
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            copy.deepcopy(row)
+            for row in self.persona_experiments.values()
+            if row["character_id"] == character_id
+        ]
+
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_experiments.values():
+            if row["character_id"] == character_id and row["name"] == name:
+                return copy.deepcopy(row)
+        return None
+
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        if self._experiment_find(
+            record["character_id"], record["name"]
+        ) is not None:
+            return
+        self.persona_experiments[record["id"]] = copy.deepcopy(record)
 
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
@@ -3663,6 +4163,27 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.deliveries[row["id"]] = row
         return dict(row)
 
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id,
+            character_id, state="suppressed", attempts=0, last_error=reason,
+        )
+        existing = next(
+            (dict(item) for item in self.deliveries.values()
+             if item["dedupe_key"] == dedupe_key),
+            None,
+        )
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self.deliveries[row["id"]] = row
+        return dict(row)
+
     def get_delivery(
         self, delivery_id: str, *, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
@@ -3758,6 +4279,44 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         return _rank_exemplars(
             self.list_exemplars(character_id), scene, k, token_budget
         )
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] in ("read", "dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["read_at"] is None:
+            row["read_at"] = stamp
+        row["state"] = "read"
+        return True
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] == "dismissed":
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["dismissed_at"] is None:
+            row["dismissed_at"] = stamp
+        row["state"] = "dismissed"
+        return True
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] in ("dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        row["snoozed_until"] = until
+        row["state"] = "snoozed"
+        return True
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -3977,6 +4536,7 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         return any(
             row["character_id"] == character_id
             and row["user_id"] == user_id
+            and row.get("type") != RELATIONSHIP_RESET_EVENT
             and row["source_turn"] == source_turn
             and row.get("conversation_id") == conversation_id
             for row in self.relationship_events.values()
@@ -4507,6 +5067,35 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         rows.sort(key=lambda row: (row["created_at"], row["id"]))
         return rows[: int(limit)]
 
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]:
+        if status not in ("approved", "denied"):
+            raise BadRequest("an approval resolves to approved or denied")
+        with self._list_lock:
+            row = self.memory_approvals.get(str(approval_id))
+            if row is None or row["tenant_id"] != tenant_id:
+                return None
+            if row["status"] != "pending":
+                return None
+            if row["expires_at"] <= float(now):
+                row["status"] = "expired"
+                row["resolved_at"] = row["expires_at"]
+                return None
+            row["status"] = status
+            row["resolved_at"] = float(now)
+            return copy.deepcopy(row)
+
+    def expire_memory_approvals(self, now: float) -> int:
+        changed = 0
+        with self._list_lock:
+            for row in self.memory_approvals.values():
+                if row["status"] == "pending" and row["expires_at"] <= float(now):
+                    row["status"] = "expired"
+                    row["resolved_at"] = row["expires_at"]
+                    changed += 1
+        return changed
+
 
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
@@ -4669,6 +5258,30 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
                 ):
                     return copy.deepcopy(record)
         return None
+
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._trace_lock:
+            values = [
+                record
+                for record in self.turn_records.values()
+                if (tenant_id is None or record["tenant_id"] == tenant_id)
+                and (
+                    conversation_id is None
+                    or record["conversation_id"] == conversation_id
+                )
+            ]
+        values.sort(
+            key=lambda record: (float(record["created_at"]), record["id"]),
+            reverse=True,
+        )
+        return [copy.deepcopy(record) for record in values[: int(limit)]]
 
     def prune_turn_records(self, before: float) -> int:
         with self._trace_lock:
@@ -4926,6 +5539,165 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
     def list_feature_flags(self) -> List[Dict[str, Any]]:
         with self._list_lock:
             return [copy.deepcopy(self.feature_flags[name]) for name in sorted(self.feature_flags)]
+
+    def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Store one asset under a global ``id``, deduped per tenant by digest.
+
+        ``(tenant_id, sha256)`` is the dedupe key, so a second row carrying the
+        same digest in the same tenant is refused. ``id`` is global: re-using an
+        id that belongs to another tenant would silently move that tenant's
+        bytes and scan evidence out from under it, so it is refused too.
+        """
+
+        row = copy.deepcopy(asset)
+        row["content"] = bytes(row["content"])
+        row["scan_labels"] = list(row.get("scan_labels") or [])
+        with self._list_lock:
+            existing = self.media_assets.get(row["id"])
+            if existing is not None and existing["tenant_id"] != row["tenant_id"]:
+                raise ValueError(_MEDIA_ID_TAKEN)
+            for other_id, other in self.media_assets.items():
+                if (
+                    other_id != row["id"]
+                    and other["tenant_id"] == row["tenant_id"]
+                    and other["sha256"] == row["sha256"]
+                ):
+                    raise ValueError(_MEDIA_DIGEST_TAKEN)
+            self.media_assets[row["id"]] = row
+
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.media_assets.get(str(asset_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(row)
+
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.media_assets.values():
+            if row["tenant_id"] == tenant_id and row["sha256"] == sha256:
+                return copy.deepcopy(row)
+        return None
+
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.media_assets.values()
+            if row["tenant_id"] == tenant_id and (state is None or row["state"] == state)
+        ]
+        return sorted(rows, key=lambda row: (-row["created_at"], row["id"]))
+
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Move one asset out of ``from_states``, or answer ``None``.
+
+        The decision is taken under the same lock as the read, so of two
+        reviewers who both saw a quarantined asset exactly one wins; the loser
+        learns it from ``None`` and writes no review row. Compare
+        ``resolve_memory_approval``, which resolves through the same rule.
+        """
+
+        wanted = tuple(str(state) for state in from_states)
+        with self._list_lock:
+            row = self.media_assets.get(str(asset_id))
+            if row is None or row["tenant_id"] != tenant_id:
+                return None
+            if row["state"] not in wanted:
+                return None
+            row["state"] = str(to_state)
+            row["decision"] = str(decision)
+            row["decision_reason"] = str(decision_reason)
+            row["decided_at"] = float(decided_at)
+            return copy.deepcopy(row)
+
+    def save_media_review(self, review: Dict[str, Any]) -> None:
+        row = copy.deepcopy(review)
+        row.setdefault("tenant_id", "default")
+        with self._list_lock:
+            existing = self.media_reviews.get(row["id"])
+            if existing is None:
+                self.media_reviews[row["id"]] = row
+                return
+            # The identity columns are written once: who decided, on which
+            # asset, in which queue, and the audit handle are the evidence. A
+            # re-save resolves the decision only, on the same column whitelist
+            # as the SQL ``ON CONFLICT ... DO UPDATE`` below, and keeps the
+            # recorded decision time when the caller carries none.
+            merged = copy.deepcopy(existing)
+            merged["state"] = row["state"]
+            merged["decision"] = row["decision"]
+            merged["note"] = row.get("note", "")
+            decided_at = row.get("decided_at")
+            if decided_at is not None:
+                merged["decided_at"] = decided_at
+            self.media_reviews[row["id"]] = merged
+
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.media_reviews.get(str(review_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(row)
+
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.media_reviews.values()
+            if row["tenant_id"] == tenant_id
+            and (asset_id is None or row["asset_id"] == asset_id)
+            and (queue is None or row["queue"] == queue)
+            and (state is None or row["state"] == state)
+        ]
+        return sorted(
+            rows, key=lambda row: (-row["created_at"], row["id"])
+        )[: max(0, int(limit))]
+
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "state", "scan_labels", "decision", "decision_reason", "decided_at",
+        }
+        changes = {key: value for key, value in changes.items() if key in allowed}
+        if not changes:
+            return None
+        with self._list_lock:
+            row = self.media_assets.get(str(asset_id))
+            if (
+                row is None
+                or row["tenant_id"] != tenant_id
+                or row["state"] not in expected_states
+            ):
+                return None
+            row = copy.deepcopy(row)
+            row.update(copy.deepcopy(changes))
+            self.media_assets[row["id"]] = row
+            return copy.deepcopy(row)
 
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
@@ -5803,6 +6575,24 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
             del self.memories[memory_id]
         erased["memories"] = len(memory_ids)
 
+        with self._list_lock:
+            media_ids = [
+                asset_id
+                for asset_id, row in self.media_assets.items()
+                if row.get("user_id") == user_id
+            ]
+            review_ids = [
+                review_id
+                for review_id, row in self.media_reviews.items()
+                if row.get("asset_id") in media_ids
+            ]
+            for review_id in review_ids:
+                del self.media_reviews[review_id]
+            for asset_id in media_ids:
+                del self.media_assets[asset_id]
+        erased["media_reviews"] = len(review_ids)
+        erased["media_assets"] = len(media_ids)
+
         message_ids = [
             message["id"]
             for conversation_id in conversation_ids
@@ -5829,6 +6619,12 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
             )
             for conversation_id in conversation_ids:
                 self.conversations.pop(conversation_id, None)
+            gone = set(conversation_ids)
+            for exposure_id in [
+                key for key, row in self.persona_exposures.items()
+                if row["conversation_id"] in gone
+            ]:
+                del self.persona_exposures[exposure_id]
         erased["conversations"] = len(conversation_ids)
         # #625: replay frames are addressable by ``<conversation>:<turn>``, so
         # they are selected through the same conversation ids the erase just
@@ -6283,24 +7079,31 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
     def transaction(self) -> Iterator["InMemoryRepository"]:
         """Roll back the event and outbox journal.
 
-        ``events``, ``outbox`` rows and ``outbox_consumers`` offsets written
-        through this adapter are snapshotted (deep copy) and restored when the
-        block raises. The event list joined the journal with P01b-2b: a traced
-        turn writes its audit row and outbox pointer in one transaction, and an
-        adapter cannot claim that pair is atomic while only half of it rolls
-        back. Other InMemoryRepository writes (characters, conversations,
-        memories, ...) are still outside this journal.
+        ``events``, ``outbox`` rows, ``outbox_consumers`` offsets and
+        relationship state/events written through this adapter are snapshotted
+        (deep copy) and restored when the block raises. The event list joined
+        the journal with P01b-2b: a traced turn writes its audit row and outbox
+        pointer in one transaction, and an adapter cannot claim that pair is
+        atomic while only half of it rolls back. Relationships joined for #29:
+        a reset writes state, reset event and audit decision in one transaction,
+        so a failed audit must not leave the first two behind. Other
+        InMemoryRepository writes (characters, conversations, memories, ...)
+        are still outside this journal.
         """
 
         with self._outbox_lock:
             events = copy.deepcopy(self.events)
             outbox = copy.deepcopy(self.outbox)
             offsets = copy.deepcopy(self.outbox_consumers)
+            relationships = copy.deepcopy(self.relationships)
+            relationship_events = copy.deepcopy(self.relationship_events)
             try:
                 yield self
             except BaseException:
                 self.events = events
                 self.outbox, self.outbox_consumers = outbox, offsets
+                self.relationships = relationships
+                self.relationship_events = relationship_events
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -6507,7 +7310,9 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
                 }
             )
 
-class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
+class SqliteRepository(
+    _PersonaVersionStore, _PersonaExperimentStore, _RelationshipStore
+):
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
     # BEGIN IMMEDIATE covers domain writes and outbox writes together, which is
@@ -6876,6 +7681,11 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         "(id, character_id, semver, spec_hash, spec_json, rules_hash, "
         "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
+    _PERSONA_EXPERIMENT_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_experiments "
+        "(id, character_id, name, definition_hash, definition_json, "
+        "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
 
     def save_character(self, character: Dict[str, Any]) -> None:
         self._execute(
@@ -6959,6 +7769,47 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 pin,
             ),
         )
+
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET turn = ?, "
+            "persona_version_id = CASE WHEN persona_version_id IS NULL THEN ("
+            "SELECT id FROM persona_versions "
+            "WHERE character_id = conversations.character_id "
+            "ORDER BY created_at DESC, id DESC LIMIT 1) "
+            "ELSE persona_version_id END "
+            "WHERE id = ? AND tenant_id = ?",
+            (int(turn), conversation_id, str(tenant_id or "default")),
+        ) > 0
+
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET persona_version_id = ? "
+            "WHERE id = ? AND tenant_id = ? AND persona_version_id IS ?",
+            (target, conversation_id, str(tenant_id or "default"), expected),
+        ) > 0
+
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        try:
+            with self.transaction():
+                for conversation_id in sorted(expected):
+                    if not self._execute_count(
+                        "UPDATE conversations SET persona_version_id = ? "
+                        "WHERE id = ? AND tenant_id = ? AND character_id = ? "
+                        "AND persona_version_id IS ?",
+                        (target, str(conversation_id),
+                         str(tenant_id or "default"), character_id,
+                         expected[conversation_id]),
+                    ):
+                        raise _PersonaBulkConflict(str(conversation_id))
+        except _PersonaBulkConflict:
+            return False
+        return True
 
     @staticmethod
     def _conversation_from_row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -7109,6 +7960,45 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         self._execute(
             self._PERSONA_INSERT_IGNORE,
             tuple(record[field] for field in _PERSONA_FIELDS),
+        )
+
+    @staticmethod
+    def _experiment_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "name": row["name"],
+            "definition_hash": row["definition_hash"],
+            "definition": json.loads(row["definition_json"]),
+            "definition_json": row["definition_json"],
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+        }
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._experiment_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_experiments WHERE character_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (character_id,),
+            )
+        ]
+
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_experiments "
+            "WHERE character_id = ? AND name = ?",
+            (character_id, name),
+        )
+        return self._experiment_from_row(row) if row else None
+
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_EXPERIMENT_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_EXPERIMENT_FIELDS),
         )
 
     def append_message(self, message: Dict[str, Any]) -> None:
@@ -7457,6 +8347,36 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             raise RuntimeError("delivery receipt vanished after insert")
         return stored
 
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id,
+            character_id, state="suppressed", attempts=0, last_error=reason,
+        )
+        existing = self._delivery_by_key(dedupe_key)
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self._execute(
+            "INSERT INTO proactive_deliveries (id, decision_id, tenant_id, "
+            "user_id, character_id, channel, dedupe_key, state, attempts, "
+            "last_error, created_at, delivered_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (dedupe_key) DO NOTHING",
+            tuple(row[key] for key in (
+                "id", "decision_id", "tenant_id", "user_id", "character_id",
+                "channel", "dedupe_key", "state", "attempts", "last_error",
+                "created_at", "delivered_at",
+            )),
+        )
+        stored = self._delivery_by_key(dedupe_key)
+        if stored is None:  # the unique key or our insert guarantees a row
+            raise RuntimeError("delivery receipt vanished after insert")
+        return stored
+
     def get_delivery(
         self, delivery_id: str, *, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
@@ -7623,6 +8543,53 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
     ) -> List[Dict[str, Any]]:
         return _rank_exemplars(
             self.list_exemplars(character_id), scene, k, token_budget
+        )
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'read', "
+                "read_at = COALESCE(read_at, ?) "
+                "WHERE id = ? AND state NOT IN ('read', 'dismissed', 'started')",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'dismissed', "
+                "dismissed_at = COALESCE(dismissed_at, ?) "
+                "WHERE id = ? AND state != 'dismissed'",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        row = self._fetchone("SELECT state FROM inbox_items WHERE id = ?", (inbox_id,))
+        if row is None or str(row["state"]) in ("dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'snoozed', snoozed_until = ? "
+                "WHERE id = ? AND state NOT IN ('dismissed', 'started')",
+                (until, inbox_id),
+            )
+            > 0
         )
 
     def get_memory(
@@ -7943,13 +8910,16 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
     ) -> bool:
         sql = (
             "SELECT 1 FROM relationship_events WHERE character_id = ? "
-            "AND user_id = ? AND source_turn = ?"
+            "AND user_id = ? AND source_turn = ? AND type != ?"
         )
-        params: List[Any] = [character_id, user_id, source_turn]
+        params: List[Any] = [
+            character_id, user_id, source_turn, RELATIONSHIP_RESET_EVENT,
+        ]
         # #777: ``source_turn`` is the ordinal *inside a conversation*, so two
         # conversations of the same pair both reach turn 3. The replay key is
         # (character, user, conversation, turn); a NULL conversation id is its
-        # own bucket rather than "any conversation".
+        # own bucket rather than "any conversation". Reset events carry the
+        # sentinel turn 0 and are not replayable turn events (#29).
         if conversation_id is None:
             sql += " AND conversation_id IS NULL"
         else:
@@ -8930,6 +9900,41 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             _memory_approval_row(row) for row in self._fetchall(sql, tuple(params))
         ]
 
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]:
+        if status not in ("approved", "denied"):
+            raise BadRequest("an approval resolves to approved or denied")
+        with self._lock:
+            # A late decision is recorded as ``expired``, never applied: the
+            # window is the promise the person was shown.
+            self._execute_count(
+                "UPDATE memory_approvals SET status = 'expired', "
+                "resolved_at = expires_at WHERE id = ? AND tenant_id = ? "
+                "AND status = 'pending' AND expires_at <= ?",
+                (str(approval_id), tenant_id, float(now)),
+            )
+            changed = self._execute_count(
+                "UPDATE memory_approvals SET status = ?, resolved_at = ? "
+                "WHERE id = ? AND tenant_id = ? AND status = 'pending'",
+                (status, float(now), str(approval_id), tenant_id),
+            )
+            if changed != 1:
+                return None
+            row = self._fetchone(
+                "SELECT * FROM memory_approvals WHERE id = ? AND tenant_id = ?",
+                (str(approval_id), tenant_id),
+            )
+        return _memory_approval_row(row)
+
+    def expire_memory_approvals(self, now: float) -> int:
+        return self._execute_count(
+            "UPDATE memory_approvals SET status = 'expired', "
+            "resolved_at = expires_at "
+            "WHERE status = 'pending' AND expires_at <= ?",
+            (float(now),),
+        )
+
 
 
     def usage_spend(
@@ -9326,6 +10331,31 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         row = self._fetchone("SELECT * FROM turn_records" + clause, tuple(params))
         return self._turn_record_row(row) if row is not None else None
 
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if conversation_id is not None:
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_records" + where +
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_record_row(row) for row in rows]
+
     def prune_turn_records(self, before: float) -> int:
         return self._execute_count(
             "DELETE FROM turn_records WHERE created_at < ?", (float(before),)
@@ -9681,6 +10711,270 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             }
             for row in rows
         ]
+
+    # ----------------------------------------------------------------- media
+    @staticmethod
+    def _media_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "sha256": row["sha256"],
+            "mime": row["mime"],
+            "size": int(row["size"]),
+            "state": row["state"],
+            "scan_labels": json.loads(row["scan_labels"] or "[]"),
+            "decision": row["decision"],
+            "decision_reason": row["decision_reason"],
+            "content": bytes(row["content"]),
+            "created_at": row["created_at"],
+            "decided_at": row["decided_at"],
+            "retention_until": row["retention_until"],
+        }
+
+    _MEDIA_COLUMNS = (
+        "id", "tenant_id", "user_id", "sha256", "mime", "size", "state",
+        "scan_labels", "decision", "decision_reason", "content", "created_at",
+        "decided_at", "retention_until",
+    )
+
+    def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Same contract as the memory adapter, enforced by the schema.
+
+        The ``WHERE`` on the upsert makes a cross-tenant id re-use a no-op
+        instead of a silent move: the row keeps its original ``tenant_id``, the
+        update touches nothing, and the caller gets the same ``ValueError`` the
+        memory adapter raises. A duplicate ``(tenant_id, sha256)`` surfaces as
+        the driver's UNIQUE violation, translated here so both adapters refuse
+        in one vocabulary.
+        """
+
+        columns = self._MEDIA_COLUMNS
+        updates = ", ".join(f"{name} = excluded.{name}" for name in columns[1:])
+        sql = (
+            f"INSERT INTO media_assets ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)}) "
+            f"ON CONFLICT(id) DO UPDATE SET {updates} "
+            "WHERE media_assets.tenant_id = excluded.tenant_id"
+        )
+        params = (
+            asset["id"],
+            asset["tenant_id"],
+            asset.get("user_id", ""),
+            asset["sha256"],
+            asset["mime"],
+            int(asset["size"]),
+            asset["state"],
+            json.dumps(list(asset.get("scan_labels") or [])),
+            asset.get("decision", ""),
+            asset.get("decision_reason", ""),
+            bytes(asset["content"]),
+            float(asset["created_at"]),
+            asset.get("decided_at"),
+            float(asset["retention_until"]),
+        )
+        try:
+            written = self._execute_count(sql, params)
+        except Exception as exc:  # re-raised unless it is a uniqueness one
+            if _is_unique_violation(exc):
+                raise ValueError(_MEDIA_DIGEST_TAKEN) from exc
+            raise
+        if not written:
+            raise ValueError(_MEDIA_ID_TAKEN)
+
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM media_assets WHERE id = ?", (str(asset_id),)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM media_assets WHERE id = ? AND tenant_id = ?",
+                (str(asset_id), str(tenant_id)),
+            )
+        return None if row is None else self._media_from_row(row)
+
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM media_assets WHERE tenant_id = ? AND sha256 = ?",
+            (str(tenant_id), str(sha256)),
+        )
+        return None if row is None else self._media_from_row(row)
+
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if state is None:
+            rows = self._fetchall(
+                "SELECT * FROM media_assets WHERE tenant_id = ? "
+                "ORDER BY created_at DESC, id",
+                (str(tenant_id),),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM media_assets WHERE tenant_id = ? AND state = ? "
+                "ORDER BY created_at DESC, id",
+                (str(tenant_id), str(state)),
+            )
+        return [self._media_from_row(row) for row in rows]
+
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]:
+        """One conditional ``UPDATE``: the row either moves or stays put.
+
+        The ``state IN (...)`` predicate is the claim. A loser's update matches
+        no row and answers ``None``, so it writes no review row; two interleaved
+        decisions cannot both commit because the second one's ``state`` no
+        longer matches what it read.
+        """
+
+        wanted = tuple(str(state) for state in from_states)
+        if not wanted:
+            return None
+        marks = ", ".join("?" for _ in wanted)
+        sql = (
+            "UPDATE media_assets SET state = ?, decision = ?, "
+            "decision_reason = ?, decided_at = ? "
+            f"WHERE id = ? AND tenant_id = ? AND state IN ({marks})"
+        )
+        params = (
+            str(to_state),
+            str(decision),
+            str(decision_reason),
+            float(decided_at),
+            str(asset_id),
+            str(tenant_id),
+            *wanted,
+        )
+        if not self._execute_count(sql, params):
+            return None
+        return self.get_media_asset(asset_id, tenant_id)
+
+    @staticmethod
+    def _media_review_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "asset_id": row["asset_id"],
+            "queue": row["queue"],
+            "state": row["state"],
+            "reviewer": row["reviewer"],
+            "decision": row["decision"],
+            "note": row["note"],
+            "decision_id": row["decision_id"],
+            "created_at": row["created_at"],
+            "decided_at": row["decided_at"],
+        }
+
+    def save_media_review(self, review: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT INTO media_reviews (id, tenant_id, asset_id, queue, state, "
+            "reviewer, decision, note, decision_id, created_at, decided_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET state = excluded.state, "
+            "decision = excluded.decision, note = excluded.note, "
+            "decided_at = COALESCE(excluded.decided_at, "
+            "media_reviews.decided_at)",
+            (
+                review["id"],
+                review.get("tenant_id", "default"),
+                review["asset_id"],
+                review["queue"],
+                review["state"],
+                review["reviewer"],
+                review["decision"],
+                review.get("note", ""),
+                review["decision_id"],
+                float(review["created_at"]),
+                review.get("decided_at"),
+            ),
+        )
+
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM media_reviews WHERE id = ?", (str(review_id),)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM media_reviews WHERE id = ? AND tenant_id = ?",
+                (str(review_id), str(tenant_id)),
+            )
+        return None if row is None else self._media_review_from_row(row)
+
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [str(tenant_id)]
+        for column, value in (
+            ("asset_id", asset_id),
+            ("queue", queue),
+            ("state", state),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(str(value))
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(
+            f"SELECT * FROM media_reviews WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC, id LIMIT ?",
+            tuple(params),
+        )
+        return [self._media_review_from_row(row) for row in rows]
+
+    _MEDIA_TRANSITION_FIELDS = frozenset(
+        {"state", "scan_labels", "decision", "decision_reason", "decided_at"}
+    )
+
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        fields = [name for name in changes if name in self._MEDIA_TRANSITION_FIELDS]
+        if not fields or not expected_states:
+            return None
+        values: List[Any] = []
+        assignments = []
+        for name in fields:
+            value = changes[name]
+            if name == "scan_labels":
+                value = json.dumps(list(value or []))
+            assignments.append(f"{name} = ?")
+            values.append(value)
+        placeholders = ", ".join("?" for _ in expected_states)
+        values.extend([str(asset_id), str(tenant_id), *map(str, expected_states)])
+        updated = self._execute_count(
+            f"UPDATE media_assets SET {', '.join(assignments)} "
+            f"WHERE id = ? AND tenant_id = ? AND state IN ({placeholders})",
+            tuple(values),
+        )
+        if updated == 0:
+            return None
+        return self.get_media_asset(asset_id, tenant_id)
 
     def resolve_moderation(
         self,
@@ -10829,6 +12123,17 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 (user_id, user_id),
             ),
             (
+                "media_reviews",
+                "DELETE FROM media_reviews WHERE asset_id IN "
+                "(SELECT id FROM media_assets WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "media_assets",
+                "DELETE FROM media_assets WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
                 "traces",
                 "DELETE FROM turn_traces WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
@@ -10910,6 +12215,12 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             (
                 "scenes",
                 "DELETE FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "conversations",
+                "DELETE FROM persona_exposures WHERE conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id,),
             ),

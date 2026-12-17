@@ -567,6 +567,8 @@ set. A complete commented template lives in [`.env.example`](https://github.com/
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | request timeout, seconds |
 | `LARES_MODEL_MAX_TOKENS` | `2048` | output budget; a cut reply fails as `model_truncated` |
+| `LARES_MODEL_CONTINUATIONS` | `0` | extra calls that finish a cut reply (`0..8`), opt-in |
+| `LARES_MODEL_REQUIRED` | `false` | `1` refuses to start without a provider instead of serving the demo |
 | `LARES_MODEL_RETRIES` | `2` | retries on transient upstream failure |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
@@ -674,7 +676,7 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | POST | `/v1/memories/undo` | restore a soft delete inside the 24-hour window |
 | GET / POST | `/v1/memories/do-not-remember` | list or add write-admission rules |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove a rule |
-| GET | `/v1/relationships/:characterId` | affinity and level |
+| GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history |
 | GET | `/v1/events` | life-log events (`session_id`, `limit`) |
@@ -932,6 +934,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | [`docs/MCP.md`](MCP.md) | MCP stdio transport, tools, resources, audit |
 | [`docs/SDK.md`](SDK.md) | Python SDK: install, auth, streaming, errors, drift check |
 | [`docs/OPERATIONS.md`](OPERATIONS.md) | configuration, Docker, Postgres, runbook |
+| [`docs/COMPLIANCE.md`](COMPLIANCE.md) | signed safety-policy pack: artifacts, gate, verification |
 | [`docs/COMPANIONBENCH.md`](COMPANIONBENCH.md) | checks, thresholds, judge port |
 | [`docs/ROADMAP.md`](ROADMAP.md) | phases, gates, budget, risks |
 
