@@ -227,6 +227,14 @@ recent event log with `GET /v1/relationships/{characterId}` or
 
 `App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
 
+Explicit dialogue acts are mapped by `lares/relationship_acts.py` and
+`App.apply_dialogue_act(...)` over the same transition table: conservative
+English and Chinese cues cover promise kept/broken, vulnerability, conflict,
+apology (repair), boundary violation, and milestone. Harm cues outrank an
+apology in the same utterance, negated or ambiguous text yields no act, the
+classification decision is audited, and deltas still pass through the shared
+guards.
+
 ## Relationship reset
 
 User correction requires explicit confirmation: `App.reset_relationship(...)`
