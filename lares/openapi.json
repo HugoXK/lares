@@ -47,6 +47,9 @@
     },
     {
       "name": "admin"
+    },
+    {
+      "name": "worlds"
     }
   ],
   "security": [
@@ -3107,6 +3110,35 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/worlds/{worldId}/facts": {
+      "get": {
+        "tags": [
+          "worlds"
+        ],
+        "summary": "One world's facts for the caller's tenant (operator read)",
+        "parameters": [
+          {
+            "name": "worldId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The world and its facts in timeline order"
+          },
+          "403": {
+            "description": "The admin role or the world:read scope is required"
+          },
+          "404": {
+            "description": "No such world in the caller's tenant"
           }
         }
       }
