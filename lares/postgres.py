@@ -1299,6 +1299,15 @@ class PostgresRepository(SqliteRepository):
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
     )
 
+    def _lock_persona_character(self, character_id: str) -> None:
+        # #28: a reviewed apply reads the current base, then inserts; two
+        # connections can otherwise both pass the base check and create
+        # different versions with the same semver. Held to transaction end.
+        self._fetchone(
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"persona-patch:{character_id}",),
+        )
+
     def save_character(self, character: Dict[str, Any]) -> None:
         self._upsert(
             "characters",

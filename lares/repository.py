@@ -74,6 +74,15 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .persona_patch import (
+    PersonaPatchError as PersonaPatchError,
+)
+from .persona_patch import (
+    merge_persona_spec,
+    normalize_persona_patch,
+    patch_changes,
+    persona_patch_review_hash,
+)
 from .relationship_policy import plan_transition
 from .runtime import LarState
 from .store import _is_unique_violation
@@ -310,6 +319,13 @@ class PersonaVersionNotFound(LookupError):
     def __init__(self, version_id: str) -> None:
         super().__init__(f"persona version not found: {version_id}")
         self.version_id = version_id
+
+
+class PersonaPatchConflict(ValueError):
+    """A persona patch does not match its reviewed preview or current base (#28)."""
+
+    def __init__(self, message: str = "persona patch conflicts with current state") -> None:
+        super().__init__(message)
 
 
 class _PersonaBulkConflict(Exception):
@@ -1490,6 +1506,8 @@ class _PersonaVersionStore:
         character_id = str(character_id or "")
         if not character_id or not isinstance(spec, dict):
             raise ValueError("character_id must be set, spec an object")
+        if str(notes or "").startswith("rollback:"):
+            raise ValueError("stored notes cannot use the reserved 'rollback:' prefix")
         existing = self._persona_find(character_id, canonical_spec_hash(spec))
         if existing is not None:
             return existing
@@ -1520,6 +1538,90 @@ class _PersonaVersionStore:
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(self._persona_rows(character_id),
                       key=lambda row: (row["created_at"], row["id"]))
+
+    def _lock_persona_character(self, character_id: str) -> None:
+        """Serialise reviewed patch applies per character in this adapter."""
+
+        return None
+
+    def _patch_preview(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        base = self.get_persona_version(str(base_version_id or ""))
+        if base["character_id"] != character_id:
+            raise PersonaVersionNotFound(str(base_version_id))
+        rows = self.list_persona_versions(character_id)
+        if not rows or rows[-1]["id"] != base["id"]:
+            raise PersonaPatchConflict(
+                "base persona version is no longer current; preview again"
+            )
+        clean = normalize_persona_patch(patch)
+        candidate = merge_persona_spec(base["spec"], clean)
+        spec_hash = canonical_spec_hash(candidate)
+        existing = None
+        for row in rows:
+            if row["spec_hash"] == spec_hash and not str(
+                row.get("notes") or ""
+            ).startswith("rollback:"):
+                existing = row
+                break
+        semver = (
+            existing["semver"] if existing is not None
+            else next_persona_semver(
+                (row["semver"] for row in rows),
+                previous=latest_persona_spec(rows), spec=candidate,
+            )
+        )
+        reviewed = persona_patch_review_hash(
+            character_id, base["id"], base["spec_hash"], clean, spec_hash
+        )
+        return {
+            "character_id": character_id,
+            "base_version_id": base["id"],
+            "base_spec_hash": base["spec_hash"],
+            "patch": clean,
+            "spec": candidate,
+            "spec_hash": spec_hash,
+            "changes": patch_changes(base["spec"], candidate),
+            "semver": semver,
+            "existing_version_id": existing["id"] if existing is not None else None,
+            "reviewed_hash": reviewed,
+        }
+
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        """Read-only preview of a patch, bound to a reviewable hash (#28)."""
+
+        return self._patch_preview(character_id, base_version_id, patch)
+
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]:
+        """Apply only the exact patch a reviewer previewed (#28)."""
+
+        if not isinstance(reviewed_hash, str) or not reviewed_hash.strip():
+            raise PersonaPatchConflict("reviewed_hash is required")
+        with self.transaction():
+            self._lock_persona_character(str(character_id or ""))
+            preview = self._patch_preview(character_id, base_version_id, patch)
+            if preview["reviewed_hash"] != reviewed_hash.strip():
+                raise PersonaPatchConflict(
+                    "patch does not match the reviewed preview; preview again"
+                )
+            if preview["existing_version_id"] is not None:
+                return self.get_persona_version(preview["existing_version_id"])
+            return self.save_persona_version(
+                character_id=preview["character_id"],
+                spec=preview["spec"],
+                semver=preview["semver"],
+                created_by=created_by,
+                notes=notes,
+            )
 
 
 _PERSONA_EXPERIMENT_FIELDS = (
@@ -2961,6 +3063,13 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
     def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]: ...
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]: ...
     def save_persona_experiment(
         self, *, character_id: str, payload: Mapping[str, Any],
         created_by: str = "system",

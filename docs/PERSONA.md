@@ -337,3 +337,17 @@ identity and reply text, marked as data.
 ## 13. Experiment reports
 
 `lares.experiment_report.experiment_report` joins an experiment definition to stored exposure rows and optional conversation outcomes. Each exposure is re-derived with `verify_assignment`; stale definition hashes, wrong algorithms, unknown arms, mismatched versions, duplicate ids/conversations, malformed timestamps and outcomes for unexposed conversations raise typed `ExperimentReportError`. The report returns per-arm configured weight share, observed exposure share and delta, outcome counts, and per-metric mean/n (booleans become 1/0 rates; missing metrics report n=0 with mean `None`), never conversation ids.
+
+
+## Reviewed persona patches
+
+`preview_persona_patch(character_id, base_version_id, patch)` applies a
+JSON-merge-patch mapping to the current immutable version without writing,
+validates canon, reports the changed top-level fields, the resulting spec and
+semver, and binds the preview to a `reviewed_hash` (base version, base hash,
+normalised patch and candidate hash). `apply_persona_patch` requires that hash
+inside one repository transaction and refuses with `PersonaPatchConflict` when
+the base is no longer current or the hash differs, so a stale or edited review
+cannot be applied. Malformed patches, no-op patches and canon conflicts raise
+`PersonaPatchError`; a candidate identical to an existing version returns that
+row instead of creating a duplicate.

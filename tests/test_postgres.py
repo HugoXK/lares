@@ -9,7 +9,11 @@ from unittest import mock
 
 import test_outbox
 from test_outbox import AdapterFailureContract, event
-from test_repository import RepositoryContract, ShareContract
+from test_repository import (
+    PersonaVersionContract,
+    RepositoryContract,
+    ShareContract,
+)
 
 from lares import apikeys
 from lares.app import App
@@ -32,6 +36,7 @@ from lares.postgres import (
 from lares.repository import (
     SCHEMA_VERSION,
     InMemoryRepository,
+    PersonaPatchConflict,
     _json_references_user,
 )
 from lares.store import create_key_record, revoke_key
@@ -152,7 +157,9 @@ class _FaultyConnection:
 @unittest.skipUnless(
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
-class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class PostgresRepositoryTests(
+    RepositoryContract, PersonaVersionContract, ShareContract, unittest.TestCase
+):
     def make_repo(self):
         from lares.postgres import PostgresRepository
 
@@ -195,6 +202,73 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         self.assertEqual((applied, repo.get_relationship("c_dsar", "u_dsar"),
                           repo.list_relationship_events("c_dsar", "u_dsar"),
                           erased.get("relationships")), ([True], None, [], 2))
+
+    def test_concurrent_patch_apply_keeps_one_reviewed_result(self):
+        first = self.repo
+        second = PostgresRepository(DSN)
+        self.addCleanup(second.close)
+        character_id = "chr_patch_race_postgres"
+        base = first.save_persona_version(
+            character_id=character_id, spec={"voice": "dry"})
+        warm = first.preview_persona_patch(
+            character_id, base["id"], {"voice": "warm"})
+        cold = first.preview_persona_patch(
+            character_id, base["id"], {"voice": "cold"})
+
+        # Pause each connection after it has checked the current base and
+        # before it inserts. Without a per-character lock both pass the check,
+        # then both insert different 1.0.1 rows. With the lock, only the winner
+        # reaches the barrier; its 2s timeout lets it commit and the other
+        # re-checks the now-moved base.
+        gate = threading.Barrier(2)
+
+        def pause_after_preview(repo):
+            original = repo._patch_preview
+
+            def wrapped(*args, **kwargs):
+                preview = original(*args, **kwargs)
+                try:
+                    gate.wait(timeout=2.0)
+                except threading.BrokenBarrierError:
+                    pass
+                return preview
+
+            repo._patch_preview = wrapped
+
+        pause_after_preview(first)
+        pause_after_preview(second)
+        results, errors = [], []
+        start = threading.Barrier(2)
+
+        def worker(repo, patch, reviewed_hash):
+            try:
+                start.wait(timeout=5)
+                results.append(repo.apply_persona_patch(
+                    character_id, base["id"], patch,
+                    reviewed_hash=reviewed_hash))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker,
+                             args=(first, {"voice": "warm"},
+                                   warm["reviewed_hash"])),
+            threading.Thread(target=worker,
+                             args=(second, {"voice": "cold"},
+                                   cold["reviewed_hash"])),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], PersonaPatchConflict)
+        rows = first.list_persona_versions(character_id)
+        self.assertEqual([row["semver"] for row in rows], ["1.0.0", "1.0.1"])
+        self.assertEqual(rows[0]["spec"], {"voice": "dry"})
+        self.assertEqual(rows[1]["id"], results[0]["id"])
 
     def test_index_mode_reports_json_or_pgvector(self):
         # #461: the mode is reported by the adapter's own probe, so this runs
