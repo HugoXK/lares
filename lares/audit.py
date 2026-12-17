@@ -195,6 +195,7 @@ def verify_chain(
     anchors: Optional[Mapping[str, str]] = None,
     allow_truncated_head: bool = False,
     allow_gaps: bool = False,
+    expected_start: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify a ledger range and name the first divergence.
 
@@ -233,6 +234,21 @@ def verify_chain(
         "last_hash": str(ordered[-1].get("hash", "")) if ordered else None,
         "first_divergence": None,
     }
+    if expected_start is not None:
+        first_seq = _seq_or_none(ordered[0]) if ordered else None
+        if first_seq != expected_start:
+            result["ok"] = False
+            result["first_divergence"] = _divergence(
+                expected_start,
+                REASON_GAP,
+                None,
+                "requested range starts at seq %d, first row is %s"
+                % (
+                    expected_start,
+                    "missing" if first_seq is None else first_seq,
+                ),
+            )
+            return result
     if not ordered:
         return result
 

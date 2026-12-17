@@ -1038,7 +1038,11 @@ def _audit_ledger(args: argparse.Namespace) -> int:
     try:
         rows = repository.iter_audit(from_seq, to_seq)
         if args.action == "verify":
-            report = audit.verify_chain(rows, allow_truncated_head=from_seq != 1)
+            report = audit.verify_chain(
+                rows,
+                allow_truncated_head=from_seq != 1,
+                expected_start=from_seq,
+            )
             if args.json:
                 print(
                     json.dumps(report, ensure_ascii=False, sort_keys=True)
@@ -1069,6 +1073,23 @@ def _audit_ledger(args: argparse.Namespace) -> int:
         if not rows:
             print(
                 "error: no audit rows in the requested range", file=sys.stderr
+            )
+            return 1
+        boundary = audit.verify_chain(
+            rows,
+            allow_truncated_head=from_seq != 1,
+            expected_start=from_seq,
+        )
+        if not boundary["ok"]:
+            divergence = boundary["first_divergence"]
+            print(
+                "error: audit chain BROKEN at seq %s: %s (%s)"
+                % (
+                    divergence["seq"],
+                    divergence["reason"],
+                    divergence["detail"],
+                ),
+                file=sys.stderr,
             )
             return 1
         try:

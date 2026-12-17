@@ -149,6 +149,32 @@ class AuditCliTests(unittest.TestCase):
         self.assertIn("no audit rows", err)
         self.assertFalse(os.path.exists(out))
 
+    def test_a_deleted_requested_first_row_is_a_gap_for_verify_and_export(self):
+        self._tamper("DELETE FROM audit_ledger WHERE seq = 3")
+        code, out, err = self._run("verify", "--from", "3", "--json")
+        self.assertEqual(code, 1)
+        report = json.loads(out)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_seq"], 4)
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+        self.assertEqual(report["first_divergence"]["seq"], 3)
+
+        out_path = os.path.join(self.dir, "missing-start.jsonl")
+        code, _, err = self._run("export", "--from", "3", "--out", out_path)
+        self.assertEqual(code, 1)
+        self.assertIn("BROKEN at seq 3: gap", err)
+        self.assertFalse(os.path.exists(out_path))
+        self.assertFalse(os.path.exists(out_path + ".manifest.json"))
+
+    def test_an_empty_verify_range_is_a_gap_at_the_requested_start(self):
+        code, out, err = self._run("verify", "--from", "9", "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        report = json.loads(out)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+        self.assertEqual(report["first_divergence"]["seq"], 9)
+
     def test_bad_ranges_and_a_missing_action_are_usage_errors(self):
         self.assertEqual(self._run("verify", "--from", "0")[0], 2)
         self.assertEqual(self._run("verify", "--from", "4", "--to", "2")[0], 2)

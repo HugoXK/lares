@@ -543,8 +543,9 @@ record.
   cannot fork a tenant's chain, including the first two rows of a tenant with
   no tail to lock. `iter_audit` filters by sequence range, tenant and limit.
   `prune_events` never touches the table, pinned by the shared contract test.
-  The events are not wired to it yet and no CLI exists; those are the next
-  slices.
+  The events are not wired to it yet; that is the next slice. `lares audit
+  verify` and `lares audit export` provide the read-only CLI over the ledger
+  range.
 
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and

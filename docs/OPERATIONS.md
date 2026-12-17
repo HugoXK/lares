@@ -1739,6 +1739,28 @@ visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
 
+### Audit chain verification and export
+
+`lares audit verify [--from N] [--to N] [--json]` walks the audit ledger over a
+global sequence range and checks each tenant's hash chain. Exit `0` means the
+requested range verifies, `1` means the chain is broken or the requested first
+row is missing (`first_divergence` names `gap`, `orphan`, or `hash_mismatch`),
+and `2` is a usage error (`--from` below 1 or `--to` before `--from`). `--json`
+prints one report object: `ok`, `count`, `first_seq`, `last_seq`, `last_hash`,
+`tenants`, and `first_divergence`.
+
+`lares audit export [--from N] [--to N] --out PATH [--json]` writes JSONL rows
+to `PATH` plus an adjacent `PATH.manifest.json`, both mode `0600`. The manifest
+pins `first_seq`, `last_seq`, `last_hash`, and `count`; a mid-chain bundle
+starts at a non-genesis `first_seq` and carries that anchor in place of the
+full history, so verification checks the bundle against the manifest rather
+than expecting `GENESIS`. A deletion at the requested `--from` boundary is
+rejected with exit `1` before any output is created, and a bundle that does not
+verify is removed rather than left behind. Write failures exit `2`. Rows after
+the last returned row (a truncated tail) cannot be detected from the range
+alone without an external anchor; signed anchors remain the separate #47
+follow-up.
+
 ### Persona version operations
 
 `lares persona diff --from <version> --to <version> [--json]` prints the
