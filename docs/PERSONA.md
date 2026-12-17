@@ -211,3 +211,7 @@ dimension values are attached to the `chat.turn` trace
 instruction so replay reproduces the prompt after live state changes.
 Regeneration refreshes the posture before the model call. Refused turns write
 no relationship state.
+
+## Persona spec schema upcasters
+
+Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
