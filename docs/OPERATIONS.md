@@ -1858,7 +1858,7 @@ Three existing security paths are chained:
 | event_type | Source | Actor | Payload |
 | --- | --- | --- | --- |
 | `auth.failure` | a `401` from `_authenticate` | `anonymous` | `code` only |
-| `moderation.decision` | every `append_moderation` caller: report, block, output screening, self-harm support | the report's `reporter_id` | `moderation_id`, `action`, `content_type`, `content_id`, `labels` |
+| `moderation.decision` | every `append_moderation` caller: report, block, output screening, self-harm support | the report's `reporter_id` (identifier-shaped, otherwise a `sha256:` digest) | `moderation_id`, `action`, `content_type`, `content_id`, `labels` |
 | `billing.webhook` | the stored `billing.webhook` event | the provider, e.g. `stripe` | `record_id`, provider `event_id`, type, `duplicate` |
 
 The projections are allowlists. Message text, request bodies, headers, tokens,
@@ -1866,10 +1866,32 @@ and the free-text moderation `reason` never enter the ledger. An authentication
 failure has no verified tenant, so it is chained under the explicit
 `unauthenticated` sentinel rather than guessed from the rejected token.
 
-A moderation or billing write fails if its ledger append fails: the action does
-not report success without evidence. The `401` path is the exception by design:
-the request is already refused, so a broken ledger is logged at error level and
-the denial is still returned.
+Every projected string is identifier-shaped or a digest. Identifier-shaped means
+one run of `[A-Za-z0-9._:+-]` starting with a letter or digit: digests, UUIDs,
+timestamps, opaque ids and already-tokenized `sha256:<hex>` values pass unchanged.
+Anything else -- caller `reporter_id` prose or a display name, an email address
+or URL in a `label`, free-text `content_id`, a provider field containing spaces
+-- is stored as `sha256:<hex>` of its UTF-8 text. The raw value stays in the
+erasable `moderation_logs` row (or webhook event) and only the id or digest
+reaches the immortal ledger; an already-hashed token is never hashed twice.
+The repository rejects a non-identifier `actor` as a second line of defence, so
+no caller can write prose into that column by bypassing the projection.
+
+Moderation and block writes commit together with their ledger row, as do a
+payment webhook's subscription/transaction state, its `billing.webhook` event
+and the ledger row, and a traced event's event, outbox pointer and ledger row.
+Either both halves land or neither does: SQLite and Postgres reuse the caller's
+transaction for the audit append, and the in-memory adapter snapshots the same
+collections. The `401` path is the exception by design: the request is already
+refused, so a broken ledger is logged at error level and the denial is still
+returned.
+
+The `401` path also has an accepted cost: every failed authentication appends
+one `auth.failure` row to the shared `unauthenticated` chain, with no sampling
+or in-process rate limit. An unauthenticated attacker can therefore grow that
+chain and contend for the global `seq`; operators should rate-limit `401`
+responses at the gateway. Dropping rows would lose evidence of a probe, so
+sampling or partitioning the unauthenticated chain is a follow-up on #47.
 
 ```bash
 # Verify the whole chain, or a range. Exit 0 is clean, 1 is broken, 2 is usage.

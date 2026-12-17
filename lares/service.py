@@ -48,6 +48,7 @@ from .age import AgeGateRefused
 from .atrest import AT_REST_ENV
 from .atrest import OFF as AT_REST_OFF
 from .atrest import SEAL as AT_REST_SEAL
+from .audit import ledger_token, ledger_token_or_none
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -10694,16 +10695,18 @@ class App:
             tolerance=self.webhook_tolerance,
             now=now,
         )
-        result = handle_stripe_event(event, self.repo, now=now)
-        self._append_event(
-            "billing.webhook",
-            {
-                "provider": "stripe",
-                "event_id": result.get("event_id"),
-                "type": result.get("type"),
-                "duplicate": result.get("duplicate", False),
-            },
-        )
+        with self.repo.transaction():
+            result = handle_stripe_event(event, self.repo, now=now)
+            self._append_event(
+                "billing.webhook",
+                {
+                    "provider": "stripe",
+                    "event_id": result.get("event_id"),
+                    "type": result.get("type"),
+                    "duplicate": result.get("duplicate", False),
+                },
+                _in_transaction=True,
+            )
         return 200, result
 
     # --------------------------------------------------------------- moderation
@@ -10739,19 +10742,20 @@ class App:
         user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
         target_id = require_str(payload, "target_id", max_length=MAX_USER_ID)
         tenant_id = current_tenant()
-        self.repo.add_block(user_id, target_id, tenant_id=tenant_id)
-        self._record_moderation(
-            {
-                "tenant_id": tenant_id,
-                "content_type": "user",
-                "content_id": target_id,
-                "action": "block",
-                "labels": [],
-                "reporter_id": user_id,
-                "reason": optional_str(payload, "reason", max_length=MAX_REASON),
-                "created_at": self.now(),
-            }
-        )
+        with self.repo.transaction():
+            self.repo.add_block(user_id, target_id, tenant_id=tenant_id)
+            self._write_moderation(
+                {
+                    "tenant_id": tenant_id,
+                    "content_type": "user",
+                    "content_id": target_id,
+                    "action": "block",
+                    "labels": [],
+                    "reporter_id": user_id,
+                    "reason": optional_str(payload, "reason", max_length=MAX_REASON),
+                    "created_at": self.now(),
+                }
+            )
         return {"blocked": True, "user_id": user_id, "target_id": target_id}
 
     def list_moderation(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -11117,23 +11121,32 @@ class App:
         payload = stored.get("payload") or {}
         self._append_audit(
             event_type,
-            str(payload.get("provider") or "system"),
+            ledger_token(str(payload.get("provider") or "system")),
             {
-                "record_id": stored.get("id"),
-                "event_id": payload.get("event_id"),
-                "type": payload.get("type"),
+                "record_id": ledger_token_or_none(stored.get("id")),
+                "event_id": ledger_token_or_none(payload.get("event_id")),
+                "type": ledger_token_or_none(payload.get("type")),
                 "duplicate": bool(payload.get("duplicate")),
             },
             created_at=stored.get("created_at"),
         )
 
     def _record_moderation(self, log: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a moderation decision and its ledger row in one transaction."""
+
+        with self.repo.transaction():
+            return self._write_moderation(log)
+
+    def _write_moderation(self, log: Dict[str, Any]) -> Dict[str, Any]:
         """Store a moderation decision and chain its id-and-labels projection.
 
         Every moderation caller goes through here, so report, block, output
         screening and self-harm support all leave the same evidence shape. The
         free-text ``reason`` stays in ``moderation_logs`` and never enters the
-        ledger.
+        ledger. The ledger projection keeps only identifier-shaped tokens:
+        caller prose (a display name, an email address or URL in a label, a
+        free-text content id) is stored as a ``sha256:`` digest, while the raw
+        value remains in the erasable moderation row (#47 R3 F1/F2/F3).
         """
 
         value = dict(log)
@@ -11141,16 +11154,14 @@ class App:
         value.setdefault("tenant_id", current_tenant())
         value.setdefault("created_at", self.now())
         self.repo.append_moderation(value)
-        from .audit import ledger_token
-
         self._append_audit(
             "moderation.decision",
-            str(value.get("reporter_id") or "system"),
+            ledger_token(str(value.get("reporter_id") or "system")),
             {
-                "moderation_id": value["id"],
-                "action": value.get("action"),
-                "content_type": value.get("content_type"),
-                "content_id": value.get("content_id"),
+                "moderation_id": ledger_token(value["id"]),
+                "action": ledger_token_or_none(value.get("action")),
+                "content_type": ledger_token_or_none(value.get("content_type")),
+                "content_id": ledger_token_or_none(value.get("content_id")),
                 "labels": [
                     ledger_token(label) for label in value.get("labels") or []
                 ],
@@ -11166,6 +11177,7 @@ class App:
         payload: Dict[str, Any],
         *,
         session_id: Optional[str] = None,
+        _in_transaction: bool = False,
     ) -> Dict[str, Any]:
         """Append the audit event and route its webhook fan-out exactly once.
 
@@ -11212,7 +11224,8 @@ class App:
                 )
             return stored
         tenant_id = current_tenant()
-        with self.repo.transaction():
+
+        def write_traced() -> Dict[str, Any]:
             stored = self.repo.append_event(record)
             # #67: a traced event takes the outbox path, so the switch has to be
             # consulted here too -- resolving it before the transaction is what
@@ -11229,8 +11242,15 @@ class App:
                         "payload": {"event_id": stored["id"], "user_id": user_id},
                     }
                 )
-        self._audit_event(stored)
-        return stored
+            # #47 R3 F3: the ledger row joins the event/outbox transaction so a
+            # failed append cannot leave a stored event with no evidence.
+            self._audit_event(stored)
+            return stored
+
+        if _in_transaction:
+            return write_traced()
+        with self.repo.transaction():
+            return write_traced()
 
     # -------------------------------------------------------------------- meta
     def _overload_error(

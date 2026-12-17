@@ -2380,6 +2380,41 @@ class RepositoryContract:
             )
         self.assertEqual(self.repo.iter_audit(), [])
 
+    def test_audit_rejects_a_prose_actor(self):
+        with self.assertRaises(BadRequest):
+            self.repo.append_audit(
+                {
+                    "tenant_id": "t",
+                    "event_type": "e",
+                    "actor": "Alice Smith, alice@example.com",
+                    "payload": {},
+                }
+            )
+        self.assertEqual(self.repo.iter_audit(), [])
+
+    def test_audit_joins_an_existing_transaction_and_rolls_back_with_it(self):
+        # #47 R3 F3: a moderation write and its ledger row are one transaction,
+        # and append_audit must not try to open a nested one.
+        with self.assertRaises(RuntimeError):
+            with self.repo.transaction():
+                self.repo.append_moderation(
+                    {
+                        "id": "mod_tx_1",
+                        "tenant_id": "t1",
+                        "content_type": "message",
+                        "content_id": "msg_1",
+                        "action": "report",
+                        "labels": [],
+                        "reporter_id": "user_1",
+                        "reason": None,
+                        "created_at": 1.0,
+                    }
+                )
+                self._audit("t1")
+                raise RuntimeError("rollback")
+        self.assertEqual(self.repo.list_moderation(tenant_id="t1"), [])
+        self.assertEqual(self.repo.iter_audit(), [])
+
     def test_a_tenant_export_verifies_with_gaps_allowed(self):
         # A tenant-scoped read has holes where other tenants sit; the chain it
         # returns is still intact, which is what an export needs to prove (#47 F2).

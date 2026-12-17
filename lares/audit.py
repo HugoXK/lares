@@ -57,9 +57,11 @@ MAX_AUDIT_PAYLOAD_STRING = 256
 #: A stored string is a token, not a sentence: identifier-shaped means one run
 #: of id characters starting with a letter or digit. Digests, UUIDs, ISO
 #: timestamps and ``conv_<hex>`` ids all fit; prose (whitespace, commas, quotes,
-#: sentence punctuation) does not, which is what keeps a card number someone
-#: typed into a note out of a table that can never be erased.
-_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+@/=-]{0,199}\Z")
+#: sentence punctuation) does not, and ``@``/``/``/``=`` are excluded so an
+#: email address or URL cannot pass as an id. That is what keeps a card number
+#: or contact detail someone typed into a note out of a table that can never be
+#: erased.
+_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,199}\Z")
 
 REASON_HASH = "hash_mismatch"
 REASON_GAP = "gap"
@@ -120,18 +122,34 @@ def payload_problem(payload: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def is_ledger_token(value: Any) -> bool:
+    """True when ``value`` is identifier-shaped and may enter the ledger raw."""
+
+    return isinstance(value, str) and bool(_IDENTIFIER_SHAPE.match(value))
+
+
 def ledger_token(value: Any) -> str:
     """A label that may enter the ledger: ids pass, anything else is a hash.
 
     Moderation labels can be caller-supplied text or canon regex patterns.
     Storing those verbatim in the immortal ledger would keep text a subject
-    may ask to erase; a digest keeps the row linkable without the text.
+    may ask to erase; a digest keeps the row linkable without the text. An
+    already-hashed ``sha256:<hex>`` token is identifier-shaped, so it passes
+    through unchanged rather than being hashed again.
     """
 
     text = str(value)
-    if text and _IDENTIFIER_SHAPE.match(text):
+    if is_ledger_token(text):
         return text
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def ledger_token_or_none(value: Any) -> Optional[str]:
+    """Like :func:`ledger_token`, but keeps a missing projection field null."""
+
+    if value is None:
+        return None
+    return ledger_token(value)
 
 
 def hashed_document(entry: Mapping[str, Any]) -> Dict[str, Any]:
