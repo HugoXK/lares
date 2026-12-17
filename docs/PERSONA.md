@@ -152,6 +152,18 @@ outcome.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
 
+## 9. Persona A/B experiments
+
+`lares/experiments.py` defines deterministic assignment for persona-version
+experiments: a named, optionally salted set of 2-20 weighted arms, each naming
+a distinct immutable version. Arms normalise by name, so order never changes
+`definition_hash`. Assignment hashes the version, salt, name and conversation
+id into weighted spans without clocks or process state, so a conversation
+keeps its arm across restarts. `assignment_record` returns the exposure fields
+(`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
+`verify_assignment` re-checks a stored exposure. Invalid definitions raise
+`ExperimentError`.
+
 Operators can inspect the stored state, its decayed view, and the decoded recent
 event log with `GET /v1/relationships/{characterId}`.
 
