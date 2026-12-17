@@ -153,6 +153,64 @@ def _matched(wanted: Sequence[str], terms: Set[str], prefixes: Set[str]) -> List
     return [term for term in wanted if _matches(term, terms, prefixes)]
 
 
+def prepare(facts: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Pre-derive each fact's squashed form and terms, once per turn.
+
+    A stream scans the growing reply many times against the same rows, so the
+    per-fact work — which never changes — is lifted out of the scan.
+    """
+
+    prepared: List[Dict[str, Any]] = []
+    for fact in facts:
+        fact_id = str(fact.get("id") or "")
+        text = str(fact.get("fact") or "").strip()
+        if not fact_id or not text:
+            continue
+        terms = salient_terms(text)
+        prepared.append({
+            "fact_id": fact_id, "squashed": squash(text), "terms": terms,
+        })
+    return prepared
+
+
+def scan_prepared(
+    reply: str,
+    prepared: Sequence[Mapping[str, Any]],
+    *,
+    threshold: float = DEFAULT_THRESHOLD,
+    min_terms: int = DEFAULT_MIN_TERMS,
+) -> List[Dict[str, Any]]:
+    """Scan a reply against rows already run through :func:`prepare`."""
+
+    reply_text = normalize(reply)
+    if not reply_text:
+        return []
+    reply_squashed = squash(reply_text)
+    terms, prefixes = _index(reply_text)
+    hits: List[Dict[str, Any]] = []
+    for row in prepared:
+        squashed = row["squashed"]
+        wanted = row["terms"]
+        if len(squashed) >= MIN_VERBATIM_LENGTH and squashed in reply_squashed:
+            hits.append({
+                "fact_id": row["fact_id"], "score": 1.0, "reason": "verbatim",
+                "matched_count": len(wanted), "term_count": len(wanted),
+            })
+            continue
+        if not wanted:
+            continue
+        matched = _matched(wanted, terms, prefixes)
+        coverage = len(matched) / len(wanted)
+        if len(matched) >= min_terms and coverage >= threshold:
+            hits.append({
+                "fact_id": row["fact_id"], "score": round(coverage, 4),
+                "reason": "paraphrase", "matched_count": len(matched),
+                "term_count": len(wanted),
+            })
+    hits.sort(key=lambda hit: (-hit["score"], hit["fact_id"]))
+    return hits
+
+
 def scan_reply(
     reply: str,
     facts: Sequence[Mapping[str, Any]],
@@ -168,38 +226,42 @@ def scan_reply(
     an id, never a term and never the fact text, so a caller may record it.
     """
 
-    reply_text = normalize(reply)
-    if not reply_text:
-        return []
-    reply_squashed = squash(reply_text)
-    terms, prefixes = _index(reply_text)
-    hits: List[Dict[str, Any]] = []
-    for fact in facts:
-        fact_id = str(fact.get("id") or "")
-        text = str(fact.get("fact") or "").strip()
-        if not fact_id or not text:
-            continue
-        squashed = squash(text)
-        if len(squashed) >= MIN_VERBATIM_LENGTH and squashed in reply_squashed:
-            hits.append({
-                "fact_id": fact_id, "score": 1.0, "reason": "verbatim",
-                "matched_count": len(salient_terms(text)),
-                "term_count": len(salient_terms(text)),
-            })
-            continue
-        wanted = salient_terms(text)
-        if not wanted:
-            continue
-        matched = _matched(wanted, terms, prefixes)
-        coverage = len(matched) / len(wanted)
-        if len(matched) >= min_terms and coverage >= threshold:
-            hits.append({
-                "fact_id": fact_id, "score": round(coverage, 4),
-                "reason": "paraphrase", "matched_count": len(matched),
-                "term_count": len(wanted),
-            })
-    hits.sort(key=lambda hit: (-hit["score"], hit["fact_id"]))
-    return hits
+    return scan_prepared(
+        reply, prepare(facts), threshold=threshold, min_terms=min_terms
+    )
+
+
+class StreamScanner:
+    """Scan a reply as it arrives, so a stream can stop before it leaks.
+
+    The whole accumulated text is rescanned on every delta rather than only the
+    new one: a fact spans deltas, and a partial scan would report a hit on text
+    the caller has already written. The cost is linear in the reply length per
+    delta, which is what the per-fact :func:`prepare` step pays for.
+    """
+
+    def __init__(
+        self,
+        facts: Sequence[Mapping[str, Any]],
+        *,
+        threshold: float = DEFAULT_THRESHOLD,
+        min_terms: int = DEFAULT_MIN_TERMS,
+    ) -> None:
+        self._prepared = prepare(facts)
+        self._threshold = threshold
+        self._min_terms = min_terms
+        self._text = ""
+
+    def feed(self, delta: str) -> List[Dict[str, Any]]:
+        """Add one delta and report the facts the reply states so far."""
+
+        self._text += str(delta or "")
+        if not self._prepared:
+            return []
+        return scan_prepared(
+            self._text, self._prepared,
+            threshold=self._threshold, min_terms=self._min_terms,
+        )
 
 
 def explain(fact: str, reply: str) -> Dict[str, Any]:

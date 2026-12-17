@@ -13,9 +13,12 @@ import unittest
 from lares.worldguard import (
     DEFAULT_MIN_TERMS,
     DEFAULT_THRESHOLD,
+    StreamScanner,
     explain,
     normalize,
+    prepare,
     salient_terms,
+    scan_prepared,
     scan_reply,
     squash,
 )
@@ -170,6 +173,44 @@ class FixtureTests(unittest.TestCase):
     def test_the_defaults_are_the_measured_ones(self):
         self.assertEqual(DEFAULT_THRESHOLD, 0.6)
         self.assertEqual(DEFAULT_MIN_TERMS, 2)
+
+
+class StreamScannerTests(unittest.TestCase):
+    def test_prepared_rows_scan_exactly_like_the_one_shot_call(self):
+        prepared = prepare(FACTS)
+        self.assertEqual(len(prepared), len(FACTS))
+        for reply, _fact_id in LEAKS:
+            with self.subTest(reply=reply):
+                self.assertEqual(
+                    scan_prepared(reply, prepared), scan_reply(reply, FACTS)
+                )
+        for reply in BENIGN:
+            with self.subTest(reply=reply):
+                self.assertEqual(scan_prepared(reply, prepared), [])
+
+    def test_a_row_without_an_id_or_text_never_reaches_the_prepared_set(self):
+        rows = [{"id": "", "fact": "The duke is dead."}, {"id": "f_x", "fact": "  "}]
+        self.assertEqual(prepare(rows), [])
+
+    def test_a_fact_split_across_deltas_is_caught_when_it_completes(self):
+        scanner = StreamScanner(FACTS)
+        self.assertEqual(scanner.feed("They found the duke "), [])
+        self.assertEqual(scanner.feed("dead this morning."), scan_reply(
+            "They found the duke dead this morning.", FACTS
+        ))
+
+    def test_a_clean_prefix_never_reports(self):
+        scanner = StreamScanner(FACTS)
+        for delta in ("The market ", "was busy ", "and the lamps were lit."):
+            self.assertEqual(scanner.feed(delta), [])
+
+    def test_an_empty_hidden_set_costs_nothing(self):
+        scanner = StreamScanner([])
+        self.assertEqual(scanner.feed("The duke is dead."), [])
+
+    def test_the_scanner_honours_the_caller_thresholds(self):
+        scanner = StreamScanner(FACTS, threshold=0.9)
+        self.assertEqual(scanner.feed("She keeps her ledger under the floorboards."), [])
 
 
 if __name__ == "__main__":
