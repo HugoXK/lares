@@ -5142,6 +5142,7 @@ class App:
         turn: int,
         reply: str,
         surface: str,
+        record: bool = True,
     ) -> List[Dict[str, Any]]:
         """Facts in ``reply`` this character may not know (#30).
 
@@ -5193,7 +5194,8 @@ class App:
             trace_id=current_trace_id() or new_request_id(),
             created_at=self.now(),
         )
-        record_decision(self.repo, decision, session_id=conversation_id)
+        if record:
+            record_decision(self.repo, decision, session_id=conversation_id)
         return hits
 
     def _scan_stored_trace(self, context: Dict[str, Any]) -> None:
@@ -7047,6 +7049,7 @@ class App:
         used: Sequence[Any],
         *,
         partial: bool = False,
+        canon_raise: bool = True,
     ) -> Dict[str, Any]:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
@@ -7057,6 +7060,7 @@ class App:
             engine=engine,
             extraction=extraction,
             partial=partial,
+            canon_raise=canon_raise,
             used=used,
         )
         payload.update(
@@ -7351,6 +7355,7 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7368,6 +7373,7 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7421,6 +7427,36 @@ class App:
                 "canon_violation",
                 "reply violates a hard canon rule",
                 extra={"violations": hard, "rules_hash": rules.rules_hash},
+            )
+
+        # The compat route buffers the whole reply before the first frame, so
+        # the world guard can run before any delta is written. A blocked reply
+        # is refused here; the decision is recorded once, by the pre-check.
+        spoiler_hits = self._world_spoiler_hits(
+            character_id=context["character"]["id"],
+            conversation_id=conversation_id,
+            turn=turn,
+            reply=delivered,
+            surface="reply",
+            record=False,
+        )
+        if spoiler_hits and self.world_spoiler_guard == "block":
+            self._world_spoiler_hits(
+                character_id=context["character"]["id"],
+                conversation_id=conversation_id,
+                turn=turn,
+                reply=delivered,
+                surface="reply",
+            )
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(
+                ApiError(
+                    422,
+                    "world_spoiler",
+                    "reply states a world fact this character may not know",
+                    extra={"violations": spoiler_hits},
+                )
             )
 
         deltas = openai_compat.delta_parts(delivered)
