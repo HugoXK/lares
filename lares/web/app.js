@@ -47,6 +47,7 @@ const state = {
   streamBusy: false,
   turns: new Map(),
   relicBusy: false,
+  receiptBusy: false,
 };
 
 function getToken() {
@@ -181,6 +182,13 @@ function screenLabel(action) {
   return tokenLabel("screen", action, "yes");
 }
 
+function errorText(payload) {
+  const code = payload && typeof payload.code === "string" ? payload.code : "";
+  const key = `error.${code}`;
+  const text = code ? t(key) : "";
+  return text && text !== key ? text : t("error.upstream");
+}
+
 const statusNode = $("#lar-note");
 const roomNote = $("#room-note");
 const hearthNote = $("#hearth-note");
@@ -252,6 +260,41 @@ themeToggle.addEventListener("click", () => {
 
 applyTheme(currentTheme());
 
+/* ---------------------------------------------------------- transparency */
+
+/* #628: the disclosure is shown before the first companion reply and the
+   acknowledgement is remembered in this browser. It is chrome, not a secret:
+   the server still enforces the age gate regardless of this local flag. */
+const AI_ACK_KEY = "lares.aiNotice";
+
+const aiNotice = $("#ai-notice");
+const aiNoticeAck = $("#ai-notice-ack");
+
+function aiNoticeAcknowledged() {
+  try {
+    return localStorage.getItem(AI_ACK_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function syncAiNotice() {
+  if (aiNotice) aiNotice.hidden = aiNoticeAcknowledged();
+}
+
+if (aiNoticeAck) {
+  aiNoticeAck.addEventListener("click", () => {
+    try {
+      localStorage.setItem(AI_ACK_KEY, "1");
+    } catch {
+      // The notice still closes for this page.
+    }
+    if (aiNotice) aiNotice.hidden = true;
+  });
+}
+
+syncAiNotice();
+
 /* ---------------------------------------------------------------- access */
 
 const access = $("#access");
@@ -284,6 +327,117 @@ $("#token-clear").addEventListener("click", () => {
 
 /* ------------------------------------------------------------------ new */
 
+function canonLines(text) {
+  return text.split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+function hasStructuredCanon() {
+  const rules = state.character && state.character.persona ? state.character.persona.canon_rules : null;
+  return !!rules && typeof rules === "object" && Object.keys(rules).length > 0;
+}
+
+function ruleIdForLine(line) {
+  const index = line.indexOf(":");
+  const kind = index < 0 ? "" : line.slice(0, index).trim();
+  if (!["must_mention", "must_not_contain", "custom"].includes(kind)) return "";
+  return `${kind}:${line.slice(index + 1).trim()}`;
+}
+
+function clearConflict(node) {
+  clear(node);
+  node.hidden = true;
+}
+
+function showCanonConflict(node, textarea, note, error) {
+  const info = error && error.payload && error.payload.error;
+  if (!error || error.status !== 422 || !info || info.code !== "canon_conflict") {
+    clearConflict(node);
+    return false;
+  }
+  clear(node);
+  node.hidden = false;
+  node.append(
+    el("p", { class: "conflicts-title", dataset: { i18n: "canon.conflict.title" }, text: t("canon.conflict.title") }),
+    el("p", { class: "conflicts-detail", dataset: { i18n: "canon.conflict.detail" }, text: t("canon.conflict.detail") }),
+  );
+  for (const rule of Array.isArray(info.rule_ids) ? info.rule_ids : []) {
+    const remove = el("button", {
+      type: "button", class: "quiet", dataset: { i18n: "canon.conflict.remove" },
+      text: t("canon.conflict.remove"),
+      onclick: () => {
+        const lines = canonLines(textarea.value).filter((line) => ruleIdForLine(line) !== rule);
+        textarea.value = lines.join("\n");
+        clearConflict(node);
+        say(note, t("canon.conflict.removed", { rule }));
+        textarea.focus();
+      },
+    });
+    node.append(el("div", { class: "conflict-row" }, el("code", { text: rule }), remove));
+  }
+  return true;
+}
+
+const larConflicts = $("#lar-conflicts"), larCanon = $("#lar-canon-input");
+const editCanon = $("#edit-canon-input"), editConflicts = $("#edit-conflicts"), editNote = $("#edit-note");
+const editThreshold = $("#edit-threshold-input");
+
+function driftState(drift) {
+  return t(drift && drift.alarm ? "drift.alarm" : "drift.clear");
+}
+
+function renderDriftStatus() {
+  const drift = (state.character && state.character.drift) || {};
+  const ewma = Number.isFinite(Number(drift.ewma)) ? Number(drift.ewma).toFixed(2) : "0.00";
+  $("#edit-drift").textContent = t("drift.status", {
+    ewma, samples: drift.samples ?? 0, baseline: drift.baseline_count ?? 0, state: driftState(drift),
+  });
+}
+
+function loadCanonEditor() {
+  const canon = state.character && state.character.persona ? state.character.persona.canon : [];
+  const drift = (state.character && state.character.drift) || {};
+  const structured = hasStructuredCanon();
+  editCanon.value = structured ? "" : (canon || []).join("\n");
+  editCanon.readOnly = structured;
+  $("#save-canon").disabled = structured;
+  say(editNote, structured ? t("edit.structured") : "");
+  editThreshold.value = String(drift.threshold ?? 2);
+  renderDriftStatus();
+  clearConflict(editConflicts);
+}
+
+$("#edit-lar-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!state.characterId) return;
+  if (hasStructuredCanon()) {
+    say(editNote, t("edit.structured"));
+    return;
+  }
+  const threshold = Number(editThreshold.value);
+  if (!Number.isFinite(threshold) || threshold < 0.1 || threshold > 20) {
+    say(editNote, t("drift.invalid"), { error: true });
+    editThreshold.focus();
+    return;
+  }
+  const button = $("#save-canon");
+  button.disabled = true;
+  say(editNote, t("edit.saving"));
+  try {
+    const updated = await api(`/v1/characters/${encodeURIComponent(state.characterId)}`, {
+      method: "PATCH", body: { canon: canonLines(editCanon.value), drift_threshold: threshold },
+    });
+    state.character = updated;
+    await loadCharacters();
+    renderCharacter();
+    loadCanonEditor();
+    say(editNote, t("edit.saved")); say(roomNote, t("edit.saved"));
+  } catch (error) {
+    if (!showCanonConflict(editConflicts, editCanon, editNote, error)) say(editNote, error.message, { error: true });
+  } finally {
+    button.disabled = false;
+  }
+});
+
 const newLar = $("#new-lar");
 $("#new-lar-toggle").addEventListener("click", () => {
   const open = newLar.hidden;
@@ -300,10 +454,7 @@ $("#lar-form").addEventListener("submit", async (event) => {
     $("#lar-name-input").focus();
     return;
   }
-  const canon = $("#lar-canon-input").value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const canon = canonLines(larCanon.value);
   const body = { name };
   const map = [
     ["lar-description-input", "description"],
@@ -321,6 +472,7 @@ $("#lar-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   say(statusNode, t("note.lar.setting"));
   try {
+    clearConflict(larConflicts);
     const created = await api("/v1/characters", { method: "POST", body });
     $("#lar-form").reset();
     newLar.hidden = true;
@@ -330,7 +482,7 @@ $("#lar-form").addEventListener("submit", async (event) => {
     say(roomNote, t("note.lar.opened", { name: created.name }));
     say(statusNode, "");
   } catch (error) {
-    say(statusNode, error.message, { error: true });
+    if (!showCanonConflict(larConflicts, larCanon, statusNode, error)) say(statusNode, error.message, { error: true });
   } finally {
     button.disabled = false;
   }
@@ -407,6 +559,7 @@ async function selectCharacter(id, { silent = false, conversationHint = null } =
     state.characterId = id;
     state.character = character;
     state.conversations = conversations.items || [];
+    loadCanonEditor();
     renderShelf();
     renderCharacter();
 
@@ -447,14 +600,18 @@ function renderCharacter() {
 
   const meta = clear($("#room-meta"));
   const issues = (character.spec_issues || []).length;
+  const drift = character.drift || {};
+  const ewma = Number.isFinite(Number(drift.ewma)) ? Number(drift.ewma).toFixed(2) : "0.00";
   for (const [label, value] of [
     [t("meta.canon"), String(character.canon_count)],
     [t("meta.spec"), issues ? plural(issues, "spec.issue") : t("meta.clean")],
+    [t("meta.drift"), `${ewma}/${drift.threshold ?? 2} · ${driftState(drift)}`],
     [t("meta.opened"), date(character.created_at)],
     [t("meta.id"), character.id],
   ]) {
     meta.append(el("span", { class: "chip" }, `${label} `, el("strong", { text: value })));
   }
+  renderDriftStatus();
 }
 
 /* ----------------------------------------------------------- conversation */
@@ -740,21 +897,231 @@ export function groundingBlock(record) {
     ]
       .filter(Boolean)
       .join(" · ");
-    box.append(el("button", {
+    const chip = el("button", {
       type: "button", class: "citation", title: why,
       "aria-label": t("citation.relic", { text: citation.text }),
       onclick: () => focusRelic(citation.memory_id),
-    }, `“${citation.text}”`));
+    }, `“${citation.text}”`);
+    /* The receipt is where a reader notices a relic is wrong or unwanted, so
+       both corrections start here. Edit opens an inline editor that PATCHes
+       the relic the chip names; forget asks once more and then DELETEs it,
+       because the relic panel already treats forgetting as two clicks and the
+       receipt must not be the cheaper way to destroy something (#626 F4).
+       Neither trusts its own success: the chip is only redrawn from the
+       receipt the service returns afterwards (#626 P18b-3). */
+    const row = el("span", { class: "citation-row" },
+      chip,
+      el("button", {
+        type: "button", class: "citation-action",
+        title: t("citation.edit"),
+        "aria-label": t("citation.edit"),
+        onclick: () => correctCitation(citation, row),
+      }, t("citation.edit")),
+      el("button", {
+        type: "button", class: "citation-action danger",
+        title: t("citation.forget"),
+        "aria-label": t("citation.forget"),
+        onclick: (event) => requestCitationForget(citation, row, event.currentTarget),
+      }, t("citation.forget")),
+    );
+    box.append(row);
   }
   if (record.trace_id) box.append(tracePanel(record));
   return box;
 }
 
-/* The trace is the only place that says *how* a reply was assembled, and the
-   receipt already carries its id -- the console used to drop it. The panel
-   deliberately renders status, the prompt digest and the span names only:
-   ``prompt_preview`` is a redacted preview, but a preview is still prompt text,
-   and a provenance panel is exactly where that turns into a leak (#626 P18b-4). */
+/* One write path for a cited relic, so the chip cannot invent its own. A
+   missing id is refused here rather than encoded into the collection URL: a
+   caller that lost the id must not be able to turn a PATCH or a DELETE into a
+   write against /v1/memories/ (#626 F2). */
+export function receiptActionUrl(memoryId) {
+  const id = memoryId === null || memoryId === undefined ? "" : String(memoryId).trim();
+  if (!id) throw new Error("a receipt action needs a memory id");
+  return `/v1/memories/${encodeURIComponent(id)}`;
+}
+
+/* A write against a cited relic has three honest outcomes and one dishonest
+   one. 404/409 mean the relic the reader is looking at is already gone or
+   already replaced -- the chip must go terminal instead of staying clickable,
+   because the next click would act on a body the server no longer has. A 2xx
+   is *not* an answer yet: only a refetched receipt can say whether the relic
+   was erased or corrected, so success means "refetch", never "erased". */
+export function receiptActionOutcome(status) {
+  if (status === 404 || status === 409) return "terminal";
+  if (typeof status === "number" && status >= 200 && status < 300) return "refetch";
+  return "error";
+}
+
+/* Correcting a cited relic is the half the receipt was missing: the chip's
+   own click opens the relic, and an "edit" button that only did that shipped
+   the label without the act (#626 review F1). The editor is the relic panel's
+   own shape -- a prefilled text field and one save -- writing through the same
+   PATCH endpoint, so this row cannot invent a second correction path. */
+const RECEIPT_EDITING = "data-receipt-editing";
+
+async function submitCitationCorrection(citation, input, save) {
+  const text = input.value.trim();
+  if (!text) {
+    input.focus();
+    return;
+  }
+  if (state.receiptBusy) return;
+  state.receiptBusy = true;
+  save.disabled = true;
+  let refetch = true;
+  try {
+    await api(receiptActionUrl(citation.memory_id), {
+      method: "PATCH",
+      body: { text },
+    });
+    say(roomNote, t("note.corrected"));
+  } catch (error) {
+    const outcome = receiptActionOutcome(error && error.status);
+    if (outcome === "terminal") {
+      /* The relic was already gone or already replaced. Staying silent left
+         the button disabled with no words, which reads as a broken control;
+         the chip is refetched, so say what the refetch will show (#626 F4). */
+      say(roomNote, t("citation.terminal"));
+    } else {
+      say(roomNote, error.message, { error: true });
+      if (save.isConnected) save.disabled = false;
+      refetch = false;
+    }
+  } finally {
+    state.receiptBusy = false;
+  }
+  if (!refetch) return;
+  await refreshReceipts();
+}
+
+function correctCitation(citation, row) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || !row) return;
+  if (state.receiptBusy) {
+    /* A silent return looked like a dead button while the previous write was
+       still refetching; the receipt explains why nothing happened (#626 F3). */
+    say(roomNote, t("citation.busy"));
+    return;
+  }
+  if (row.getAttribute(RECEIPT_EDITING) === "1") return;
+  row.setAttribute(RECEIPT_EDITING, "1");
+  const input = el("input", {
+    type: "text",
+    value: citation.text || "",
+    "aria-label": t("citation.edit"),
+  });
+  const save = el("button", {
+    type: "button", class: "citation-action",
+    onclick: () => submitCitationCorrection(citation, input, save),
+  }, t("citation.save"));
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") save.click();
+    if (event.key === "Escape") {
+      row.removeAttribute(RECEIPT_EDITING);
+      if (editor.remove) editor.remove();
+    }
+  });
+  const editor = el("span", { class: "citation-edit" }, input, save);
+  row.append(editor);
+  input.focus();
+}
+
+/* One confirm shape for the two places a relic can be forgotten from: the relic
+   panel already asked twice, and the receipt must not be the cheaper door. The
+   caller supplies where the row goes, so each surface keeps its own placement
+   and focus target. */
+function confirmRow({ label, className, onConfirm, onCancel }) {
+  const row = el("div", { class: className, role: "group", "aria-label": label },
+    el("span", { text: label }));
+  const forget = el("button", {
+    type: "button", class: "danger", text: t("relic.forget"),
+    onclick: () => onConfirm(forget),
+  });
+  const keep = el("button", {
+    type: "button", text: t("relic.keep"),
+    onclick: () => {
+      row.remove();
+      if (onCancel) onCancel();
+    },
+  });
+  row.append(forget, keep);
+  forget.focus();
+  return row;
+}
+
+function requestCitationForget(citation, row, trigger) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || !row) return;
+  if (state.receiptBusy) {
+    say(roomNote, t("citation.busy"));
+    return;
+  }
+  if (row.querySelector(".citation-confirm")) return;
+  const confirm = confirmRow({
+    label: t("citation.forget.confirm"),
+    className: "citation-confirm",
+    onConfirm: (button) => forgetCitation(citation, button, confirm),
+    onCancel: () => {
+      if (trigger && trigger.isConnected) trigger.focus();
+    },
+  });
+  row.append(confirm);
+}
+
+async function forgetCitation(citation, button, confirm) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || state.receiptBusy) return;
+  if (confirm && confirm.isConnected) confirm.remove();
+  state.receiptBusy = true;
+  if (button) button.disabled = true;
+  say(roomNote, t("note.forgetting"));
+  try {
+    await api(receiptActionUrl(memoryId), { method: "DELETE" });
+    /* The relic panel announces a successful forget; the receipt used to
+       succeed silently, which left the reader unsure whether the click landed
+       (#626 F4). */
+    say(roomNote, t("note.citation_forgotten"));
+  } catch (error) {
+    const outcome = receiptActionOutcome(error && error.status);
+    if (outcome === "terminal") {
+      say(roomNote, t("citation.terminal"));
+    } else {
+      say(roomNote, error.message, { error: true });
+      if (button && button.isConnected) button.disabled = false;
+    }
+  } finally {
+    state.receiptBusy = false;
+  }
+  /* Exactly one refetch per action: the chip, the relic list and the ground
+     coverage all come back from that single read, so a wrong write cannot be
+     papered over by a locally patched chip. */
+  await refreshReceipts();
+}
+
+/* A receipt write must not disturb the turn it is read in. A full
+   selectConversation() starts with abortStream(), so correcting an old
+   citation while a reply was streaming cancelled that reply (#626 F1).
+   Refresh only the message receipts; the live list, including its pending
+   bubble, is left to the stream's own render. */
+async function refreshReceipts() {
+  if (!state.conversationId) return;
+  const conversationId = state.conversationId;
+  let messages;
+  try {
+    messages = await apiAll(
+      `/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`,
+    );
+  } catch (error) {
+    say(roomNote, error.message, { error: true });
+    return;
+  }
+  if (state.conversationId !== conversationId) return;
+  hydrateReceipts(conversationId, messages);
+  if (state.streamBusy) return;
+  state.messages = messages;
+  renderMessages({ stick: true });
+}
+
 export function tracePath(turnId) {
   // The service unquotes the composite ``<conversation_id>:<turn>``, so the
   // colon has to survive as %3A rather than being read as part of the path.
@@ -778,6 +1145,11 @@ export function formatTrace(trace) {
   return lines.join("\n");
 }
 
+/* The trace is the only place that says *how* a reply was assembled, and the
+   receipt already carries its id -- the console used to drop it. The panel
+   deliberately renders status, the prompt digest and the span names only:
+   ``prompt_preview`` is a redacted preview, but a preview is still prompt text,
+   and a provenance panel is exactly where that turns into a leak (#626 P18b-4). */
 function tracePanel(record) {
   const body = el("pre", { class: "trace-body", hidden: true });
   const note = el("span", { class: "trace-note" });
@@ -841,6 +1213,7 @@ function renderMessages({ stick = false } = {}) {
     if (message.engine) meta.append(el("span", { text: message.engine }));
     if (message.meta && message.meta.copied_from) meta.append(el("span", { text: t("meta.copied") }));
     if (message.meta && message.meta.screened) meta.append(el("span", { text: t("meta.screened", { action: screenLabel(message.meta.screen_action) }) }));
+    if (message.meta && message.meta.partial) meta.append(el("span", { class: "partial", text: t("meta.partial") }));
     if (record) {
       if (record.used) meta.append(el("span", { class: "used", text: t("note.used", { relics: plural(record.used, "relic") }) }));
       if (record.written) meta.append(el("span", { class: "written", text: t("note.written", { n: record.written }) }));
@@ -926,6 +1299,7 @@ async function sendTurn(conversationId, text) {
     let streamed = false;
     let sawChunk = false;
     let sawError = false;
+    let streamError = null;
     if (typeof fetch === "function" && typeof ReadableStream === "function") {
       try {
         const headers = { accept: "text/event-stream", "content-type": "application/json" };
@@ -954,11 +1328,10 @@ async function sendTurn(conversationId, text) {
             payload = null;
           }
           const error = payload && payload.error;
-          throw new ApiError(
-            (error && (error.message || error.code)) || `Request failed (${response.status})`,
-            response.status,
-            payload,
-          );
+          const message = response.status === 502
+            ? errorText(error)
+            : (error && (error.message || error.code)) || `Request failed (${response.status})`;
+          throw new ApiError(message, response.status, payload);
         }
         if (!response.body || typeof response.body.getReader !== "function") {
           throw new ApiError("Streaming is unavailable in this browser.", 502);
@@ -975,10 +1348,11 @@ async function sendTurn(conversationId, text) {
             rememberTurn(conversationId, data);
           } else if (event === "error") {
             sawError = true;
-            throw new ApiError(data.message || "The reply stream failed.", 502, data);
+            streamError = data || {};
           }
         });
-        if (!donePayload) throw new ApiError("The reply stream ended early.", 502);
+        if (streamError) throw new ApiError(errorText(streamError), 502, streamError);
+        if (!donePayload) throw new ApiError(t("error.stream_incomplete"), 502);
         streamed = true;
       } catch (error) {
         if (error.name === "AbortError" || error.status === 401) throw error;
@@ -1186,31 +1560,16 @@ function requestForget(memory, item) {
   if (state.relicBusy || item.querySelector(".relic-confirm")) return;
   const existing = $("#relic-list .relic-confirm");
   if (existing) existing.remove();
-  const confirm = el("div", {
-    class: "relic-confirm",
-    role: "group",
-    "aria-label": `Forget relic: ${memory.text}`,
-  },
-    el("span", { text: "Forget this relic?" }),
-  );
-  const keep = el("button", {
-    type: "button",
-    text: "keep",
-    onclick: () => {
-      confirm.remove();
-      const trigger = item.querySelector(".relic-actions .danger");
+  const trigger = item.querySelector(".relic-actions .danger");
+  const confirm = confirmRow({
+    label: t("relic.forget.confirm"),
+    className: "relic-confirm",
+    onConfirm: (button) => deleteMemory(memory, button),
+    onCancel: () => {
       if (trigger) trigger.focus();
     },
   });
-  const forget = el("button", {
-    type: "button",
-    class: "danger",
-    text: "forget",
-    onclick: () => deleteMemory(memory, forget),
-  });
-  confirm.append(forget, keep);
   item.append(confirm);
-  forget.focus();
 }
 
 async function deleteMemory(memory, button) {

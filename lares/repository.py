@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from typing import (
@@ -27,6 +28,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
@@ -34,9 +36,16 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
+from .audit import (
+    GENESIS,
+    MAX_AUDIT_FIELD_CHARS,
+    make_entry,
+    payload_problem,
+)
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
+from .experiments import assignment_record, parse_experiment
 from .extractor import evidence_error
 from .memory import (
     Memory,
@@ -54,13 +63,29 @@ from .migrations import (
     OUTBOX_SCHEMA,
     SCHEMA_VERSION,
     SqliteMigrationConnection,
+    canonical_spec_hash,
+    canonical_spec_json,
+    latest_persona_spec,
     migration_checksum,
     migration_checksum_verdict,
+    next_persona_semver,
     pending_migrations,
+    persona_spec_from_card,
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .persona_patch import (
+    PersonaPatchError as PersonaPatchError,
+)
+from .persona_patch import (
+    merge_persona_spec,
+    normalize_persona_patch,
+    patch_changes,
+    persona_patch_review_hash,
+)
+from .relationship_policy import plan_transition
 from .runtime import LarState
+from .store import _is_unique_violation
 from .tracing import merge_trace_records
 from .usage import (
     model_price_changed,
@@ -288,6 +313,64 @@ class MigrationLockBusy(RuntimeError):
     """Another process holds the migration lock beyond the wait (#226)."""
 
 
+class PersonaVersionNotFound(LookupError):
+    """No persona version has the requested id (#28)."""
+
+    def __init__(self, version_id: str) -> None:
+        super().__init__(f"persona version not found: {version_id}")
+        self.version_id = version_id
+
+
+class PersonaPatchConflict(ValueError):
+    """A persona patch does not match its reviewed preview or current base (#28)."""
+
+    def __init__(self, message: str = "persona patch conflicts with current state") -> None:
+        super().__init__(message)
+
+
+class _PersonaBulkConflict(Exception):
+    """A bulk persona CAS lost a race; the caller rolls back the batch."""
+class PersonaExperimentNotFound(LookupError):
+    """No persona experiment has the requested character and name (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"persona experiment not found: {name}")
+        self.name = name
+
+
+class PersonaExperimentConflict(ValueError):
+    """An experiment name is already bound to a different definition (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"persona experiment {name!r} already exists with a different "
+            "definition"
+        )
+        self.name = name
+
+
+class PersonaExposureConflict(ValueError):
+    """A stored exposure disagrees with the deterministic assignment (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"stored persona exposure for {name!r} disagrees with assignment"
+        )
+        self.name = name
+
+
+class ExemplarIdConflict(ValueError):
+    """An exemplar id is already owned by another character."""
+
+    def __init__(
+        self, exemplar_id: str, character_id: Optional[str] = None
+    ) -> None:
+        owner = f" by character {character_id}" if character_id else ""
+        super().__init__(f"exemplar id {exemplar_id!r} is already owned{owner}")
+        self.exemplar_id = exemplar_id
+        self.character_id = character_id
+
+
 def migration_lock_wait(default: float = 30.0) -> float:
     """Seconds a migrator waits for the lock, from ``LARES_MIGRATION_LOCK_WAIT``."""
 
@@ -443,6 +526,9 @@ def encode_stream_frame_payload(payload: Any) -> str:
     return encoded
 
 
+_TRACE_SPANS_KIND = "trace_spans"
+
+
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one provenance row.
 
@@ -533,6 +619,88 @@ def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
         raise BadRequest("turn trace must be JSON serialisable") from error
     if len(encoded) > MAX_TRACE_PAYLOAD_BYTES:
         raise BadRequest("turn trace exceeds the size cap")
+    return value
+
+
+def _optional_text(value: Any) -> Optional[str]:
+    return str(value) if value not in (None, "") else None
+
+
+def _turn_record_json(
+    record: Dict[str, Any], key: str, default: Any, expected: type
+) -> Any:
+    value = record.get(key, default)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as error:
+            raise BadRequest(f"turn record {key} must be valid JSON") from error
+    if not isinstance(value, expected):
+        raise BadRequest(f"turn record {key} has the wrong shape")
+    return copy.deepcopy(value)
+
+
+def _turn_record_id(tenant_id: str, conversation_id: str, turn: int) -> str:
+    """The row key for one turn, with the separator escaped.
+
+    The uniqueness contract is the ``(tenant, conversation, turn)`` triple, so a
+    component that itself contains ``:`` must not be able to produce the same
+    key as a different triple (#56 review F2): ``conv:a`` + turn 1 and ``conv``
+    + turn ``a:1`` are different rows.
+    """
+
+    parts = (tenant_id, conversation_id, str(turn))
+    return ":".join(
+        part.replace("%", "%25").replace(":", "%3A") for part in parts
+    )
+
+
+def _normalize_turn_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one replayable turn record and recompute its text hashes."""
+
+    if not isinstance(record, dict):
+        raise BadRequest("turn record must be an object")
+    conversation_id = str(record.get("conversation_id") or "").strip()
+    character_id = str(record.get("character_id") or "").strip()
+    # #56 review F3: 1.9 and True used to become turn 1, so a caller could
+    # overwrite the real turn 1 instead of being told the number is wrong.
+    turn = record.get("turn")
+    if isinstance(turn, bool) or not isinstance(turn, int):
+        raise BadRequest("turn record turn must be an integer")
+    if not conversation_id or not character_id or turn <= 0:
+        raise BadRequest(
+            "turn record requires conversation_id, character_id and a positive turn"
+        )
+    prompt_text = str(record.get("prompt_text") or "")
+    output_text = str(record.get("output_text") or "")
+    tenant_id = str(record.get("tenant_id") or "default")
+    value = {
+        "id": _turn_record_id(tenant_id, conversation_id, turn),
+        "tenant_id": tenant_id,
+        "user_id": _optional_text(record.get("user_id")),
+        "conversation_id": conversation_id,
+        "turn": turn,
+        "character_id": character_id,
+        "persona_version": _optional_text(record.get("persona_version")),
+        "prompt_text": prompt_text,
+        "prompt_hash": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+        "retrieval": _turn_record_json(record, "retrieval", [], list),
+        "params": _turn_record_json(record, "params", {}, dict),
+        "tool_calls": _turn_record_json(record, "tool_calls", [], list),
+        "usage": _turn_record_json(record, "usage", {}, dict),
+        "output_text": output_text,
+        "output_hash": hashlib.sha256(output_text.encode("utf-8")).hexdigest(),
+        "redacted": bool(record.get("redacted")),
+        "created_at": float(
+            record["created_at"]
+            if record.get("created_at") is not None
+            else time.time()
+        ),
+    }
+    try:
+        json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError) as error:
+        raise BadRequest("turn record must be JSON serialisable") from error
     return value
 
 
@@ -639,8 +807,8 @@ def _normalize_turn_retrieval(record: Dict[str, Any]) -> Dict[str, Any]:
         "truncated": bool(record.get("truncated")),
         "dense": bool(record.get("dense")),
         "candidates": cleaned,
-        "created_at": (
-            float(record["created_at"])
+        "created_at": float(
+            record["created_at"]
             if record.get("created_at") is not None
             else time.time()
         ),
@@ -716,6 +884,123 @@ def _normalize_proactive_prefs(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# #34 / P31a: the decision/outcome ledger. The fixed-rule policy records the
+# action it chose with propensity 1.0; reward weights are configuration and their
+# version travels with every report so a stored estimate is explainable.
+PROACTIVE_OUTCOMES = ("reply", "ignore", "mute", "unsubscribe")
+PROACTIVE_REWARD_WEIGHTS = {"reply": 1.0, "ignore": 0.0, "mute": -3.0,
+                            "unsubscribe": -10.0}
+
+def proactive_reward_config() -> Tuple[Dict[str, float], int]:
+    """Reward weights and their version, overridable from the environment."""
+    weights = dict(PROACTIVE_REWARD_WEIGHTS)
+    raw = os.getenv("LARES_PROACTIVE_REWARD_WEIGHTS")
+    if raw:
+        try:
+            weights.update({str(k): float(v) for k, v in json.loads(raw).items()})
+        except (AttributeError, TypeError, ValueError) as error:
+            raise BadRequest(f"invalid LARES_PROACTIVE_REWARD_WEIGHTS: {error}")
+    try:
+        return weights, int(os.getenv("LARES_PROACTIVE_REWARD_VERSION", "1"))
+    except ValueError:
+        raise BadRequest("LARES_PROACTIVE_REWARD_VERSION must be an integer")
+
+
+def _normalize_proactive_decision(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one logged decision; the policy layer owns the numbers."""
+    allowed = {"id", "tenant_id", "user_id", "character_id", "context_json",
+               "utility", "action", "propensity", "model_version", "created_at"}
+    if not isinstance(record, dict) or set(record) - allowed:
+        raise BadRequest("invalid proactive decision fields")
+    if any(not str(record.get(name) or "").strip()
+           for name in ("user_id", "character_id", "action")):
+        raise BadRequest("proactive decision needs user_id, character_id and action")
+    context = record.get("context_json", {})
+    if not isinstance(context, dict):
+        raise BadRequest("proactive decision context_json must be an object")
+    try:
+        utility = float(record.get("utility", 0.0))
+        propensity = float(record.get("propensity", 1.0))
+        created_at = float(record.get("created_at", time.time()))
+    except (TypeError, ValueError):
+        raise BadRequest("proactive decision numbers must be numeric")
+    if not (math.isfinite(utility) and math.isfinite(created_at) and 0 < propensity <= 1):
+        raise BadRequest("proactive decision needs finite numbers and 0 < propensity <= 1")
+    return {"id": str(record.get("id") or "pd_" + uuid.uuid4().hex[:16]),
+            "tenant_id": str(record.get("tenant_id") or "default"),
+            "user_id": str(record["user_id"]), "character_id": str(record["character_id"]),
+            "context_json": copy.deepcopy(context), "utility": utility,
+            "action": str(record["action"]), "propensity": propensity,
+            "model_version": str(record.get("model_version") or "rules-v1"),
+            "created_at": created_at}
+
+
+def _normalize_proactive_outcome(
+    decision_id: Any, outcome: Any, latency: Any, created_at: Any
+) -> Dict[str, Any]:
+    # The acceptance script passes the logged object as well as its id.
+    if isinstance(decision_id, dict):
+        decision_id = decision_id.get("id")
+    if not str(decision_id or "").strip() or outcome not in PROACTIVE_OUTCOMES:
+        raise BadRequest("proactive outcome needs a decision id and reply|ignore|mute|unsubscribe")
+    try:
+        latency_value = None if latency is None else float(latency)
+        created = float(created_at if created_at is not None else time.time())
+    except (TypeError, ValueError):
+        raise BadRequest("proactive outcome latency and created_at must be numbers")
+    if (latency_value is not None and (latency_value < 0 or not math.isfinite(latency_value))) \
+            or not math.isfinite(created):
+        raise BadRequest("proactive outcome latency must be non-negative and finite")
+    return {"decision_id": str(decision_id), "outcome": str(outcome),
+            "latency": latency_value, "created_at": created}
+
+
+def _proactive_ips_report(
+    decisions: Sequence[Dict[str, Any]], outcomes: Mapping[str, Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Realised rates and the IPS estimate over decisions that have an outcome."""
+    weights, version = proactive_reward_config()
+    counts = {name: 0 for name in PROACTIVE_OUTCOMES}
+    rewards: List[float] = []
+    for decision in decisions:
+        outcome = outcomes.get(str(decision["id"]))
+        if outcome is not None:
+            counts[outcome["outcome"]] += 1
+            rewards.append(weights[outcome["outcome"]] / float(decision["propensity"]))
+    decided = len(rewards)
+    ips = sum(rewards) / decided if decided else 0.0
+    half = 0.0
+    if decided > 1:
+        variance = sum((value - ips) ** 2 for value in rewards) / (decided - 1)
+        half = 1.96 * math.sqrt(variance / decided)
+    return {"decisions": len(decisions), "decided": decided,
+            "pending": len(decisions) - decided,
+            "outcome_rate": counts["reply"] / decided if decided else 0.0,
+            "ips": ips, "ips_ci": (ips - half, ips + half),
+            "weights_version": version, "outcomes": counts}
+
+
+def _proactive_ledger_record(event: Dict[str, Any], tenant_id: str) -> Dict[str, Any]:
+    """Derive one ledger row from the decision event the service already writes."""
+    decision, payload = event.get("decision") or {}, event.get("payload") or {}
+    selected = decision.get("selected") or []
+    kind = str(payload.get("kind") or (selected[0].get("kind") if selected else "") or "none")
+    utilities = {row.get("kind"): row.get("utility")
+                 for row in decision.get("utilities") or [] if isinstance(row, dict)}
+    utility = utilities.get(kind)
+    if utility is None:
+        known = [float(value) for value in utilities.values() if value is not None]
+        utility = max(known) if known else 0.0
+    return {"id": str(event["id"]), "tenant_id": str(tenant_id),
+            "user_id": str(event["user_id"]), "character_id": str(event["character_id"]),
+            "context_json": {"candidates": payload.get("candidates"),
+                             "reason_code": payload.get("reason_code"),
+                             "restraint": payload.get("restraint_outcomes")},
+            "utility": utility, "action": kind, "propensity": 1.0,
+            "model_version": "rules-v1",
+            "created_at": float(event.get("created_at") or time.time())}
+
+
 def _memory_pattern_key(value: Dict[str, Any]) -> Tuple[str, str, str]:
     return (value["tenant_id"], value["user_id"], value["pattern"])
 
@@ -749,6 +1034,66 @@ def _normalize_memory_pattern(record: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": float(created) if created is not None else time.time(),
         "meta": copy.deepcopy(meta),
     }
+
+
+APPROVAL_TOOLS = ("search", "write", "correct", "forget")
+MAX_APPROVAL_PAYLOAD_BYTES = 65536
+
+
+def _normalize_memory_approval(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one new tool decision; create is always ``pending``.
+
+    Accepting an ``approved`` row here would let any caller forge a decision
+    without a resolution, so the transition is not a create concern at all.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("memory approval must be an object")
+    tool = str(record.get("tool") or "").strip().lower()
+    if tool not in APPROVAL_TOOLS:
+        raise BadRequest("memory approval tool must be one of %s" % (APPROVAL_TOOLS,))
+    payload = record.get("payload")
+    payload = {} if payload is None else payload
+    if not isinstance(payload, dict):
+        raise BadRequest("memory approval payload must be an object")
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    if len(encoded.encode("utf-8")) > MAX_APPROVAL_PAYLOAD_BYTES:
+        raise BadRequest("memory approval payload is too large")
+    created = float(record.get("created_at") or time.time())
+    expires = float(record.get("expires_at") or created + 86400.0)
+    if expires <= created:
+        raise BadRequest("memory approval must expire after it was created")
+    return {
+        "id": str(record.get("id") or "appr_" + uuid.uuid4().hex),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "user_id": str(record["user_id"]) if record.get("user_id") else None,
+        "character_id": str(record.get("character_id") or ""),
+        "tool": tool,
+        "payload": copy.deepcopy(payload),
+        "status": "pending",
+        "created_at": created,
+        "expires_at": expires,
+        "resolved_at": None,
+    }
+
+
+def _memory_approval_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    value = {key: row[key] for key in (
+        "id", "tenant_id", "user_id", "character_id", "tool", "status"
+    )}
+    value.update(
+        payload=payload if isinstance(payload, dict) else {},
+        created_at=float(row["created_at"]),
+        expires_at=float(row["expires_at"]),
+        resolved_at=(
+            float(row["resolved_at"]) if row["resolved_at"] is not None else None
+        ),
+    )
+    return value
 
 
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
@@ -1039,6 +1384,773 @@ def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
     value.setdefault("id", prefix + uuid.uuid4().hex[:16])
     value.setdefault("created_at", time.time())
     return value
+
+
+def _conversation_record(payload: Dict[str, Any]) -> Dict[str, Any]:
+    character_id = str(payload.get("character_id") or "")
+    if not character_id:
+        raise ValueError("character_id must be a non-empty string")
+    return {
+        "id": str(payload.get("id") or "conv_" + uuid.uuid4().hex[:12]),
+        "character_id": character_id,
+        "user_id": str(payload.get("user_id") or "user"),
+        "branch_id": str(payload.get("branch_id") or "main"),
+        "parent_id": payload.get("parent_id"),
+        "turn": int(payload.get("turn") or 0),
+        "created_at": float(payload.get("created_at") or time.time()),
+        "tenant_id": str(payload.get("tenant_id") or "default"),
+        "persona_version_id": payload.get("persona_version_id"),
+    }
+
+
+def _persona_version_record(
+    character_id: str,
+    spec: Dict[str, Any],
+    *,
+    semver: str,
+    created_by: str,
+    notes: str,
+) -> Dict[str, Any]:
+    rule_policy = spec.get("canon_policy")
+    rule_inputs: Dict[str, Any] = {
+        "canon": spec.get("canon", []),
+        "canon_rules": spec.get("canon_rules", {}),
+    }
+    if rule_policy:
+        rule_inputs["canon_policy"] = rule_policy
+    return {
+        "id": "pv_" + uuid.uuid4().hex[:16],
+        "character_id": character_id,
+        "semver": semver,
+        "spec_hash": canonical_spec_hash(spec),
+        "spec": copy.deepcopy(spec),
+        "spec_json": canonical_spec_json(spec),
+        "rules_hash": canonical_spec_hash(rule_inputs),
+        "created_at": time.time(),
+        "created_by": created_by,
+        "notes": notes,
+    }
+
+
+_PERSONA_FIELDS = (
+    "id", "character_id", "semver", "spec_hash", "spec_json", "rules_hash",
+    "created_at", "created_by", "notes",
+)
+
+
+class _PersonaVersionStore:
+    """The contract both adapters share; subclasses supply four row operations."""
+
+    def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _persona_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _persona_find(
+        self, character_id: str, spec_hash: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _persona_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def _validated_persona_pin(
+        self, conversation: Dict[str, Any], pin: Any
+    ) -> Optional[str]:
+        """A supplied pin must name a version this character actually has."""
+
+        if not pin:
+            return None
+        row = self._persona_get(str(pin))
+        if row is None or row["character_id"] != conversation["character_id"]:
+            raise PersonaVersionNotFound(str(pin))
+        return str(pin)
+
+    def _resolve_conversation_pin(
+        self, conversation: Dict[str, Any]
+    ) -> Optional[str]:
+        """Keep an existing pin; a supplied or new one must be a real version."""
+
+        character_id = str(conversation.get("character_id") or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        supplied = self._validated_persona_pin(
+            conversation, conversation.get("persona_version_id")
+        )
+        if supplied is not None:
+            return supplied
+        stored = self._stored_conversation_pin(
+            conversation["id"], conversation.get("tenant_id")
+        )
+        if stored:
+            return str(stored)
+        versions = self.list_persona_versions(character_id)
+        return versions[-1]["id"] if versions else None
+
+
+    def create_conversation(
+        self, payload: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        conversation = _conversation_record(payload)
+        self.save_conversation(conversation)
+        return self.get_conversation(
+            conversation["id"], tenant_id=conversation["tenant_id"]
+        )
+
+    def save_persona_version(
+        self, *, character_id: str, spec: Dict[str, Any],
+        created_by: str = "system", notes: str = "",
+        semver: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id or not isinstance(spec, dict):
+            raise ValueError("character_id must be set, spec an object")
+        if str(notes or "").startswith("rollback:"):
+            raise ValueError("stored notes cannot use the reserved 'rollback:' prefix")
+        existing = self._persona_find(character_id, canonical_spec_hash(spec))
+        if existing is not None:
+            return existing
+        rows = self._persona_rows(character_id)
+        semver = semver or next_persona_semver(
+            (row["semver"] for row in rows),
+            previous=latest_persona_spec(rows), spec=spec,
+        )
+        record = _persona_version_record(
+            character_id,
+            spec,
+            semver=semver,
+            created_by=created_by,
+            notes=notes,
+        )
+        self._persona_insert(record)
+        stored = self._persona_find(character_id, record["spec_hash"])
+        if stored is None:
+            raise RuntimeError("persona version insert was ignored without a row")
+        return stored
+
+    def get_persona_version(self, version_id: str) -> Dict[str, Any]:
+        row = self._persona_get(version_id)
+        if row is None:
+            raise PersonaVersionNotFound(version_id)
+        return row
+
+    def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
+        return sorted(self._persona_rows(character_id),
+                      key=lambda row: (row["created_at"], row["id"]))
+
+    def _lock_persona_character(self, character_id: str) -> None:
+        """Serialise reviewed patch applies per character in this adapter."""
+
+        return None
+
+    def _patch_preview(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        base = self.get_persona_version(str(base_version_id or ""))
+        if base["character_id"] != character_id:
+            raise PersonaVersionNotFound(str(base_version_id))
+        rows = self.list_persona_versions(character_id)
+        if not rows or rows[-1]["id"] != base["id"]:
+            raise PersonaPatchConflict(
+                "base persona version is no longer current; preview again"
+            )
+        clean = normalize_persona_patch(patch)
+        candidate = merge_persona_spec(base["spec"], clean)
+        spec_hash = canonical_spec_hash(candidate)
+        existing = None
+        for row in rows:
+            if row["spec_hash"] == spec_hash and not str(
+                row.get("notes") or ""
+            ).startswith("rollback:"):
+                existing = row
+                break
+        semver = (
+            existing["semver"] if existing is not None
+            else next_persona_semver(
+                (row["semver"] for row in rows),
+                previous=latest_persona_spec(rows), spec=candidate,
+            )
+        )
+        reviewed = persona_patch_review_hash(
+            character_id, base["id"], base["spec_hash"], clean, spec_hash
+        )
+        return {
+            "character_id": character_id,
+            "base_version_id": base["id"],
+            "base_spec_hash": base["spec_hash"],
+            "patch": clean,
+            "spec": candidate,
+            "spec_hash": spec_hash,
+            "changes": patch_changes(base["spec"], candidate),
+            "semver": semver,
+            "existing_version_id": existing["id"] if existing is not None else None,
+            "reviewed_hash": reviewed,
+        }
+
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        """Read-only preview of a patch, bound to a reviewable hash (#28)."""
+
+        return self._patch_preview(character_id, base_version_id, patch)
+
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]:
+        """Apply only the exact patch a reviewer previewed (#28)."""
+
+        if not isinstance(reviewed_hash, str) or not reviewed_hash.strip():
+            raise PersonaPatchConflict("reviewed_hash is required")
+        with self.transaction():
+            self._lock_persona_character(str(character_id or ""))
+            preview = self._patch_preview(character_id, base_version_id, patch)
+            if preview["reviewed_hash"] != reviewed_hash.strip():
+                raise PersonaPatchConflict(
+                    "patch does not match the reviewed preview; preview again"
+                )
+            if preview["existing_version_id"] is not None:
+                return self.get_persona_version(preview["existing_version_id"])
+            return self.save_persona_version(
+                character_id=preview["character_id"],
+                spec=preview["spec"],
+                semver=preview["semver"],
+                created_by=created_by,
+                notes=notes,
+            )
+
+
+_PERSONA_EXPERIMENT_FIELDS = (
+    "id", "character_id", "name", "definition_hash", "definition_json",
+    "created_at", "created_by",
+)
+_PERSONA_EXPOSURE_FIELDS = (
+    "id", "experiment_id", "conversation_id", "arm",
+    "persona_version_id", "algorithm", "experiment_hash", "created_at",
+)
+
+
+def _persona_experiment_record(
+    character_id: str, experiment: Any, created_by: str
+) -> Dict[str, Any]:
+    definition = {
+        "name": experiment.name,
+        "salt": experiment.salt,
+        "arms": [
+            {"name": a.name, "persona_version_id": a.persona_version_id,
+             "weight": a.weight}
+            for a in experiment.arms
+        ],
+    }
+    return {
+        "id": "pex_" + uuid.uuid4().hex[:16],
+        "character_id": character_id, "name": experiment.name,
+        "definition_hash": experiment.definition_hash,
+        "definition": definition,
+        "definition_json": json.dumps(
+            definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ),
+        "created_at": time.time(), "created_by": str(created_by or "system"),
+    }
+
+
+class _PersonaExperimentStore:
+    """Immutable experiment definitions shared by both adapters (#28)."""
+
+    def lock_persona_experiment(self, character_id: str, name: str) -> None:
+        """Serialise experiment definition creation per character and name.
+
+        The in-memory adapter is thread-unsafe and SQLite writes under BEGIN
+        IMMEDIATE; Postgres runs concurrent connections, so it overrides this
+        with a transaction-scoped advisory lock.
+        """
+        return None
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+    def save_persona_experiment(
+        self, *, character_id: str, payload: Mapping[str, Any],
+        created_by: str = "system",
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        experiment = parse_experiment(payload)
+        for arm in experiment.arms:
+            version = self.get_persona_version(arm.persona_version_id)
+            if version["character_id"] != character_id:
+                raise PersonaVersionNotFound(arm.persona_version_id)
+        existing = self._experiment_find(character_id, experiment.name)
+        if existing is not None:
+            if existing["definition_hash"] != experiment.definition_hash:
+                raise PersonaExperimentConflict(experiment.name)
+            return existing
+        record = _persona_experiment_record(
+            character_id, experiment, created_by
+        )
+        self._experiment_insert(record)
+        stored = self._experiment_find(character_id, experiment.name)
+        if stored is None:
+            raise RuntimeError("persona experiment insert was ignored without a row")
+        if stored["definition_hash"] != experiment.definition_hash:
+            raise PersonaExperimentConflict(experiment.name)
+        return stored
+    def get_persona_experiment(
+        self, character_id: str, name: str
+    ) -> Dict[str, Any]:
+        row = self._experiment_find(str(character_id or ""), str(name or ""))
+        if row is None:
+            raise PersonaExperimentNotFound(str(name))
+        return row
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
+        return sorted(
+            self._experiment_rows(str(character_id or "")),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+    def record_persona_exposure(
+        self, *, character_id: str, name: str, conversation_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        experiment_row = self.get_persona_experiment(character_id, name)
+        experiment = parse_experiment(experiment_row["definition"])
+        if experiment.definition_hash != experiment_row["definition_hash"]:
+            raise PersonaExposureConflict(experiment_row["name"])
+        conversation = self.get_conversation(
+            str(conversation_id or ""), tenant_id=tenant_id
+        )
+        if (
+            conversation is None
+            or conversation["character_id"] != experiment_row["character_id"]
+        ):
+            raise BadRequest(
+                "conversation not found for this character and tenant"
+            )
+        stored = self._exposure_find(
+            experiment_row["id"], conversation["id"]
+        )
+        if stored is None:
+            assignment = assignment_record(experiment, conversation["id"])
+            record = {
+                "id": "pxp_" + uuid.uuid4().hex[:16],
+                "experiment_id": experiment_row["id"],
+                "conversation_id": conversation["id"],
+                "arm": assignment["arm"],
+                "persona_version_id": assignment["persona_version_id"],
+                "algorithm": assignment["algorithm"],
+                "experiment_hash": assignment["experiment_hash"],
+                "created_at": time.time(),
+            }
+            self._exposure_insert(record)
+            stored = self._exposure_find(
+                experiment_row["id"], conversation["id"]
+            )
+        if stored is None:
+            raise RuntimeError("persona exposure insert was ignored without a row")
+        expected = assignment_record(experiment, stored["conversation_id"])
+        if (
+            stored["algorithm"], stored["experiment_hash"],
+            stored["arm"], stored["persona_version_id"],
+        ) != (
+            expected["algorithm"], expected["experiment_hash"],
+            expected["arm"], expected["persona_version_id"],
+        ):
+            raise PersonaExposureConflict(experiment_row["name"])
+        return stored
+    def get_persona_exposure(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        return self._exposure_find(
+            str(experiment_id or ""), str(conversation_id or "")
+        )
+    def list_persona_exposures(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return sorted(
+            self._exposure_rows(str(experiment_id or "")),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+
+
+# P27a (#30): the four visibility levels a world fact may carry. Only
+# ``public`` is free: ``faction``, ``private`` and ``secret`` all need an
+# explicit knowledge edge, because there is no faction-membership table yet
+# and a level nobody enforces is a level that leaks.
+WORLD_VISIBILITIES = ("public", "faction", "private", "secret")
+
+
+def _epoch_or_none(value: Any, field: str) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise BadRequest(f"{field} must be epoch seconds or null") from None
+
+
+def _fact_known(fact: Dict[str, Any], known: bool, as_of: float) -> bool:
+    """The one visibility/timeline rule both adapters share (#30)."""
+
+    start, end = fact.get("valid_from"), fact.get("valid_to")
+    if (start is not None and float(start) > as_of) or (
+        end is not None and float(end) <= as_of
+    ):
+        return False
+    return fact["visibility"] == "public" or known
+
+
+def _world_row(world: Dict[str, Any]) -> Dict[str, Any]:
+    tenant_id = str(world.get("tenant_id") or "").strip()
+    name = str(world.get("name") or "").strip()
+    if not tenant_id or not name:
+        raise BadRequest("a world needs a tenant_id and a name")
+    return {
+        "id": world.get("id") or ("wld_" + uuid.uuid4().hex[:16]),
+        "tenant_id": tenant_id,
+        "name": name,
+    }
+
+
+def _world_fact_row(fact: Dict[str, Any]) -> Dict[str, Any]:
+    world_id = str(fact.get("world_id") or "")
+    text = str(fact.get("fact") or "").strip()
+    visibility = str(fact.get("visibility") or "")
+    if not world_id or not text:
+        raise BadRequest("a fact needs a world_id and text")
+    if visibility not in WORLD_VISIBILITIES:
+        raise BadRequest("visibility must be one of " + ", ".join(WORLD_VISIBILITIES))
+    valid_from = _epoch_or_none(fact.get("valid_from"), "valid_from")
+    valid_to = _epoch_or_none(fact.get("valid_to"), "valid_to")
+    if valid_from is not None and valid_to is not None and valid_from > valid_to:
+        # #30 review: an inverted window would be stored and then never match
+        # the ``valid_from <= now < valid_to`` predicate, which is a silent
+        # hole. Refuse it at write time instead.
+        raise BadRequest("valid_from must not be after valid_to")
+    return {
+        "id": fact.get("id") or ("wfact_" + uuid.uuid4().hex[:16]),
+        "world_id": world_id, "fact": text, "visibility": visibility,
+        "valid_from": valid_from, "valid_to": valid_to,
+    }
+
+
+def _knowledge_row(knowledge: Dict[str, Any]) -> Dict[str, Any]:
+    character_id = str(knowledge.get("character_id") or "")
+    fact_id = str(knowledge.get("fact_id") or "")
+    source = str(knowledge.get("source") or "").strip()
+    if not character_id or not fact_id or not source:
+        raise BadRequest("knowledge needs a character_id, fact_id and source")
+    return {"character_id": character_id, "fact_id": fact_id,
+            "knows": bool(knowledge.get("knows")), "source": source}
+
+
+def _timeline_order(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows.sort(key=lambda row: (
+        row.get("valid_from") is not None, row.get("valid_from") or 0.0, row["id"]))
+    return rows
+
+
+RELATIONSHIP_DIMENSIONS = ("trust", "intimacy", "tension")
+RELATIONSHIP_NEUTRAL = 0.0
+RELATIONSHIP_HALF_LIFE = 604800.0
+RELATIONSHIP_EVENT_TYPES = frozenset(
+    {"promise_kept", "promise_broken", "vulnerability", "conflict", "repair",
+     "boundary_violation", "milestone"}
+)
+#: Recorded by an explicit, confirmed reset; never accepted by ``apply_event``.
+RELATIONSHIP_RESET_EVENT = "reset"
+
+
+class RelationshipAuditError(RuntimeError):
+    """The reset audit callback failed, so the reset transaction was rolled back."""
+
+
+
+def _relationship_bound(value: Any) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("relationship dimensions must be finite")
+    return min(1.0, max(RELATIONSHIP_NEUTRAL, number))
+
+
+def _relationship_record(payload: Dict[str, Any]) -> Dict[str, Any]:
+    record = {
+        "character_id": str(payload["character_id"]),
+        "user_id": str(payload["user_id"]),
+        "affinity": float(payload.get("affinity") or 0.0),
+        "level": int(payload.get("level") or 0),
+        "interactions": int(payload.get("interactions") or 0),
+        "last_interaction_at": payload.get("last_interaction_at"),
+        "updated_at": float(payload.get("updated_at") or 0.0),
+    }
+    for dimension in RELATIONSHIP_DIMENSIONS:
+        record[dimension] = _relationship_bound(payload.get(dimension) or 0.0)
+    return record
+
+
+class _RelationshipStore:
+    """The three-dimension state machine shared by the durable adapters."""
+
+    def _relationship_event_rows(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _relationship_event_seen(
+        self, character_id: str, user_id: str, source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> bool:
+        raise NotImplementedError
+
+    def _insert_relationship_event(self, event: Dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def _lock_relationship(self, character_id: str, user_id: str) -> None:
+        """Serialise concurrent applies; ``BEGIN IMMEDIATE`` covers SQLite."""
+
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Lock only an existing row; Postgres overrides to avoid upserting."""
+
+        self._lock_relationship(character_id, user_id)
+        return self.get_relationship(character_id, user_id)
+
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+        audit: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Reset one relationship to neutral and append an auditable event.
+
+        Requires ``confirmed is True`` plus a non-empty actor and reason, and
+        returns ``None`` without writing when no relationship exists. The
+        state write, the reset event and any ``audit`` decision share one
+        locked transaction; ``audit`` receives the reset result and must
+        return a decision id or ``None``, which raises
+        :class:`RelationshipAuditError` and rolls the reset back. Existing
+        events remain append-only, and their delta is the negative of the
+        stored state so replaying the log lands back at neutral.
+        """
+
+        if confirmed is not True:
+            raise ValueError("relationship reset requires explicit confirmation")
+        clean_actor = str(actor or "").strip()
+        clean_reason = str(reason or "").strip()
+        if not clean_actor:
+            raise ValueError("relationship reset requires an actor")
+        if not clean_reason:
+            raise ValueError("relationship reset requires a reason")
+        stamp = time.time() if now is None else float(now)
+        if not math.isfinite(stamp):
+            raise ValueError("relationship reset time must be finite")
+        event_id = "rev_" + uuid.uuid4().hex[:16]
+        with self.transaction():
+            current = self._lock_existing_relationship(character_id, user_id)
+            if current is None:
+                return None
+            previous = copy.deepcopy(current)
+            delta = {
+                dimension: -float(current.get(dimension) or 0.0)
+                for dimension in RELATIONSHIP_DIMENSIONS
+            }
+            reset = _relationship_record(
+                {
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "updated_at": stamp,
+                }
+            )
+            self.save_relationship(reset)
+            self._insert_relationship_event(
+                {
+                    "id": event_id,
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "type": RELATIONSHIP_RESET_EVENT,
+                    "delta_json": json.dumps(
+                        delta, sort_keys=True, separators=(",", ":")
+                    ),
+                    "source_turn": 0,
+                    "conversation_id": None,
+                    "created_at": stamp,
+                }
+            )
+            result = {
+                "state": copy.deepcopy(reset),
+                "previous": previous,
+                "delta": delta,
+                "event_id": event_id,
+                "actor": clean_actor,
+                "reason": clean_reason,
+                "reset_at": stamp,
+            }
+            if audit is not None:
+                decision_id = audit(result)
+                if not isinstance(decision_id, str) or not decision_id.strip():
+                    raise RelationshipAuditError(
+                        "relationship reset could not be audited"
+                    )
+                result["decision_id"] = decision_id
+        return result
+
+    def apply_event(
+        self,
+        character_id: str,
+        user_id: str,
+        type: str,
+        delta: Dict[str, Any],
+        source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if type not in RELATIONSHIP_EVENT_TYPES:
+            raise ValueError(f"unknown relationship event type: {type}")
+        turn = int(source_turn)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            if self._relationship_event_seen(
+                character_id, user_id, turn, conversation_id
+            ):
+                state = self.get_relationship(character_id, user_id)
+                return copy.deepcopy(state) if state else _relationship_record(
+                    {"character_id": character_id, "user_id": user_id}
+                )
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id}
+            )
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(delta.get(dimension) or 0.0)
+                )
+            # #777: the column exists so a reader can tell when the state last
+            # moved. Every writer has to stamp it, or a probe that seeds an old
+            # value sees the row frozen while trust and interactions advance.
+            now = time.time()
+            state["updated_at"] = now
+            self.save_relationship(state)
+            self._insert_relationship_event(
+                {
+                    "id": "rev_" + uuid.uuid4().hex[:16],
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "type": type,
+                    "delta_json": json.dumps(
+                        delta, sort_keys=True, separators=(",", ":")
+                    ),
+                    "source_turn": turn,
+                    "conversation_id": conversation_id,
+                    "created_at": now,
+                }
+            )
+        return copy.deepcopy(state)
+
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Plan and apply one transition under the same relationship lock."""
+        turn = int(source_turn)
+        stamp = time.time() if now is None else float(now)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id})
+            transition = plan_transition(
+                event_type, state,
+                self.list_relationship_events(character_id, user_id),
+                now=stamp, source_turn=turn, conversation_id=conversation_id,
+            )
+            if not transition.applied:
+                return transition, copy.deepcopy(state)
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(transition.delta.get(dimension) or 0.0)
+                )
+            state["updated_at"] = stamp
+            self.save_relationship(state)
+            self._insert_relationship_event({
+                "id": "rev_" + uuid.uuid4().hex[:16],
+                "character_id": character_id, "user_id": user_id,
+                "type": event_type,
+                "delta_json": json.dumps(transition.delta, sort_keys=True, separators=(",", ":")),
+                "source_turn": turn, "conversation_id": conversation_id,
+                "created_at": stamp,
+            })
+        return transition, copy.deepcopy(state)
+
+    def list_relationship_events(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        rows = self._relationship_event_rows(character_id, user_id)
+        return sorted(rows, key=lambda row: (row["created_at"], row["id"]))
+
+    def diff_persona_versions(
+        self, old_id: str, new_id: str
+    ) -> List[Tuple[str, Any, Any]]:
+        old = self.get_persona_version(old_id)["spec"]
+        new = self.get_persona_version(new_id)["spec"]
+        left = old if isinstance(old, dict) else {"": old}
+        right = new if isinstance(new, dict) else {"": new}
+        return [(key, left.get(key), right.get(key))
+                for key in sorted(set(left) | set(right))
+                if left.get(key) != right.get(key)]
+
+    def rollback_persona_version(
+        self, character_id: str, version_id: str, *,
+        created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]:
+        target = self.get_persona_version(version_id)
+        if target["character_id"] != character_id:
+            raise PersonaVersionNotFound(version_id)
+        rows = self._persona_rows(character_id)
+        semver = next_persona_semver(
+            (row["semver"] for row in rows),
+            previous=latest_persona_spec(rows), spec=target["spec"],
+        )
+        record = _persona_version_record(
+            character_id, target["spec"], semver=semver,
+            created_by=created_by,
+            notes="rollback:" + version_id + (":" + notes if notes else ""),
+        )
+        self._persona_insert(record)
+        return self.get_persona_version(record["id"])
+
+    def decayed_relationship(
+        self, character_id: str, user_id: str, now: float,
+        half_life: float = RELATIONSHIP_HALF_LIFE,
+    ) -> Dict[str, Any]:
+        if float(half_life) <= 0.0:
+            raise ValueError("half_life must be positive")
+        state = self.get_relationship(character_id, user_id) or _relationship_record(
+            {"character_id": character_id, "user_id": user_id}
+        )
+        elapsed = max(0.0, float(now) - float(state.get("updated_at") or 0.0))
+        factor = 0.5 ** (elapsed / float(half_life))
+        decayed = copy.deepcopy(state)
+        for dimension in RELATIONSHIP_DIMENSIONS:
+            decayed[dimension] = _relationship_bound(state[dimension] * factor)
+        return decayed
 
 
 def _validate_webhook_url(url: str) -> str:
@@ -1360,6 +2472,70 @@ def _lore_row(row: Any) -> Dict[str, Any]:
     }
 
 
+# P32a (#35): one receipt per (decision, channel, dedupe key); a replay never
+# bumps ``attempts``, and ``state`` is the lifecycle the card fixes.
+DELIVERY_STATES = ("pending", "delivered", "suppressed", "failed")
+
+
+class DeliveryConflict(RuntimeError):
+    """A dedupe key already belongs to another decision or channel."""
+
+
+def _delivery_row(
+    decision_id: str,
+    channel: str,
+    dedupe_key: str,
+    now: Optional[float],
+    tenant_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    character_id: Optional[str] = None,
+    *,
+    state: str = "pending",
+    attempts: int = 1,
+    last_error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate one receipt and return the adapter-neutral stored shape."""
+    for name, value in (
+        ("decision_id", decision_id),
+        ("channel", channel),
+        ("dedupe_key", dedupe_key),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    if state not in DELIVERY_STATES:
+        raise ValueError(f"state must be one of {DELIVERY_STATES}")
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
+        raise ValueError("attempts must be a non-negative integer")
+    return {
+        "id": "dlv_" + uuid.uuid4().hex[:16], "decision_id": decision_id,
+        "tenant_id": str(tenant_id or ""), "user_id": str(user_id or ""),
+        "character_id": str(character_id or ""), "channel": channel,
+        "dedupe_key": dedupe_key, "state": state, "attempts": attempts,
+        "last_error": last_error, "delivered_at": None,
+        "created_at": time.time() if now is None else float(now),
+    }
+
+
+def _delivery_from_row(row: Any) -> Dict[str, Any]:
+    """A SQL row back into the shape ``record_delivery`` returns."""
+    receipt = dict(row)
+    receipt["attempts"] = int(receipt["attempts"])
+    receipt["created_at"] = float(receipt["created_at"])
+    receipt["delivered_at"] = (
+        None if receipt["delivered_at"] is None else float(receipt["delivered_at"])
+    )
+    return receipt
+
+
+def _replayed_delivery(
+    existing: Dict[str, Any], decision_id: str, channel: str, dedupe_key: str
+) -> Dict[str, Any]:
+    """Return the stored receipt; a different owner of the key raises."""
+    if existing["decision_id"] != decision_id or existing["channel"] != channel:
+        raise DeliveryConflict(dedupe_key)
+    return existing
+
+
 # -------------------------------------------------------------------- scenes
 # P30a (#33): a scene is a shared transcript owned by its conversation. The
 # two supported policies are deterministic; utility/director are follow-ups.
@@ -1417,6 +2593,383 @@ def _scene_from_row(row: Any) -> Dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------- inbox
+# P37a (#40): the proactive inbox store. ``state`` is the lifecycle the card
+# fixes; transitions record a first timestamp and never delete the row. The
+# row holds no message text -- title/body, pagination and the five routes are
+# the follow-up slice -- so an item is ids and timing only.
+INBOX_STATES = ("unread", "read", "dismissed", "snoozed", "started")
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    return None if value is None else float(value)
+
+
+def _normalise_inbox_item(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate one inbox row and return the adapter-neutral stored shape."""
+
+    for name in ("decision_id", "tenant_id", "user_id", "character_id"):
+        value = item.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    state = item.get("state", "unread")
+    if state not in INBOX_STATES:
+        raise ValueError(f"state must be one of {INBOX_STATES}, got {state!r}")
+    created = item.get("created_at")
+    return {
+        "id": str(item.get("id") or ("inb_" + uuid.uuid4().hex[:16])),
+        "decision_id": item["decision_id"],
+        "tenant_id": item["tenant_id"],
+        "user_id": item["user_id"],
+        "character_id": item["character_id"],
+        "created_at": time.time() if created is None else float(created),
+        "read_at": _optional_float(item.get("read_at")),
+        "dismissed_at": _optional_float(item.get("dismissed_at")),
+        "snoozed_until": _optional_float(item.get("snoozed_until")),
+        "state": state,
+    }
+
+
+def _filter_inbox(
+    rows: Sequence[Mapping[str, Any]], state: Optional[str], now: float
+) -> List[Dict[str, Any]]:
+    """Visible rows: dismissed hidden unless asked for, live snoozes hidden."""
+
+    visible = []
+    for row in rows:
+        if state is None:
+            if row["state"] == "dismissed":
+                continue
+            until = row["snoozed_until"]
+            if row["state"] == "snoozed" and until is not None and until > now:
+                continue
+        elif row["state"] != state:
+            continue
+        visible.append(dict(row))
+    return visible
+
+
+def _inbox_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """A SQL row back into the shape ``save_inbox_item`` accepted."""
+
+    return {
+        "id": str(row["id"]),
+        "decision_id": str(row["decision_id"]),
+        "tenant_id": str(row["tenant_id"]),
+        "user_id": str(row["user_id"]),
+        "character_id": str(row["character_id"]),
+        "created_at": float(row["created_at"]),
+        "read_at": _optional_float(row["read_at"]),
+        "dismissed_at": _optional_float(row["dismissed_at"]),
+        "snoozed_until": _optional_float(row["snoozed_until"]),
+        "state": str(row["state"]),
+    }
+
+# --------------------------------------------------------------- voice style
+# P24a (#27): a deterministic, dependency-free description of how a character
+# sounds. The feature set is fixed at seven: the card counts them, and a bank
+# row stores the vector as JSON so two rows compare without re-reading text.
+# Tokenising is a Unicode word regex, so a CJK run is one token: coarse, but
+# stable and offline. Two consequences are deliberate and stored as-is: every
+# CJK sentence is under four tokens, so ``fragment_rate`` is 1.0 for CJK text,
+# and ``signature_ngrams`` treats a whole run as a single item.
+_STYLE_SCALARS = (
+    "lexical_diversity",
+    "mean_sentence_length",
+    "fragment_rate",
+    "emoji_rate",
+    "punctuation_rate",
+    "formality",
+)
+STYLE_FEATURES = _STYLE_SCALARS + ("signature_ngrams",)
+
+_INFORMAL = frozenset(
+    "yeah yep nah gonna wanna gotta kinda sorta lol omg dude hey hi ok okay "
+    "ain't can't don't i'm it's that's we're you're they're isn't won't "
+    "didn't doesn't couldn't wouldn't shouldn't haven't hasn't hadn't".split()
+)
+_WORD = re.compile(r"[^\W_]+(?:['\u2019][^\W_]+)*", re.UNICODE)
+# A sentence ends at ASCII punctuation only when whitespace follows it, so
+# "3.14" and "Dr. Smith" stay one sentence; a CJK ender ends it directly,
+# because those scripts do not put a space before the next sentence (#27).
+_SENTENCE = re.compile(r"(?<=[.!?])\s+|(?<=[\u3002\uff01\uff1f])")
+
+
+def _is_emoji(char: str) -> bool:
+    code = ord(char)
+    return (
+        0x1F000 <= code <= 0x1FAFF
+        or 0x2600 <= code <= 0x27BF
+        or 0xFE00 <= code <= 0xFE0F
+    )
+
+
+def compute_style_vector(text: str) -> Dict[str, Any]:
+    """The seven-feature voice vector for ``text`` (P24a, #27).
+
+    Six features are plain numbers in ``[0, 1]`` except
+    ``mean_sentence_length``; ``signature_ngrams`` is the three most frequent
+    bigrams, tie-broken alphabetically. Nothing here reads the clock, draws a
+    random number or iterates a set into output, so the same string returns the
+    same dict — in this process and in a fresh one.
+    """
+
+    source = str(text or "")
+    # Fold U+2019 to the ASCII apostrophe before matching: "_WORD" keeps the
+    # typographic form inside a token, so without this "Don\u2019t" is a token
+    # that "_INFORMAL" does not list and the same sentence scores 0.5 more
+    # formal than "Don't" on a ranked axis (CR at f101a03c, F2).
+    tokens = [
+        token.lower().replace("\u2019", "'") for token in _WORD.findall(source)
+    ]
+    sentences = [
+        part.strip() for part in _SENTENCE.split(source.strip()) if part.strip()
+    ]
+    characters = len(source)
+
+    def ratio(count: int, total: int) -> float:
+        return round(count / total, 4) if total else 0.0
+
+    fragments = sum(
+        1 for sentence in sentences if len(_WORD.findall(sentence)) < 4
+    )
+    informal = sum(1 for token in tokens if token in _INFORMAL)
+    bigrams: Dict[str, int] = {}
+    for first, second in zip(tokens, tokens[1:]):
+        key = f"{first} {second}"
+        bigrams[key] = bigrams.get(key, 0) + 1
+    return {
+        "lexical_diversity": ratio(len(set(tokens)), len(tokens)),
+        "mean_sentence_length": (
+            ratio(len(tokens), len(sentences)) if sentences else 0.0
+        ),
+        "fragment_rate": ratio(fragments, len(sentences)),
+        "emoji_rate": ratio(
+            sum(1 for char in source if _is_emoji(char)), characters
+        ),
+        "punctuation_rate": ratio(
+            sum(
+                1
+                for char in source
+                if unicodedata.category(char).startswith("P")
+            ),
+            characters,
+        ),
+        "formality": (
+            round(1.0 - ratio(informal, len(tokens)), 4) if tokens else 0.0
+        ),
+        "signature_ngrams": [
+            key
+            for key, _count in sorted(
+                bigrams.items(), key=lambda item: (-item[1], item[0])
+            )[:3]
+        ],
+    }
+
+
+# Sentence length is the only feature on a different scale; dividing by twenty
+# makes one feature's distance comparable to the others.
+_STYLE_SCALES = {"mean_sentence_length": 20.0}
+
+
+def _style_numbers(vector: Mapping[str, Any]) -> List[float]:
+    numbers: List[float] = []
+    for key in _STYLE_SCALARS:
+        try:
+            value = float((vector or {}).get(key, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        numbers.append(value / _STYLE_SCALES.get(key, 1.0))
+    return numbers
+
+
+def style_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float:
+    """``1 / (1 + distance)`` over the six scalars; 1.0 means identical.
+
+    ``signature_ngrams`` is descriptive, not ranked: n-gram overlap would make
+    two rows that share a stock phrase look alike even when their rhythm
+    differs, which is the failure mode exemplars exist to avoid.
+    """
+
+    pairs = zip(_style_numbers(left), _style_numbers(right))
+    distance = math.sqrt(sum((a - b) ** 2 for a, b in pairs))
+    return round(1.0 / (1.0 + distance), 4)
+
+
+def score_style(reply: str, target: Any) -> Dict[str, Any]:
+    """Score one reply against a target style (P24b, #27).
+
+    ``target`` is either the text to compare against or a style vector already
+    computed by :func:`compute_style_vector`. ``similarity`` uses the same
+    ``1 / (1 + distance)`` as exemplar ranking; ``mismatches`` lists at most
+    three features with a non-zero scaled distance, so an operator can see
+    what to fix without reading all six scalars. Deterministic for one pair.
+    """
+
+    reply_style = compute_style_vector(reply)
+    target_style = (
+        dict(target)
+        if isinstance(target, Mapping)
+        else compute_style_vector(str(target or ""))
+    )
+    left = _style_numbers(reply_style)
+    right = _style_numbers(target_style)
+    mismatches = []
+    for index, key in enumerate(_STYLE_SCALARS):
+        scale = _STYLE_SCALES.get(key, 1.0)
+        distance = abs(right[index] - left[index])
+        if distance:
+            mismatches.append(
+                {
+                    "feature": key,
+                    "reply": round(left[index] * scale, 6),
+                    "target": round(right[index] * scale, 6),
+                    "delta": round(
+                        (right[index] - left[index]) * scale, 6
+                    ),
+                    "distance": round(distance, 6),
+                }
+            )
+    mismatches.sort(key=lambda item: (-item["distance"], item["feature"]))
+    return {
+        "similarity": style_similarity(reply_style, target_style),
+        "mismatches": mismatches[:3],
+        "reply_style": reply_style,
+        "target_style": target_style,
+    }
+
+
+def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
+    """Average the six scalars and return them in vector units.
+
+    ``_style_numbers`` divides by ``_STYLE_SCALES`` for ranking, so the mean
+    has to be multiplied back before it is handed out: a centroid returned in
+    scaled units is scaled twice once ``style_similarity`` sees it, and the
+    centroid of a group then scores ~0.5128 against its own members instead of
+    1.0 (CR at 7e0652f2, F4).
+    """
+
+    rows = [_style_numbers(vector) for vector in vectors]
+    if not rows:
+        return {}
+    return {
+        key: sum(row[index] for row in rows)
+        / len(rows)
+        * _STYLE_SCALES.get(key, 1.0)
+        for index, key in enumerate(_STYLE_SCALARS)
+    }
+
+
+def _normalise_exemplar(exemplar: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate one row and return the adapter-neutral stored shape."""
+
+    for name in ("id", "character_id", "text"):
+        value = exemplar.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    source = exemplar.get("source", "card")
+    if source not in ("card", "approved"):
+        raise ValueError("source must be 'card' or 'approved'")
+    consent = exemplar.get("consent")
+    # ``isinstance`` alone lets any integer through, and ``bool(7)`` is a
+    # "yes" the caller never said: a count or a rowid would become consent.
+    # The documented contract is bool or 0/1, so anything else is refused
+    # here, before it can be stored and read back as consent.
+    if not isinstance(consent, (bool, int)) or consent not in (0, 1):
+        raise ValueError("consent must be a bool or 0/1")
+    style = exemplar.get("style_json") or {}
+    if isinstance(style, str):
+        style = json.loads(style)
+    if not isinstance(style, dict):
+        raise ValueError("style_json must be a mapping or JSON object")
+    tags = exemplar.get("scene_tags") or []
+    if isinstance(tags, str):
+        tags = [tags]
+    clean = [str(tag).strip() for tag in tags if str(tag).strip()]
+    created = exemplar.get("created_at")
+    return {
+        "id": exemplar["id"],
+        "character_id": exemplar["character_id"],
+        "scene_tags": sorted(dict.fromkeys(clean)),
+        "text": exemplar["text"],
+        "source": source,
+        "consent": bool(consent),
+        "style_json": style,
+        "created_at": time.time() if created is None else float(created),
+    }
+
+
+def _rank_exemplars(
+    rows: Sequence[Mapping[str, Any]], scene: str, k: int, token_budget: int
+) -> List[Dict[str, Any]]:
+    """Rank a consented bank: scene match, style, recency; one pick per tag."""
+
+    limit, budget = max(0, int(k)), max(0, int(token_budget))
+    if not limit or not budget or not rows:
+        return []
+    centroid = _style_centroid([row.get("style_json") or {} for row in rows])
+    ranked = sorted(
+        (
+            (
+                [str(tag) for tag in row.get("scene_tags") or []],
+                style_similarity(row.get("style_json") or {}, centroid),
+                float(row.get("created_at") or 0.0),
+                str(row["id"]),
+                len(str(row.get("text") or "").split()),
+                row,
+            )
+            for row in rows
+        ),
+        key=lambda item: (
+            -item[0].count(scene) if scene else 0,
+            -item[1],
+            -item[2],
+            item[3],
+        ),
+    )
+    picks: List[Dict[str, Any]] = []
+    spent: set = set()
+    tokens = 0
+    for tags, similarity, _created, _ident, cost, row in ranked:
+        if tokens + cost > budget:
+            # The budget filters rows, it does not end the walk: an expensive
+            # first pick must not hide the cheap rows behind it.
+            continue
+        if spent.intersection(tags):
+            continue
+        pick = dict(row)
+        pick.update(
+            scene_tags=sorted(tags),
+            style_similarity=similarity,
+            tokens=cost,
+            reason=(
+                f"scene match {tags.count(scene) if scene else 0}; "
+                f"style {similarity:.3f}; {cost} tokens"
+            ),
+        )
+        picks.append(pick)
+        spent.update(tags)
+        tokens += cost
+        if len(picks) >= limit:
+            break
+    return picks
+
+
+def _exemplar_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """A SQL row back into the shape ``save_exemplar`` accepted."""
+
+    return {
+        "id": str(row["id"]),
+        "character_id": str(row["character_id"]),
+        "scene_tags": sorted(json.loads(row["scene_tags"] or "[]")),
+        "text": str(row["text"]),
+        "source": str(row["source"]),
+        "consent": bool(int(row["consent"])),
+        "style_json": json.loads(row["style_json"] or "{}"),
+        "created_at": float(row["created_at"]),
+    }
+
+
 SHARE_GRANTEE_KINDS = ("user", "character")
 
 
@@ -1443,7 +2996,46 @@ def _assert_share_fields(
         )
 
 
+def _audit_entry_value(
+    entry: Mapping[str, Any],
+) -> Tuple[str, str, str, Mapping[str, Any]]:
+    """Validate the caller-supplied half of a ledger row (#47).
+
+    ``seq``, ``prev_hash`` and ``hash`` are store-owned: accepting them from the
+    caller would let an append choose its own identity and break the chain.
+    """
+
+    tenant_id = entry.get("tenant_id")
+    event_type = entry.get("event_type")
+    actor = entry.get("actor")
+    payload = entry.get("payload")
+    for name, value in (
+        ("tenant_id", tenant_id),
+        ("event_type", event_type),
+        ("actor", actor),
+    ):
+        if not isinstance(value, str) or not value:
+            raise BadRequest("audit entry needs tenant_id, event_type and actor")
+        if len(value) > MAX_AUDIT_FIELD_CHARS:
+            raise BadRequest(
+                "audit entry %s is %d chars, cap is %d"
+                % (name, len(value), MAX_AUDIT_FIELD_CHARS)
+            )
+    if not isinstance(payload, Mapping):
+        raise BadRequest("audit entry payload must be an object")
+    problem = payload_problem(payload)
+    if problem:
+        raise BadRequest("audit entry " + problem)
+    return tenant_id, event_type, actor, payload
+
+
 class Repository(Protocol):
+    #: True when replay frames and idempotency leases live in storage another
+    #: process can reach (#625 P07c-3). ``/ready`` uses this to report
+    #: ``LARES_MODE=distributed`` honestly instead of claiming it works on an
+    #: adapter whose state dies with the process.
+    shares_state_across_processes: bool
+
     def save_character(self, character: Dict[str, Any]) -> None: ...
     def get_character(
         self, character_id: str, tenant_id: Optional[str] = None
@@ -1453,6 +3045,19 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
 
     def save_conversation(self, conversation: Dict[str, Any]) -> None: ...
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool: ...
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool: ...
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        """Atomically apply ``expected`` pins to ``target``; all or nothing."""
+
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
@@ -1481,15 +3086,71 @@ class Repository(Protocol):
         character_id: str,
         role: str = "cast",
         now: Optional[float] = None,
+        *,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Add or re-role one cast member; the scene and character must exist."""
+        """Add or re-role one cast member; the scene and character must exist.
 
-    def list_scene_members(self, scene_id: str) -> List[Dict[str, Any]]:
-        """Cast members oldest first."""
+        A supplied tenant scopes both lookups: a foreign scene or character
+        reads as missing and is refused before any write. Replaying a join
+        keeps the original ``joined_at`` (and therefore cast order) and only
+        updates the role.
+        """
 
-    def remove_scene_member(self, scene_id: str, character_id: str) -> bool:
-        """Drop one cast member; ``True`` when a row was removed."""
+    def list_scene_members(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Cast members oldest first; a foreign tenant reads none."""
 
+    def remove_scene_member(
+        self, scene_id: str, character_id: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        """Drop one cast member; ``True`` when a row was removed.
+
+        A foreign tenant cannot remove a member and reads ``False``.
+        """
+
+    def create_conversation(
+        self, payload: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]: ...
+    def save_persona_version(
+        self, *, character_id: str, spec: Dict[str, Any],
+        created_by: str = "system", notes: str = "",
+        semver: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+    def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
+    def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def lock_persona_experiment(self, character_id: str, name: str) -> None: ...
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]: ...
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]: ...
+    def save_persona_experiment(
+        self, *, character_id: str, payload: Mapping[str, Any],
+        created_by: str = "system",
+    ) -> Dict[str, Any]: ...
+    def get_persona_experiment(
+        self, character_id: str, name: str
+    ) -> Dict[str, Any]: ...
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def record_persona_exposure(
+        self, *, character_id: str, name: str, conversation_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+    def get_persona_exposure(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_persona_exposures(self, experiment_id: str) -> List[Dict[str, Any]]: ...
+    def diff_persona_versions(
+        self, old_id: str, new_id: str
+    ) -> List[Tuple[str, Any, Any]]: ...
+    def rollback_persona_version(
+        self, character_id: str, version_id: str, *,
+        created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]: ...
     def append_message(self, message: Dict[str, Any]) -> None: ...
     def append_message_if_conversation_exists(
         self, message: Dict[str, Any]
@@ -1541,6 +3202,107 @@ class Repository(Protocol):
         include_revoked: bool = False,
     ) -> List[Dict[str, Any]]:
         """Shares of a tenant, narrowed by relic or by grantee."""
+
+    def record_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """One receipt per dedupe key; a replay keeps ``attempts``."""
+
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a suppression receipt, or return an existing one untouched."""
+
+    def get_delivery(
+        self, delivery_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """One receipt by id, or ``None``; a foreign tenant reads ``None``."""
+
+    def list_deliveries(
+        self, state: Optional[str] = None, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Receipts newest first, optionally by state and tenant."""
+
+    def save_inbox_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Store one proactive inbox item and return the stored shape.
+
+        P32a's ``record_delivery`` will call this once both cards merge; this
+        slice seeds items directly and does not depend on it. A redelivery for
+        the same (tenant, user, decision) updates the existing row instead of
+        writing a second one, and ``state`` defaults to ``unread``.
+        """
+
+    def get_inbox_item(
+        self,
+        inbox_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """One item by id; the optional owner filters fail closed."""
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """The user's items, newest first.
+
+        ``state=None`` hides dismissed rows and live snoozes; a snooze whose
+        ``snoozed_until`` has passed is visible again. An explicit state
+        filters exactly and ignores the snooze clock.
+        """
+    def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
+        """Store one exemplar by id; ``consent`` gates selection.
+
+        An id already owned by another character is refused with
+        :class:`ExemplarIdConflict`: the ownership check and the write are one
+        atomic operation at the repository boundary.
+        """
+
+    def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
+        """One exemplar, or ``None``."""
+
+    def list_exemplars(
+        self, character_id: str, *, include_unconsented: bool = False
+    ) -> List[Dict[str, Any]]:
+        """A character's bank, oldest first; consent is opt-in even here."""
+
+    def select_exemplars(
+        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+    ) -> List[Dict[str, Any]]:
+        """Consented picks: scene match, then style; one per scene tag."""
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Mark unread/snoozed read; a repeat leaves ``read_at`` untouched."""
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Dismiss without deleting; a repeat keeps the first timestamp."""
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        """Hide until ``until``; refuses a missing, dismissed or started row.
+
+        Dismissal and "started" are terminal: snoozing them would rewrite the
+        state to ``snoozed``, and the row would then come back once the clock
+        passed ``until`` while still carrying ``dismissed_at``. A read row can
+        be snoozed -- rescheduling is the point of the verb. A past or equal
+        instant raises ``ValueError``, but only for a row that could be
+        snoozed: a missing id returns ``False`` first, like every other
+        missing-id path in the store.
+        """
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -1614,9 +3376,78 @@ class Repository(Protocol):
         limit: int = 1000,
     ) -> List[Dict[str, Any]]: ...
     def delete_memory_pattern(self, pattern_id: str) -> bool: ...
+    def save_memory_approval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_memory_approval(
+        self, approval_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_memory_approvals(
+        self,
+        tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]: ...
+    def expire_memory_approvals(self, now: float) -> int: ...
+
+
+
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
+    def apply_event(
+        self, character_id: str, user_id: str, type: str,
+        delta: Dict[str, Any], source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]: ...
+    def list_relationship_events(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]: ...
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]: ...
+    def decayed_relationship(
+        self, character_id: str, user_id: str, now: float,
+        half_life: float = RELATIONSHIP_HALF_LIFE,
+    ) -> Dict[str, Any]: ...
+
+    def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]: ...
+    def save_world_fact(
+        self, fact: Dict[str, Any], *, tenant_id: str
+    ) -> Dict[str, Any]: ...
+    def list_world_facts(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]: ...
+    def save_character_knowledge(self, knowledge: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_character_knowledge(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def can_know(
+        self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
+    ) -> bool: ...
+    def world_facts_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
 
     def save_state(self, state: LarState) -> None: ...
     def get_state(self, lar_id: str) -> Optional[LarState]: ...
@@ -1642,8 +3473,29 @@ class Repository(Protocol):
         """
         ...
 
+    # #47: the store allocates ``seq`` and the hash, because the hash binds the
+    # sequence. A caller supplies the content, never the identity.
+    def append_audit(self, entry: Dict[str, Any]) -> Dict[str, Any]: ...
+    def iter_audit(
+        self,
+        from_seq: int = 1,
+        to_seq: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]: ...
+
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool: ...
+    def release_proactive(self, event_id: str) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
 
     def save_subscription(self, subscription: Dict[str, Any]) -> None: ...
     def get_subscription(
@@ -1695,6 +3547,19 @@ class Repository(Protocol):
         self, *, tenant_id: str, user_id: str
     ) -> Optional[Dict[str, Any]]: ...
     def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def log_proactive_decision(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_proactive_decision(self, decision_id: str) -> Optional[Dict[str, Any]]: ...
+    def record_proactive_outcome(
+        self, decision_id: str, *, outcome: str,
+        latency: Optional[float] = None, created_at: Optional[float] = None,
+    ) -> Dict[str, Any]: ...
+    def list_proactive_decisions(
+        self, user_id: str, limit: int = 1000
+    ) -> List[Dict[str, Any]]: ...
+    def proactive_ips_report(
+        self, since: float = 0.0, until: Optional[float] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -1729,6 +3594,23 @@ class Repository(Protocol):
         limit: int = 1000,
     ) -> List[Dict[str, Any]]: ...
     def prune_turn_traces(self, before: float) -> int: ...
+
+    def save_turn_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Upsert one replayable record; hashes are recomputed from the text."""
+    def get_turn_record(
+        self,
+        conversation_id: str,
+        turn: int,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        """Newest-first records, scoped before the limit is applied."""
+    def prune_turn_records(self, before: float) -> int: ...
 
     def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_turn_retrieval(
@@ -1787,7 +3669,46 @@ class Repository(Protocol):
     def is_blocked(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> bool: ...
-
+    def save_media_asset(self, asset: Dict[str, Any]) -> None: ...
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]: ...
+    def save_media_review(self, review: Dict[str, Any]) -> None: ...
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]: ...
     def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]: ...
     def set_feature_flag(
         self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
@@ -2002,25 +3923,52 @@ class Repository(Protocol):
     def close(self) -> None: ...
 
 
-class InMemoryRepository:
+# #46: the two refusals every media adapter owes its caller. Both are
+# ``ValueError`` - a UNIQUE constraint is a caller error, not a driver fault -
+# and both are worded once here so the memory and SQL adapters cannot drift.
+_MEDIA_DIGEST_TAKEN = "media digest already stored for this tenant"
+_MEDIA_ID_TAKEN = "media asset id already stored for another tenant"
+
+
+class InMemoryRepository(
+    _PersonaVersionStore, _PersonaExperimentStore, _RelationshipStore
+):
     """Thread-unsafe in-memory adapter for tests and single-process demos."""
 
     # Its transaction journal covers the outbox only, not domain collections,
     # so atomic dispatch must not treat it as a durable transaction.
     durable_transactions = False
+    # A second process cannot see this adapter's frames or leases (#625).
+    shares_state_across_processes = False
 
     def __init__(self) -> None:
         self.characters: Dict[str, Dict[str, Any]] = {}
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.scenes: Dict[str, Dict[str, Any]] = {}
         self.scene_members: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.persona_versions: Dict[str, Dict[str, Any]] = {}
+        self.persona_experiments: Dict[str, Dict[str, Any]] = {}
+        self.persona_exposures: Dict[str, Dict[str, Any]] = {}
         self.messages: Dict[str, List[Dict[str, Any]]] = {}
         self.memories: Dict[str, Memory] = {}
         # (tenant, memory, kind, grantee) -> share row; a revoked row stays
         # here with ``revoked_at`` set, because the grant's history is the
         # record of what a citation saw, not the relic itself.
         self.memory_shares: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+        self.deliveries: Dict[str, Dict[str, Any]] = {}
+        self.inbox_items: Dict[str, Dict[str, Any]] = {}
+        # id -> normalised exemplar row; the bank is keyed by character, and a
+        # row carries no user id, so the selection is the only read path.
+        self.voice_exemplars: Dict[str, Dict[str, Any]] = {}
         self.relationships: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        # P27a (#30): worlds are tenant rows; facts carry visibility and a
+        # timeline; knowledge is the explicit edge that turns a private/secret
+        # fact visible. ``world_facts_for`` reads all three, never a fact alone.
+        self.worlds: Dict[str, Dict[str, Any]] = {}
+        self.world_facts: Dict[str, Dict[str, Any]] = {}
+        self.character_knowledge: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.relationship_events: Dict[str, Dict[str, Any]] = {}
+        self._relationship_lock = threading.RLock()
         self.states: Dict[str, LarState] = {}
         self.events: List[Dict[str, Any]] = []
         self.proactive: List[Dict[str, Any]] = []
@@ -2028,6 +3976,8 @@ class InMemoryRepository:
         self.transactions: List[Dict[str, Any]] = []
         self.moderation: List[Dict[str, Any]] = []
         self.feature_flags: Dict[str, Dict[str, Any]] = {}
+        self.media_assets: Dict[str, Dict[str, Any]] = {}
+        self.media_reviews: Dict[str, Dict[str, Any]] = {}
         self.blocks: set = set()
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
@@ -2046,7 +3996,10 @@ class InMemoryRepository:
         self.usage_records: List[Dict[str, Any]] = []
         self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.proactive_prefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.proactive_decisions: Dict[str, Dict[str, Any]] = {}
+        self.proactive_outcomes: Dict[str, Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
+        self.turn_records: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         # #625: (tenant, turn, seq) -> frame. Every stored seq carries a
         # frame: there is no seq-0 marker row holding a turn open, and a
@@ -2054,6 +4007,7 @@ class InMemoryRepository:
         # ``list_stream_frames`` returns strictly greater seqs.
         self.stream_frames: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
         self.memory_patterns: Dict[str, Dict[str, Any]] = {}
+        self.memory_approvals: Dict[str, Dict[str, Any]] = {}
         self.write_decisions: List[Dict[str, Any]] = []
         self.episodes: Dict[str, Dict[str, Any]] = {}
         self.episode_memories: Dict[str, set] = {}
@@ -2062,6 +4016,9 @@ class InMemoryRepository:
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
         self._episode_lock = threading.RLock()
+        # #47: one global sequence, a per-tenant hash chain.
+        self.audit_ledger: List[Dict[str, Any]] = []
+        self._audit_lock = threading.RLock()
 
     def recorded_migrations(self) -> List[Dict[str, Any]]:
         """No migration ledger: this adapter has no schema to repair (#8)."""
@@ -2087,6 +4044,11 @@ class InMemoryRepository:
         value = copy.deepcopy(character)
         value.setdefault("tenant_id", "default")
         self.characters[value["id"]] = value
+        self.save_persona_version(
+            character_id=value["id"],
+            spec=persona_spec_from_card(value.get("card")),
+            notes="character saved",
+        )
 
     def get_character(
         self, character_id: str, tenant_id: Optional[str] = None
@@ -2116,10 +4078,147 @@ class InMemoryRepository:
             for character in sorted(values, key=lambda item: item["created_at"])
         ]
 
+    def _stored_conversation_pin(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[str]:
+        row = self.conversations.get(conversation_id) or {}
+        if tenant_id is not None and str(row.get("tenant_id") or "default") != str(tenant_id):
+            return None
+        return row.get("persona_version_id")
+
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         value = copy.deepcopy(conversation)
         value.setdefault("tenant_id", "default")
-        self.conversations[value["id"]] = value
+        value["persona_version_id"] = self._resolve_conversation_pin(value)
+        with self._list_lock:
+            self.conversations[value["id"]] = value
+
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        """Persist only the turn counter, preserving any concurrent pin write.
+
+        A legacy row whose pin is still ``NULL`` is pinned to the character's
+        latest version in the same locked step; an explicit upgrade can never
+        be overwritten by a stale conversation snapshot.
+        """
+
+        with self._list_lock:
+            row = self.conversations.get(str(conversation_id))
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            updated = copy.deepcopy(row)
+            updated["turn"] = int(turn)
+            if updated.get("persona_version_id") is None:
+                versions = self.list_persona_versions(row["character_id"])
+                if versions:
+                    updated["persona_version_id"] = versions[-1]["id"]
+            self.conversations[str(conversation_id)] = updated
+            return True
+
+    def compare_and_set_conversation_persona(
+        self, conversation_id: str, *, tenant_id: str,
+        expected: Optional[str], target: str,
+    ) -> bool:
+        with self._list_lock:
+            row = self.conversations.get(conversation_id)
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            if row.get("persona_version_id") != expected:
+                return False
+            updated = copy.deepcopy(row)
+            updated["persona_version_id"] = target
+            self.conversations[conversation_id] = updated
+            return True
+
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        with self._list_lock:
+            rows = {}
+            for conversation_id, pin in expected.items():
+                row = self.conversations.get(str(conversation_id))
+                if (row is None
+                        or str(row.get("tenant_id") or "default") != str(tenant_id)
+                        or row.get("character_id") != character_id
+                        or row.get("persona_version_id") != pin):
+                    return False
+                rows[str(conversation_id)] = row
+            for conversation_id, row in rows.items():
+                updated = copy.deepcopy(row)
+                updated["persona_version_id"] = target
+                self.conversations[conversation_id] = updated
+            return True
+
+    def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
+        return copy.deepcopy(self.persona_versions.get(version_id))
+
+    def _persona_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [copy.deepcopy(row) for row in self.persona_versions.values()
+                if row["character_id"] == character_id]
+
+    def _persona_find(
+        self, character_id: str, spec_hash: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_versions.values():
+            if (row["character_id"] == character_id and row["spec_hash"] == spec_hash
+                    and not row["notes"].startswith("rollback:")):
+                return copy.deepcopy(row)
+        return None
+
+    def _persona_insert(self, record: Dict[str, Any]) -> None:
+        self.persona_versions[record["id"]] = copy.deepcopy(record)
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            copy.deepcopy(row)
+            for row in self.persona_experiments.values()
+            if row["character_id"] == character_id
+        ]
+
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_experiments.values():
+            if row["character_id"] == character_id and row["name"] == name:
+                return copy.deepcopy(row)
+        return None
+
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        if self._experiment_find(
+            record["character_id"], record["name"]
+        ) is not None:
+            return
+        self.persona_experiments[record["id"]] = copy.deepcopy(record)
+
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_exposures.values():
+            if (
+                row["experiment_id"] == experiment_id
+                and row["conversation_id"] == conversation_id
+            ):
+                return copy.deepcopy(row)
+        return None
+
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return [
+            copy.deepcopy(row)
+            for row in self.persona_exposures.values()
+            if row["experiment_id"] == experiment_id
+        ]
+
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        if self._exposure_find(
+            record["experiment_id"], record["conversation_id"]
+        ) is None:
+            self.persona_exposures[record["id"]] = copy.deepcopy(record)
 
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
@@ -2201,16 +4300,27 @@ class InMemoryRepository:
         character_id: str,
         role: str = "cast",
         now: Optional[float] = None,
+        *,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if self.get_scene(scene_id) is None:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
             raise BadRequest("scene does not exist")
-        if self.get_character(character_id) is None:
+        if self.get_character(character_id, tenant_id=tenant_id) is None:
             raise BadRequest("scene character does not exist")
         row = _normalise_scene_member(scene_id, character_id, role, now)
+        existing = self.scene_members.get((scene_id, character_id))
+        if existing is not None:
+            # Replaying a join is idempotent: keep the first ``joined_at`` so
+            # the cast order does not move, and update only the role.
+            row["joined_at"] = existing["joined_at"]
         self.scene_members[(scene_id, character_id)] = row
         return copy.deepcopy(row)
 
-    def list_scene_members(self, scene_id: str) -> List[Dict[str, Any]]:
+    def list_scene_members(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
+            return []
         rows = [
             dict(row)
             for row in self.scene_members.values()
@@ -2219,7 +4329,11 @@ class InMemoryRepository:
         rows.sort(key=lambda row: (row["joined_at"], row["character_id"]))
         return rows
 
-    def remove_scene_member(self, scene_id: str, character_id: str) -> bool:
+    def remove_scene_member(
+        self, scene_id: str, character_id: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
+            return False
         return self.scene_members.pop((scene_id, character_id), None) is not None
 
     def append_message(self, message: Dict[str, Any]) -> None:
@@ -2389,6 +4503,182 @@ class InMemoryRepository:
             rows.append(dict(row))
         rows.sort(key=lambda row: (row["granted_at"], row["id"]))
         return rows
+
+    def record_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id, character_id
+        )
+        existing = next(
+            (dict(item) for item in self.deliveries.values()
+             if item["dedupe_key"] == dedupe_key),
+            None,
+        )
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self.deliveries[row["id"]] = row
+        return dict(row)
+
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id,
+            character_id, state="suppressed", attempts=0, last_error=reason,
+        )
+        existing = next(
+            (dict(item) for item in self.deliveries.values()
+             if item["dedupe_key"] == dedupe_key),
+            None,
+        )
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self.deliveries[row["id"]] = row
+        return dict(row)
+
+    def get_delivery(
+        self, delivery_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.deliveries.get(str(delivery_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return dict(row)
+
+    def list_deliveries(
+        self, state: Optional[str] = None, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if state is not None and state not in DELIVERY_STATES:
+            raise ValueError(f"state must be one of {DELIVERY_STATES}")
+        rows = [
+            dict(row)
+            for row in self.deliveries.values()
+            if (state is None or row["state"] == state)
+            and (tenant_id is None or row["tenant_id"] == tenant_id)
+        ]
+        rows.sort(key=lambda row: (-row["created_at"], row["id"]))
+        return rows
+
+    def save_inbox_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_inbox_item(item)
+        for existing in self.inbox_items.values():
+            if (
+                existing["tenant_id"] == row["tenant_id"]
+                and existing["user_id"] == row["user_id"]
+                and existing["decision_id"] == row["decision_id"]
+            ):
+                existing["character_id"] = row["character_id"]
+                return dict(existing)
+        self.inbox_items[row["id"]] = row
+        return dict(row)
+
+    def get_inbox_item(
+        self,
+        inbox_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None:
+            return None
+        if tenant_id is not None and row["tenant_id"] != tenant_id:
+            return None
+        if user_id is not None and row["user_id"] != user_id:
+            return None
+        return dict(row)
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        stamp = time.time() if now is None else float(now)
+        rows = [
+            dict(row)
+            for row in self.inbox_items.values()
+            if row["tenant_id"] == tenant_id and row["user_id"] == user_id
+        ]
+        visible = _filter_inbox(rows, state, stamp)
+        visible.sort(key=lambda row: (-row["created_at"], row["id"]))
+        return visible
+    def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_exemplar(exemplar)
+        existing = self.voice_exemplars.get(row["id"])
+        if existing is not None and existing.get("character_id") != row["character_id"]:
+            raise ExemplarIdConflict(row["id"], existing.get("character_id"))
+        self.voice_exemplars[row["id"]] = row
+        return dict(row)
+
+    def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
+        row = self.voice_exemplars.get(str(exemplar_id))
+        return None if row is None else dict(row)
+
+    def list_exemplars(
+        self, character_id: str, *, include_unconsented: bool = False
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            dict(row)
+            for row in self.voice_exemplars.values()
+            if row["character_id"] == character_id
+            and (include_unconsented or row["consent"])
+        ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]))
+        return rows
+
+    def select_exemplars(
+        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+    ) -> List[Dict[str, Any]]:
+        return _rank_exemplars(
+            self.list_exemplars(character_id), scene, k, token_budget
+        )
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] in ("read", "dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["read_at"] is None:
+            row["read_at"] = stamp
+        row["state"] = "read"
+        return True
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] == "dismissed":
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["dismissed_at"] is None:
+            row["dismissed_at"] = stamp
+        row["state"] = "dismissed"
+        return True
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] in ("dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        row["snoozed_until"] = until
+        row["state"] = "snoozed"
+        return True
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -2588,12 +4878,116 @@ class InMemoryRepository:
             return removed
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
-        key = (relationship["character_id"], relationship["user_id"])
-        self.relationships[key] = copy.deepcopy(relationship)
+        record = _relationship_record(relationship)
+        self.relationships[(record["character_id"], record["user_id"])] = record
 
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]:
         relationship = self.relationships.get((character_id, user_id))
-        return copy.deepcopy(relationship) if relationship else None
+        return _relationship_record(relationship) if relationship else None
+
+    def _relationship_event_rows(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        return [copy.deepcopy(row) for row in self.relationship_events.values()
+                if row["character_id"] == character_id and row["user_id"] == user_id]
+
+    def _relationship_event_seen(
+        self, character_id: str, user_id: str, source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> bool:
+        return any(
+            row["character_id"] == character_id
+            and row["user_id"] == user_id
+            and row.get("type") != RELATIONSHIP_RESET_EVENT
+            and row["source_turn"] == source_turn
+            and row.get("conversation_id") == conversation_id
+            for row in self.relationship_events.values()
+        )
+
+    def _insert_relationship_event(self, event: Dict[str, Any]) -> None:
+        self.relationship_events[event["id"]] = copy.deepcopy(event)
+
+    # ------------------------------------------------------- world knowledge
+    def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        value = _world_row(world)
+        with self._list_lock:
+            self.worlds[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        world = self.worlds.get(world_id)
+        if world is None or (tenant_id is not None and world["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(world)
+
+    def save_world_fact(
+        self, fact: Dict[str, Any], *, tenant_id: str
+    ) -> Dict[str, Any]:
+        value = _world_fact_row(fact)
+        # #30 review: the world lookup carries the tenant, so a caller cannot
+        # attach a fact to another tenant's world by guessing its id. The same
+        # message covers "absent" and "not yours" on purpose.
+        if self.get_world(value["world_id"], tenant_id=tenant_id) is None:
+            raise BadRequest("unknown world_id")
+        with self._list_lock:
+            self.world_facts[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def _world_visible(
+        self, fact: Dict[str, Any], tenant_id: str, world_id: Optional[str]
+    ) -> bool:
+        world = self.worlds.get(fact["world_id"])
+        return bool(
+            world is not None
+            and world["tenant_id"] == tenant_id
+            and (world_id is None or fact["world_id"] == world_id)
+        )
+
+    def list_world_facts(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]:
+        return _timeline_order([
+            copy.deepcopy(fact) for fact in self.world_facts.values()
+            if fact["world_id"] == world_id
+            and self._world_visible(fact, tenant_id, world_id)
+        ])
+
+    def save_character_knowledge(self, knowledge: Dict[str, Any]) -> Dict[str, Any]:
+        value = _knowledge_row(knowledge)
+        with self._list_lock:
+            self.character_knowledge[(value["character_id"], value["fact_id"])] = value
+        return copy.deepcopy(value)
+
+    def list_character_knowledge(self, character_id: str) -> List[Dict[str, Any]]:
+        rows = [copy.deepcopy(row) for (owner, _), row in self.character_knowledge.items()
+                if owner == character_id]
+        rows.sort(key=lambda row: row["fact_id"])
+        return rows
+
+    def can_know(
+        self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
+    ) -> bool:
+        fact = self.world_facts.get(fact_id)
+        if fact is None or not self._world_visible(fact, tenant_id, None):
+            return False
+        edge = self.character_knowledge.get((character_id, fact_id))
+        return _fact_known(fact, bool(edge and edge["knows"]), float(as_of))
+
+    def world_facts_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        moment = float(as_of)
+        rows = [copy.deepcopy(fact) for fact in self.world_facts.values()
+                if self._world_visible(fact, tenant_id, world_id)
+                and _fact_known(fact, bool(
+                    (edge := self.character_knowledge.get((character_id, fact["id"])))
+                    and edge["knows"]), moment)]
+        return _timeline_order(rows)
 
     def save_state(self, state: LarState) -> None:
         self.states[state.lar_id] = LarState.from_dict(state.to_dict())
@@ -2607,6 +5001,45 @@ class InMemoryRepository:
         with self._list_lock:
             self.events.append(value)
         return copy.deepcopy(value)
+
+    def append_audit(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        tenant_id, event_type, actor, payload = _audit_entry_value(entry)
+        with self._audit_lock:
+            tail = GENESIS
+            for row in reversed(self.audit_ledger):
+                if row["tenant_id"] == tenant_id:
+                    tail = row["hash"]
+                    break
+            seq = self.audit_ledger[-1]["seq"] + 1 if self.audit_ledger else 1
+            row = make_entry(
+                seq=seq,
+                tenant_id=tenant_id,
+                event_type=event_type,
+                actor=actor,
+                payload=payload,
+                prev_hash=tail,
+                created_at=entry.get("created_at"),
+            )
+            self.audit_ledger.append(row)
+        return copy.deepcopy(row)
+
+    def iter_audit(
+        self,
+        from_seq: int = 1,
+        to_seq: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        with self._audit_lock:
+            rows = [
+                copy.deepcopy(row)
+                for row in self.audit_ledger
+                if row["seq"] >= int(from_seq)
+                and (to_seq is None or row["seq"] <= int(to_seq))
+                and (tenant_id is None or row["tenant_id"] == tenant_id)
+            ]
+        rows.sort(key=lambda row: row["seq"])
+        return rows[: int(limit)] if limit is not None else rows
 
     def list_events(
         self,
@@ -2658,8 +5091,29 @@ class InMemoryRepository:
         return [copy.deepcopy(event) for event in values[-limit:]][::-1]
 
     def append_proactive(self, event: Dict[str, Any]) -> None:
+        stored = _identified(event, "pro_")
         with self._list_lock:
-            self.proactive.append(_identified(event, "pro_"))
+            self.proactive.append(stored)
+        if stored.get("kind") == "decision" and stored.get("user_id") \
+                and stored.get("character_id"):
+            character = self.get_character(str(stored["character_id"]))
+            self.log_proactive_decision(_proactive_ledger_record(
+                stored, str((character or {}).get("tenant_id") or "default")
+            ))
+
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool:
+        value = _identified(event, "pro_")
+        with self._list_lock:
+            if any(row.get("id") == value["id"] for row in self.proactive):
+                return False
+            self.proactive.append(copy.deepcopy(value))
+            return True
+
+    def release_proactive(self, event_id: str) -> None:
+        with self._list_lock:
+            self.proactive[:] = [
+                row for row in self.proactive if row.get("id") != event_id
+            ]
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if limit <= 0:
@@ -2667,6 +5121,26 @@ class InMemoryRepository:
         values = [
             event for event in self.proactive if event.get("character_id") == character_id
         ]
+        return [copy.deepcopy(event) for event in values[-limit:]][::-1]
+
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._list_lock:
+            values = [
+                event
+                for event in self.proactive
+                if event.get("user_id") == user_id
+                and (since is None or float(event.get("created_at") or 0.0) >= since)
+                and (until is None or float(event.get("created_at") or 0.0) < until)
+            ]
         return [copy.deepcopy(event) for event in values[-limit:]][::-1]
 
     def save_subscription(self, subscription: Dict[str, Any]) -> None:
@@ -2832,6 +5306,74 @@ class InMemoryRepository:
         self.proactive_prefs[(value["tenant_id"], value["user_id"])] = value
         return copy.deepcopy(value)
 
+    def log_proactive_decision(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_decision(record)
+        with self._list_lock:
+            existing = self.proactive_decisions.get(value["id"])
+            if existing is not None and existing != value:
+                raise BadRequest(f"proactive decision {value['id']} already exists")
+            self.proactive_decisions[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def get_proactive_decision(self, decision_id: str) -> Optional[Dict[str, Any]]:
+        decision_id = decision_id.get("id") if isinstance(decision_id, dict) else decision_id
+        with self._list_lock:
+            value = self.proactive_decisions.get(str(decision_id))
+        return copy.deepcopy(value) if value is not None else None
+
+    def record_proactive_outcome(self, decision_id: str, *, outcome: str,
+                                 latency: Optional[float] = None,
+                                 created_at: Optional[float] = None) -> Dict[str, Any]:
+        value = _normalize_proactive_outcome(decision_id, outcome, latency, created_at)
+        with self._list_lock:
+            if value["decision_id"] not in self.proactive_decisions:
+                raise BadRequest(f"unknown proactive decision: {value['decision_id']}")
+            existing = self.proactive_outcomes.get(value["decision_id"])
+            if existing is not None:
+                if (existing["outcome"], existing["latency"]) != (value["outcome"], value["latency"]):
+                    raise BadRequest("proactive outcome already recorded")
+                return copy.deepcopy(existing)
+            self.proactive_outcomes[value["decision_id"]] = value
+        return copy.deepcopy(value)
+
+    def list_proactive_decisions(
+        self, user_id: str, limit: int = 1000
+    ) -> List[Dict[str, Any]]:
+        """The subject's own ledger rows, oldest first, each with its outcome.
+
+        dsar export carries them under ``proactive``; the outcome is joined by
+        ``decision_id`` because a row the subject owns cannot be read without
+        the judgement it produced.
+        """
+
+        with self._list_lock:
+            rows = [
+                copy.deepcopy(row)
+                for row in self.proactive_decisions.values()
+                if row.get("user_id") == str(user_id)
+            ]
+            outcomes = {
+                row["decision_id"]: copy.deepcopy(row)
+                for row in self.proactive_outcomes.values()
+            }
+        rows.sort(key=lambda row: (float(row["created_at"]), str(row["id"])))
+        bounded = rows[: int(limit)]
+        for row in bounded:
+            outcome = outcomes.get(str(row["id"]))
+            row["outcome"] = outcome["outcome"] if outcome else None
+        return bounded
+
+    def proactive_ips_report(self, since: float = 0.0, until: Optional[float] = None,
+                             tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._list_lock:
+            decisions = [copy.deepcopy(row) for row in self.proactive_decisions.values()
+                         if float(row["created_at"]) >= float(since)
+                         and (until is None or float(row["created_at"]) <= float(until))
+                         and (tenant_id is None or row["tenant_id"] == str(tenant_id))]
+            outcomes = {row["decision_id"]: {"outcome": row["outcome"]}
+                        for row in self.proactive_outcomes.values()}
+        return _proactive_ips_report(decisions, outcomes)
+
     def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_memory_pattern(record)
         with self._list_lock:
@@ -2862,6 +5404,81 @@ class InMemoryRepository:
     def delete_memory_pattern(self, pattern_id: str) -> bool:
         with self._list_lock:
             return self.memory_patterns.pop(str(pattern_id), None) is not None
+
+    def save_memory_approval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_approval(record)
+        with self._list_lock:
+            return copy.deepcopy(
+                self.memory_approvals.setdefault(value["id"], value)
+            )
+
+    def get_memory_approval(
+        self, approval_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            row = self.memory_approvals.get(str(approval_id))
+            if row is None:
+                return None
+            if tenant_id is not None and row["tenant_id"] != tenant_id:
+                return None
+            return copy.deepcopy(row)
+
+    def list_memory_approvals(
+        self,
+        tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        wanted = (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("character_id", character_id),
+            ("status", status),
+        )
+        with self._list_lock:
+            rows = [
+                copy.deepcopy(row)
+                for row in self.memory_approvals.values()
+                if all(value is None or row[key] == value for key, value in wanted)
+            ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]))
+        return rows[: int(limit)]
+
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]:
+        if status not in ("approved", "denied"):
+            raise BadRequest("an approval resolves to approved or denied")
+        with self._list_lock:
+            row = self.memory_approvals.get(str(approval_id))
+            if row is None or row["tenant_id"] != tenant_id:
+                return None
+            if row["status"] != "pending":
+                return None
+            if row["expires_at"] <= float(now):
+                row["status"] = "expired"
+                row["resolved_at"] = row["expires_at"]
+                return None
+            row["status"] = status
+            row["resolved_at"] = float(now)
+            return copy.deepcopy(row)
+
+    def expire_memory_approvals(self, now: float) -> int:
+        changed = 0
+        with self._list_lock:
+            for row in self.memory_approvals.values():
+                if row["status"] == "pending" and row["expires_at"] <= float(now):
+                    row["status"] = "expired"
+                    row["resolved_at"] = row["expires_at"]
+                    changed += 1
+        return changed
+
+
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
@@ -3000,6 +5617,63 @@ class InMemoryRepository:
         ]
         for turn_id in doomed:
             del self.turn_traces[turn_id]
+        return len(doomed)
+
+    def save_turn_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_record(record)
+        with self._trace_lock:
+            self.turn_records[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def get_turn_record(
+        self,
+        conversation_id: str,
+        turn: int,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._trace_lock:
+            for record in self.turn_records.values():
+                if (
+                    record["conversation_id"] == str(conversation_id)
+                    and record["turn"] == int(turn)
+                    and (tenant_id is None or record["tenant_id"] == tenant_id)
+                ):
+                    return copy.deepcopy(record)
+        return None
+
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._trace_lock:
+            values = [
+                record
+                for record in self.turn_records.values()
+                if (tenant_id is None or record["tenant_id"] == tenant_id)
+                and (
+                    conversation_id is None
+                    or record["conversation_id"] == conversation_id
+                )
+            ]
+        values.sort(
+            key=lambda record: (float(record["created_at"]), record["id"]),
+            reverse=True,
+        )
+        return [copy.deepcopy(record) for record in values[: int(limit)]]
+
+    def prune_turn_records(self, before: float) -> int:
+        with self._trace_lock:
+            doomed = [
+                record_id
+                for record_id, record in self.turn_records.items()
+                if float(record["created_at"]) < float(before)
+            ]
+            for record_id in doomed:
+                del self.turn_records[record_id]
         return len(doomed)
 
     def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]:
@@ -3247,6 +5921,165 @@ class InMemoryRepository:
     def list_feature_flags(self) -> List[Dict[str, Any]]:
         with self._list_lock:
             return [copy.deepcopy(self.feature_flags[name]) for name in sorted(self.feature_flags)]
+
+    def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Store one asset under a global ``id``, deduped per tenant by digest.
+
+        ``(tenant_id, sha256)`` is the dedupe key, so a second row carrying the
+        same digest in the same tenant is refused. ``id`` is global: re-using an
+        id that belongs to another tenant would silently move that tenant's
+        bytes and scan evidence out from under it, so it is refused too.
+        """
+
+        row = copy.deepcopy(asset)
+        row["content"] = bytes(row["content"])
+        row["scan_labels"] = list(row.get("scan_labels") or [])
+        with self._list_lock:
+            existing = self.media_assets.get(row["id"])
+            if existing is not None and existing["tenant_id"] != row["tenant_id"]:
+                raise ValueError(_MEDIA_ID_TAKEN)
+            for other_id, other in self.media_assets.items():
+                if (
+                    other_id != row["id"]
+                    and other["tenant_id"] == row["tenant_id"]
+                    and other["sha256"] == row["sha256"]
+                ):
+                    raise ValueError(_MEDIA_DIGEST_TAKEN)
+            self.media_assets[row["id"]] = row
+
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.media_assets.get(str(asset_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(row)
+
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.media_assets.values():
+            if row["tenant_id"] == tenant_id and row["sha256"] == sha256:
+                return copy.deepcopy(row)
+        return None
+
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.media_assets.values()
+            if row["tenant_id"] == tenant_id and (state is None or row["state"] == state)
+        ]
+        return sorted(rows, key=lambda row: (-row["created_at"], row["id"]))
+
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Move one asset out of ``from_states``, or answer ``None``.
+
+        The decision is taken under the same lock as the read, so of two
+        reviewers who both saw a quarantined asset exactly one wins; the loser
+        learns it from ``None`` and writes no review row. Compare
+        ``resolve_memory_approval``, which resolves through the same rule.
+        """
+
+        wanted = tuple(str(state) for state in from_states)
+        with self._list_lock:
+            row = self.media_assets.get(str(asset_id))
+            if row is None or row["tenant_id"] != tenant_id:
+                return None
+            if row["state"] not in wanted:
+                return None
+            row["state"] = str(to_state)
+            row["decision"] = str(decision)
+            row["decision_reason"] = str(decision_reason)
+            row["decided_at"] = float(decided_at)
+            return copy.deepcopy(row)
+
+    def save_media_review(self, review: Dict[str, Any]) -> None:
+        row = copy.deepcopy(review)
+        row.setdefault("tenant_id", "default")
+        with self._list_lock:
+            existing = self.media_reviews.get(row["id"])
+            if existing is None:
+                self.media_reviews[row["id"]] = row
+                return
+            # The identity columns are written once: who decided, on which
+            # asset, in which queue, and the audit handle are the evidence. A
+            # re-save resolves the decision only, on the same column whitelist
+            # as the SQL ``ON CONFLICT ... DO UPDATE`` below, and keeps the
+            # recorded decision time when the caller carries none.
+            merged = copy.deepcopy(existing)
+            merged["state"] = row["state"]
+            merged["decision"] = row["decision"]
+            merged["note"] = row.get("note", "")
+            decided_at = row.get("decided_at")
+            if decided_at is not None:
+                merged["decided_at"] = decided_at
+            self.media_reviews[row["id"]] = merged
+
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.media_reviews.get(str(review_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(row)
+
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.media_reviews.values()
+            if row["tenant_id"] == tenant_id
+            and (asset_id is None or row["asset_id"] == asset_id)
+            and (queue is None or row["queue"] == queue)
+            and (state is None or row["state"] == state)
+        ]
+        return sorted(
+            rows, key=lambda row: (-row["created_at"], row["id"])
+        )[: max(0, int(limit))]
+
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "state", "scan_labels", "decision", "decision_reason", "decided_at",
+        }
+        changes = {key: value for key, value in changes.items() if key in allowed}
+        if not changes:
+            return None
+        with self._list_lock:
+            row = self.media_assets.get(str(asset_id))
+            if (
+                row is None
+                or row["tenant_id"] != tenant_id
+                or row["state"] not in expected_states
+            ):
+                return None
+            row = copy.deepcopy(row)
+            row.update(copy.deepcopy(changes))
+            self.media_assets[row["id"]] = row
+            return copy.deepcopy(row)
 
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
@@ -4130,6 +6963,24 @@ class InMemoryRepository:
             del self.memories[memory_id]
         erased["memories"] = len(memory_ids)
 
+        with self._list_lock:
+            media_ids = [
+                asset_id
+                for asset_id, row in self.media_assets.items()
+                if row.get("user_id") == user_id
+            ]
+            review_ids = [
+                review_id
+                for review_id, row in self.media_reviews.items()
+                if row.get("asset_id") in media_ids
+            ]
+            for review_id in review_ids:
+                del self.media_reviews[review_id]
+            for asset_id in media_ids:
+                del self.media_assets[asset_id]
+        erased["media_reviews"] = len(review_ids)
+        erased["media_assets"] = len(media_ids)
+
         message_ids = [
             message["id"]
             for conversation_id in conversation_ids
@@ -4156,6 +7007,12 @@ class InMemoryRepository:
             )
             for conversation_id in conversation_ids:
                 self.conversations.pop(conversation_id, None)
+            gone = set(conversation_ids)
+            for exposure_id in [
+                key for key, row in self.persona_exposures.items()
+                if row["conversation_id"] in gone
+            ]:
+                del self.persona_exposures[exposure_id]
         erased["conversations"] = len(conversation_ids)
         # #625: replay frames are addressable by ``<conversation>:<turn>``, so
         # they are selected through the same conversation ids the erase just
@@ -4266,6 +7123,15 @@ class InMemoryRepository:
             and record.get("conversation_id") not in conversation_ids
         }
         erased["retrievals"] = before_retrievals - len(self.turn_retrievals)
+        before_records = len(self.turn_records)
+        with self._trace_lock:
+            self.turn_records = {
+                record_id: record
+                for record_id, record in self.turn_records.items()
+                if record.get("user_id") != user_id
+                and record.get("conversation_id") not in conversation_ids
+            }
+        erased["turn_records"] = before_records - len(self.turn_records)
 
         with self._list_lock:
             job_ids = [
@@ -4295,7 +7161,11 @@ class InMemoryRepository:
         ]
         for key in relationship_keys:
             del self.relationships[key]
-        erased["relationships"] = len(relationship_keys)
+        event_ids = [key for key, row in self.relationship_events.items()
+                     if row["user_id"] == user_id]
+        for key in event_ids:
+            del self.relationship_events[key]
+        erased["relationships"] = len(relationship_keys) + len(event_ids)
 
         with self._list_lock:
             removed = [
@@ -4331,6 +7201,16 @@ class InMemoryRepository:
             del self.proactive_prefs[key]
         erased["proactive_prefs"] = len(prefs_keys)
 
+        # P32a (#35): receipts name the subject; an unattributed row stays.
+        delivery_ids = [
+            delivery_id
+            for delivery_id, row in self.deliveries.items()
+            if user_id and row.get("user_id") == user_id
+        ]
+        for delivery_id in delivery_ids:
+            del self.deliveries[delivery_id]
+        erased["proactive_deliveries"] = len(delivery_ids)
+
         with self._list_lock:
             removed = [
                 index
@@ -4339,7 +7219,23 @@ class InMemoryRepository:
             ]
             for index in reversed(removed):
                 del self.proactive[index]
-            erased["proactive"] = len(removed)
+            ledger_ids = [decision_id for decision_id, row
+                          in self.proactive_decisions.items() if row.get("user_id") == user_id]
+            for decision_id in ledger_ids:
+                del self.proactive_decisions[decision_id]
+                self.proactive_outcomes.pop(decision_id, None)
+            erased["proactive"] = len(removed) + len(ledger_ids)
+
+        # #710: the inbox rows are subject-scoped delivery state over those
+        # decisions, so they go with them rather than outliving the erase.
+        inbox_keys = [
+            key
+            for key, row in list(self.inbox_items.items())
+            if row.get("user_id") == user_id
+        ]
+        for key in inbox_keys:
+            del self.inbox_items[key]
+        erased["inbox_items"] = len(inbox_keys)
 
         with self._list_lock:
             pattern_ids = [
@@ -4349,7 +7245,15 @@ class InMemoryRepository:
             ]
             for pattern_id in pattern_ids:
                 del self.memory_patterns[pattern_id]
+            approval_ids = [
+                approval_id
+                for approval_id, row in self.memory_approvals.items()
+                if row.get("user_id") == user_id
+            ]
+            for approval_id in approval_ids:
+                del self.memory_approvals[approval_id]
         erased["patterns"] = len(pattern_ids)
+        erased["approvals"] = len(approval_ids)
 
         surviving_ids = set(self.memories.copy())
         embedding_ids = [
@@ -4563,24 +7467,31 @@ class InMemoryRepository:
     def transaction(self) -> Iterator["InMemoryRepository"]:
         """Roll back the event and outbox journal.
 
-        ``events``, ``outbox`` rows and ``outbox_consumers`` offsets written
-        through this adapter are snapshotted (deep copy) and restored when the
-        block raises. The event list joined the journal with P01b-2b: a traced
-        turn writes its audit row and outbox pointer in one transaction, and an
-        adapter cannot claim that pair is atomic while only half of it rolls
-        back. Other InMemoryRepository writes (characters, conversations,
-        memories, ...) are still outside this journal.
+        ``events``, ``outbox`` rows, ``outbox_consumers`` offsets and
+        relationship state/events written through this adapter are snapshotted
+        (deep copy) and restored when the block raises. The event list joined
+        the journal with P01b-2b: a traced turn writes its audit row and outbox
+        pointer in one transaction, and an adapter cannot claim that pair is
+        atomic while only half of it rolls back. Relationships joined for #29:
+        a reset writes state, reset event and audit decision in one transaction,
+        so a failed audit must not leave the first two behind. Other
+        InMemoryRepository writes (characters, conversations, memories, ...)
+        are still outside this journal.
         """
 
         with self._outbox_lock:
             events = copy.deepcopy(self.events)
             outbox = copy.deepcopy(self.outbox)
             offsets = copy.deepcopy(self.outbox_consumers)
+            relationships = copy.deepcopy(self.relationships)
+            relationship_events = copy.deepcopy(self.relationship_events)
             try:
                 yield self
             except BaseException:
                 self.events = events
                 self.outbox, self.outbox_consumers = outbox, offsets
+                self.relationships = relationships
+                self.relationship_events = relationship_events
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -4787,12 +7698,24 @@ class InMemoryRepository:
                 }
             )
 
-class SqliteRepository:
+class SqliteRepository(
+    _PersonaVersionStore, _PersonaExperimentStore, _RelationshipStore
+):
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
     # BEGIN IMMEDIATE covers domain writes and outbox writes together, which is
     # what lets an atomic dispatch roll back a crashed handler's side effect.
     durable_transactions = True
+
+    @property
+    def shares_state_across_processes(self) -> bool:
+        """A file database is reachable by another process; ``:memory:`` is not.
+
+        Postgres inherits this and sets ``path`` to its DSN, so the same
+        property answers for both durable adapters (#625 P07c-3).
+        """
+
+        return str(getattr(self, "path", ":memory:")) != ":memory:"
 
     def __init__(
         self,
@@ -4800,6 +7723,7 @@ class SqliteRepository:
         *,
         apply_migrations: bool = True,
         read_only: Optional[bool] = None,
+        at_rest: Optional[Any] = None,
     ) -> None:
         # ``read_only`` defaults to the ``apply_migrations`` negation so every
         # existing non-migrating caller (``db plan``) keeps its read-only view
@@ -4811,6 +7735,10 @@ class SqliteRepository:
             raise ValueError("a migrating repository cannot be read-only")
         self.path = path
         self._lock = threading.RLock()
+        # ``None`` keeps plaintext spans for a store that never enabled sealing
+        # (and for the read-only admin commands); the factory passes the real
+        # seam when ``LARES_AT_REST=seal`` (P46b-2d).
+        self._at_rest = at_rest
         self._connection = sqlite3.connect(
             path, check_same_thread=False, timeout=5.0
         )
@@ -5136,6 +8064,23 @@ class SqliteRepository:
             return self._connection.execute(sql, params).fetchall()
 
     # -------------------------------------------------------------- characters
+    _PERSONA_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_versions "
+        "(id, character_id, semver, spec_hash, spec_json, rules_hash, "
+        "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    _PERSONA_EXPERIMENT_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_experiments "
+        "(id, character_id, name, definition_hash, definition_json, "
+        "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
+    _PERSONA_EXPOSURE_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_exposures "
+        "(id, experiment_id, conversation_id, arm, persona_version_id, "
+        "algorithm, experiment_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
     def save_character(self, character: Dict[str, Any]) -> None:
         self._execute(
             "INSERT OR REPLACE INTO characters "
@@ -5147,6 +8092,11 @@ class SqliteRepository:
                 float(character["created_at"]),
                 character.get("tenant_id", "default"),
             ),
+        )
+        self.save_persona_version(
+            character_id=character["id"],
+            spec=persona_spec_from_card(character.get("card")),
+            notes="character saved",
         )
 
     @staticmethod
@@ -5186,11 +8136,21 @@ class SqliteRepository:
         return [self._character_from_row(row) for row in rows]
 
     # ------------------------------------------------------------ conversations
+    def _stored_conversation_pin(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[str]:
+        row = self._fetchone(
+            "SELECT persona_version_id FROM conversations WHERE id = ? AND tenant_id = ?",
+            (conversation_id, str(tenant_id or "default")),
+        )
+        return row["persona_version_id"] if row else None
+
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
+        pin = self._resolve_conversation_pin(conversation)
         self._execute(
             "INSERT OR REPLACE INTO conversations "
-            "(id, character_id, user_id, branch_id, parent_id, turn, created_at, tenant_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, character_id, user_id, branch_id, parent_id, turn, created_at, "
+            "tenant_id, persona_version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 conversation["id"],
                 conversation["character_id"],
@@ -5200,8 +8160,50 @@ class SqliteRepository:
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
+                pin,
             ),
         )
+
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET turn = ?, "
+            "persona_version_id = CASE WHEN persona_version_id IS NULL THEN ("
+            "SELECT id FROM persona_versions "
+            "WHERE character_id = conversations.character_id "
+            "ORDER BY created_at DESC, id DESC LIMIT 1) "
+            "ELSE persona_version_id END "
+            "WHERE id = ? AND tenant_id = ?",
+            (int(turn), conversation_id, str(tenant_id or "default")),
+        ) > 0
+
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET persona_version_id = ? "
+            "WHERE id = ? AND tenant_id = ? AND persona_version_id IS ?",
+            (target, conversation_id, str(tenant_id or "default"), expected),
+        ) > 0
+
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        try:
+            with self.transaction():
+                for conversation_id in sorted(expected):
+                    if not self._execute_count(
+                        "UPDATE conversations SET persona_version_id = ? "
+                        "WHERE id = ? AND tenant_id = ? AND character_id = ? "
+                        "AND persona_version_id IS ?",
+                        (target, str(conversation_id),
+                         str(tenant_id or "default"), character_id,
+                         expected[conversation_id]),
+                    ):
+                        raise _PersonaBulkConflict(str(conversation_id))
+        except _PersonaBulkConflict:
+            return False
+        return True
 
     @staticmethod
     def _conversation_from_row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -5214,6 +8216,7 @@ class SqliteRepository:
             "turn": int(row["turn"]),
             "created_at": row["created_at"],
             "tenant_id": row["tenant_id"],
+            "persona_version_id": row["persona_version_id"],
         }
 
     def get_conversation(
@@ -5313,34 +8316,186 @@ class SqliteRepository:
         character_id: str,
         role: str = "cast",
         now: Optional[float] = None,
+        *,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if self.get_scene(scene_id) is None:
+        if self.get_scene(scene_id, tenant_id=tenant_id) is None:
             raise BadRequest("scene does not exist")
-        if self.get_character(character_id) is None:
+        if self.get_character(character_id, tenant_id=tenant_id) is None:
             raise BadRequest("scene character does not exist")
         row = _normalise_scene_member(scene_id, character_id, role, now)
+        # Replaying a join keeps the original ``joined_at`` and only updates
+        # the role, so the existing cast order never moves. The conflict
+        # branch deliberately leaves ``joined_at`` alone.
         self._execute(
             "INSERT INTO scene_members (scene_id, character_id, role, joined_at) "
             "VALUES (?,?,?,?) ON CONFLICT (scene_id, character_id) DO UPDATE SET "
-            "role = excluded.role, joined_at = excluded.joined_at",
+            "role = excluded.role",
             (row["scene_id"], row["character_id"], row["role"], row["joined_at"]),
         )
-        return row
-
-    def list_scene_members(self, scene_id: str) -> List[Dict[str, Any]]:
-        rows = self._fetchall(
-            "SELECT * FROM scene_members WHERE scene_id = ? "
-            "ORDER BY joined_at, character_id",
-            (scene_id,),
+        stored = self._fetchone(
+            "SELECT * FROM scene_members WHERE scene_id = ? AND character_id = ?",
+            (row["scene_id"], row["character_id"]),
         )
+        return dict(stored) if stored is not None else row
+
+    def list_scene_members(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if tenant_id is None:
+            rows = self._fetchall(
+                "SELECT * FROM scene_members WHERE scene_id = ? "
+                "ORDER BY joined_at, character_id",
+                (scene_id,),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT m.* FROM scene_members m JOIN scenes s "
+                "ON s.id = m.scene_id JOIN conversations c "
+                "ON c.id = s.conversation_id "
+                "WHERE m.scene_id = ? AND c.tenant_id = ? "
+                "ORDER BY m.joined_at, m.character_id",
+                (scene_id, tenant_id),
+            )
         return [dict(row) for row in rows]
 
-    def remove_scene_member(self, scene_id: str, character_id: str) -> bool:
+    def remove_scene_member(
+        self, scene_id: str, character_id: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        if tenant_id is not None and self.get_scene(
+            scene_id, tenant_id=tenant_id
+        ) is None:
+            return False
         return bool(
             self._execute_count(
                 "DELETE FROM scene_members WHERE scene_id = ? AND character_id = ?",
                 (scene_id, character_id),
             )
+        )
+
+    # ------------------------------------------------------- persona versions
+    @staticmethod
+    def _persona_version_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "semver": row["semver"],
+            "spec_hash": row["spec_hash"],
+            "spec": json.loads(row["spec_json"]),
+            "rules_hash": row["rules_hash"],
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+            "notes": row["notes"],
+        }
+
+    def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone("SELECT * FROM persona_versions WHERE id = ?",
+                             (version_id,))
+        return self._persona_version_from_row(row) if row else None
+
+    def _persona_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._persona_version_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_versions WHERE character_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (character_id,),
+            )
+        ]
+
+    def _persona_find(
+        self, character_id: str, spec_hash: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_versions WHERE character_id = ? "
+            "AND spec_hash = ? AND substr(notes, 1, 9) != 'rollback:' "
+            "ORDER BY created_at ASC LIMIT 1",
+            (character_id, spec_hash),
+        )
+        return self._persona_version_from_row(row) if row else None
+
+    def _persona_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_FIELDS),
+        )
+
+    @staticmethod
+    def _experiment_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "name": row["name"],
+            "definition_hash": row["definition_hash"],
+            "definition": json.loads(row["definition_json"]),
+            "definition_json": row["definition_json"],
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+        }
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._experiment_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_experiments WHERE character_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (character_id,),
+            )
+        ]
+
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_experiments "
+            "WHERE character_id = ? AND name = ?",
+            (character_id, name),
+        )
+        return self._experiment_from_row(row) if row else None
+
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_EXPERIMENT_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_EXPERIMENT_FIELDS),
+        )
+
+    @staticmethod
+    def _exposure_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "experiment_id": row["experiment_id"],
+            "conversation_id": row["conversation_id"],
+            "arm": row["arm"],
+            "persona_version_id": row["persona_version_id"],
+            "algorithm": row["algorithm"],
+            "experiment_hash": row["experiment_hash"],
+            "created_at": row["created_at"],
+        }
+
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_exposures "
+            "WHERE experiment_id = ? AND conversation_id = ?",
+            (experiment_id, conversation_id),
+        )
+        return self._exposure_from_row(row) if row else None
+
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._exposure_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_exposures WHERE experiment_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (experiment_id,),
+            )
+        ]
+
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_EXPOSURE_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_EXPOSURE_FIELDS),
         )
 
     def append_message(self, message: Dict[str, Any]) -> None:
@@ -5655,6 +8810,291 @@ class SqliteRepository:
         )
         return [dict(row) for row in rows]
 
+    def _delivery_by_key(self, dedupe_key: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM proactive_deliveries WHERE dedupe_key = ?",
+            (dedupe_key,),
+        )
+        return None if row is None else _delivery_from_row(row)
+
+    def record_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id, character_id
+        )
+        existing = self._delivery_by_key(dedupe_key)
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self._execute(
+            "INSERT INTO proactive_deliveries (id, decision_id, tenant_id, "
+            "user_id, character_id, channel, dedupe_key, state, attempts, "
+            "last_error, created_at, delivered_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (dedupe_key) DO NOTHING",
+            tuple(row[key] for key in (
+                "id", "decision_id", "tenant_id", "user_id", "character_id",
+                "channel", "dedupe_key", "state", "attempts", "last_error",
+                "created_at", "delivered_at",
+            )),
+        )
+        stored = self._delivery_by_key(dedupe_key)
+        if stored is None:  # the unique key or our insert guarantees a row
+            raise RuntimeError("delivery receipt vanished after insert")
+        return stored
+
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id,
+            character_id, state="suppressed", attempts=0, last_error=reason,
+        )
+        existing = self._delivery_by_key(dedupe_key)
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self._execute(
+            "INSERT INTO proactive_deliveries (id, decision_id, tenant_id, "
+            "user_id, character_id, channel, dedupe_key, state, attempts, "
+            "last_error, created_at, delivered_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (dedupe_key) DO NOTHING",
+            tuple(row[key] for key in (
+                "id", "decision_id", "tenant_id", "user_id", "character_id",
+                "channel", "dedupe_key", "state", "attempts", "last_error",
+                "created_at", "delivered_at",
+            )),
+        )
+        stored = self._delivery_by_key(dedupe_key)
+        if stored is None:  # the unique key or our insert guarantees a row
+            raise RuntimeError("delivery receipt vanished after insert")
+        return stored
+
+    def get_delivery(
+        self, delivery_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM proactive_deliveries WHERE id = ?", (delivery_id,)
+        )
+        if row is None:
+            return None
+        receipt = _delivery_from_row(row)
+        if tenant_id is not None and receipt["tenant_id"] != tenant_id:
+            return None
+        return receipt
+
+    def list_deliveries(
+        self, state: Optional[str] = None, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if state is not None and state not in DELIVERY_STATES:
+            raise ValueError(f"state must be one of {DELIVERY_STATES}")
+        clauses: List[str] = []
+        params: List[Any] = []
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(state)
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT * FROM proactive_deliveries"
+            + where
+            + " ORDER BY created_at DESC, id",
+            tuple(params),
+        )
+        return [_delivery_from_row(row) for row in rows]
+
+    def save_inbox_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_inbox_item(item)
+        existing = self._fetchone(
+            "SELECT * FROM inbox_items WHERE tenant_id = ? AND user_id = ? "
+            "AND decision_id = ?",
+            (row["tenant_id"], row["user_id"], row["decision_id"]),
+        )
+        if existing is not None:
+            self._execute(
+                "UPDATE inbox_items SET character_id = ? WHERE id = ?",
+                (row["character_id"], existing["id"]),
+            )
+            return _inbox_from_row(
+                self._fetchone(
+                    "SELECT * FROM inbox_items WHERE id = ?", (existing["id"],)
+                )
+            )
+        self._execute(
+            "INSERT INTO inbox_items (id, decision_id, tenant_id, user_id, "
+            "character_id, created_at, read_at, dismissed_at, snoozed_until, "
+            "state) VALUES (?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (id) DO UPDATE SET decision_id = excluded.decision_id, "
+            "tenant_id = excluded.tenant_id, user_id = excluded.user_id, "
+            "character_id = excluded.character_id, "
+            "created_at = excluded.created_at, read_at = excluded.read_at, "
+            "dismissed_at = excluded.dismissed_at, "
+            "snoozed_until = excluded.snoozed_until, state = excluded.state",
+            (
+                row["id"],
+                row["decision_id"],
+                row["tenant_id"],
+                row["user_id"],
+                row["character_id"],
+                row["created_at"],
+                row["read_at"],
+                row["dismissed_at"],
+                row["snoozed_until"],
+                row["state"],
+            ),
+        )
+        return _inbox_from_row(
+            self._fetchone(
+                "SELECT * FROM inbox_items WHERE id = ?", (row["id"],)
+            )
+        )
+
+    def get_inbox_item(
+        self,
+        inbox_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM inbox_items WHERE id = ?", (inbox_id,)
+        )
+        if row is None:
+            return None
+        item = _inbox_from_row(row)
+        if tenant_id is not None and item["tenant_id"] != tenant_id:
+            return None
+        if user_id is not None and item["user_id"] != user_id:
+            return None
+        return item
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        stamp = time.time() if now is None else float(now)
+        rows = [
+            _inbox_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM inbox_items WHERE tenant_id = ? AND user_id = ? "
+                "ORDER BY created_at DESC, id",
+                (tenant_id, user_id),
+            )
+        ]
+        return _filter_inbox(rows, state, stamp)
+    def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_exemplar(exemplar)
+        updated = self._execute_count(
+            "INSERT INTO voice_exemplars (id, character_id, scene_tags, text, "
+            "source, consent, style_json, created_at) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (id) DO UPDATE SET character_id = excluded.character_id, "
+            "scene_tags = excluded.scene_tags, text = excluded.text, "
+            "source = excluded.source, consent = excluded.consent, "
+            "style_json = excluded.style_json, created_at = excluded.created_at "
+            "WHERE voice_exemplars.character_id = excluded.character_id",
+            (
+                row["id"],
+                row["character_id"],
+                json.dumps(row["scene_tags"], ensure_ascii=False),
+                row["text"],
+                row["source"],
+                1 if row["consent"] else 0,
+                json.dumps(row["style_json"], sort_keys=True, ensure_ascii=False),
+                row["created_at"],
+            ),
+        )
+        if not updated:
+            existing = self.get_exemplar(row["id"])
+            raise ExemplarIdConflict(
+                row["id"], existing.get("character_id") if existing else None
+            )
+        return row
+
+    def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM voice_exemplars WHERE id = ?", (exemplar_id,)
+        )
+        return None if row is None else _exemplar_from_row(row)
+
+    def list_exemplars(
+        self, character_id: str, *, include_unconsented: bool = False
+    ) -> List[Dict[str, Any]]:
+        clauses = ["character_id = ?"]
+        params: List[Any] = [character_id]
+        if not include_unconsented:
+            clauses.append("consent = 1")
+        rows = self._fetchall(
+            "SELECT * FROM voice_exemplars WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at, id",
+            tuple(params),
+        )
+        return [_exemplar_from_row(row) for row in rows]
+
+    def select_exemplars(
+        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+    ) -> List[Dict[str, Any]]:
+        return _rank_exemplars(
+            self.list_exemplars(character_id), scene, k, token_budget
+        )
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'read', "
+                "read_at = COALESCE(read_at, ?) "
+                "WHERE id = ? AND state NOT IN ('read', 'dismissed', 'started')",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'dismissed', "
+                "dismissed_at = COALESCE(dismissed_at, ?) "
+                "WHERE id = ? AND state != 'dismissed'",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        row = self._fetchone("SELECT state FROM inbox_items WHERE id = ?", (inbox_id,))
+        if row is None or str(row["state"]) in ("dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'snoozed', snoozed_until = ? "
+                "WHERE id = ? AND state NOT IN ('dismissed', 'started')",
+                (until, inbox_id),
+            )
+            > 0
+        )
+
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
     ) -> Optional[Memory]:
@@ -5929,16 +9369,13 @@ class SqliteRepository:
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
         self._execute(
             "INSERT OR REPLACE INTO relationships "
-            "(character_id, user_id, affinity, level, interactions, last_interaction_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                relationship["character_id"],
-                relationship["user_id"],
-                float(relationship["affinity"]),
-                int(relationship["level"]),
-                int(relationship["interactions"]),
-                relationship.get("last_interaction_at"),
-            ),
+            "(character_id, user_id, affinity, level, interactions, "
+            "last_interaction_at, trust, intimacy, tension, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(_relationship_record(relationship)[field] for field in (
+                "character_id", "user_id", "affinity", "level", "interactions",
+                "last_interaction_at", "trust", "intimacy", "tension", "updated_at",
+            )),
         )
 
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]:
@@ -5948,14 +9385,158 @@ class SqliteRepository:
         )
         if row is None:
             return None
-        return {
-            "character_id": row["character_id"],
-            "user_id": row["user_id"],
-            "affinity": row["affinity"],
-            "level": int(row["level"]),
-            "interactions": int(row["interactions"]),
-            "last_interaction_at": row["last_interaction_at"],
-        }
+        return _relationship_record(
+            {
+                "character_id": row["character_id"],
+                "user_id": row["user_id"],
+                "affinity": row["affinity"],
+                "level": row["level"],
+                "interactions": row["interactions"],
+                "last_interaction_at": row["last_interaction_at"],
+                "trust": row["trust"],
+                "intimacy": row["intimacy"],
+                "tension": row["tension"],
+                "updated_at": row["updated_at"],
+            }
+        )
+
+    def _relationship_event_rows(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        return [dict(row) for row in self._fetchall(
+            "SELECT * FROM relationship_events WHERE character_id = ? "
+            "AND user_id = ?", (character_id, user_id))]
+
+    def _relationship_event_seen(
+        self, character_id: str, user_id: str, source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> bool:
+        sql = (
+            "SELECT 1 FROM relationship_events WHERE character_id = ? "
+            "AND user_id = ? AND source_turn = ? AND type != ?"
+        )
+        params: List[Any] = [
+            character_id, user_id, source_turn, RELATIONSHIP_RESET_EVENT,
+        ]
+        # #777: ``source_turn`` is the ordinal *inside a conversation*, so two
+        # conversations of the same pair both reach turn 3. The replay key is
+        # (character, user, conversation, turn); a NULL conversation id is its
+        # own bucket rather than "any conversation". Reset events carry the
+        # sentinel turn 0 and are not replayable turn events (#29).
+        if conversation_id is None:
+            sql += " AND conversation_id IS NULL"
+        else:
+            sql += " AND conversation_id = ?"
+            params.append(conversation_id)
+        return self._fetchone(sql, tuple(params)) is not None
+
+    def _insert_relationship_event(self, event: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT INTO relationship_events "
+            "(id, character_id, user_id, type, delta_json, source_turn, "
+            "conversation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(event[field] for field in (
+                "id", "character_id", "user_id", "type", "delta_json",
+                "source_turn", "conversation_id", "created_at",
+            )),
+        )
+
+    # ------------------------------------------------------- world knowledge
+    def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        value = _world_row(world)
+        self._replace_row("worlds", ("id", "tenant_id", "name"),
+                          (value["id"], value["tenant_id"], value["name"]))
+        return value
+
+    def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        sql, params = "SELECT * FROM worlds WHERE id = ?", [world_id]
+        if tenant_id is not None:
+            sql, params = sql + " AND tenant_id = ?", [world_id, tenant_id]
+        row = self._fetchone(sql, tuple(params))
+        return dict(row) if row is not None else None
+
+    def save_world_fact(
+        self, fact: Dict[str, Any], *, tenant_id: str
+    ) -> Dict[str, Any]:
+        value = _world_fact_row(fact)
+        if self.get_world(value["world_id"], tenant_id=tenant_id) is None:
+            raise BadRequest("unknown world_id")
+        self._replace_row(
+            "world_facts", ("id", "world_id", "fact", "visibility", "valid_from", "valid_to"),
+            (value["id"], value["world_id"], value["fact"], value["visibility"],
+             value["valid_from"], value["valid_to"]))
+        return value
+
+    def list_world_facts(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]:
+        # The join is the tenant filter: a world that is not the caller's is
+        # indistinguishable from one that never existed.
+        return _timeline_order([dict(row) for row in self._fetchall(
+            "SELECT f.* FROM world_facts f JOIN worlds w ON w.id = f.world_id "
+            "WHERE w.tenant_id = ? AND f.world_id = ?", (tenant_id, world_id))])
+
+    def save_character_knowledge(self, knowledge: Dict[str, Any]) -> Dict[str, Any]:
+        value = _knowledge_row(knowledge)
+        self._replace_row(
+            "character_knowledge", ("character_id", "fact_id", "knows", "source"),
+            (value["character_id"], value["fact_id"], int(value["knows"]), value["source"]),
+            conflict="character_id, fact_id")
+        return value
+
+    def list_character_knowledge(self, character_id: str) -> List[Dict[str, Any]]:
+        rows = []
+        for row in self._fetchall(
+                "SELECT * FROM character_knowledge WHERE character_id = ? ORDER BY fact_id",
+                (character_id,)):
+            value = dict(row)
+            value["knows"] = bool(value["knows"])
+            rows.append(value)
+        return rows
+
+    def can_know(
+        self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
+    ) -> bool:
+        fact = self._fetchone(
+            "SELECT f.* FROM world_facts f JOIN worlds w ON w.id = f.world_id "
+            "WHERE f.id = ? AND w.tenant_id = ?", (fact_id, tenant_id))
+        if fact is None:
+            return False
+        edge = self._fetchone(
+            "SELECT knows FROM character_knowledge WHERE character_id = ? AND fact_id = ?",
+            (character_id, fact_id))
+        return _fact_known(dict(fact), bool(edge and edge["knows"]), float(as_of))
+
+    def world_facts_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        # The visibility predicate is in the query: a caller that forgets a
+        # Python filter still cannot see a secret fact without an edge. The
+        # inner join scopes every row to the caller's tenant *and* drops a
+        # fact whose world is gone, so an orphan cannot stay visible.
+        sql = (
+            "SELECT f.* FROM world_facts f "
+            "JOIN worlds w ON w.id = f.world_id "
+            "LEFT JOIN character_knowledge k "
+            "ON k.fact_id = f.id AND k.character_id = ? "
+            "WHERE w.tenant_id = ? "
+            "AND (f.valid_from IS NULL OR f.valid_from <= ?) "
+            "AND (f.valid_to IS NULL OR f.valid_to > ?) "
+            "AND (f.visibility = 'public' OR k.knows = 1)"
+        )
+        params: List[Any] = [
+            character_id, tenant_id, float(as_of), float(as_of)
+        ]
+        if world_id is not None:
+            sql, params = sql + " AND f.world_id = ?", params + [world_id]
+        return _timeline_order(
+            [dict(row) for row in self._fetchall(sql, tuple(params))]
+        )
 
     # ------------------------------------------------------------------- state
     def save_state(self, state: LarState) -> None:
@@ -6000,6 +9581,76 @@ class SqliteRepository:
             if not self._transaction_depth:
                 self._connection.commit()
         return self.get_event(value["id"])  # type: ignore[return-value]
+
+    def _audit_serialize(self, tenant_id: str) -> None:
+        """Serialise the tail read and insert for ``tenant_id`` (#47).
+
+        SQLite already holds a write lock from ``BEGIN IMMEDIATE`` and Postgres
+        overrides this with an advisory transaction lock: ``FOR UPDATE`` cannot
+        lock a tail row that does not exist yet, so a tenant's first two rows
+        could otherwise both claim :data:`GENESIS`.
+        """
+
+        return None
+
+    def append_audit(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        tenant_id, event_type, actor, payload = _audit_entry_value(entry)
+        with self.transaction():
+            self._audit_serialize(tenant_id)
+            tail = self._fetchone(
+                "SELECT hash FROM audit_ledger WHERE tenant_id = ? "
+                "ORDER BY seq DESC LIMIT 1",
+                (tenant_id,),
+            )
+            next_row = self._fetchone(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM audit_ledger"
+            )
+            row = make_entry(
+                seq=int(next_row["next_seq"]),
+                tenant_id=tenant_id,
+                event_type=event_type,
+                actor=actor,
+                payload=payload,
+                prev_hash=(str(tail["hash"]) if tail is not None else GENESIS),
+                created_at=entry.get("created_at"),
+            )
+            self._execute(
+                "INSERT INTO audit_ledger "
+                "(seq, tenant_id, event_type, actor, payload_json, prev_hash, "
+                "hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["seq"],
+                    row["tenant_id"],
+                    row["event_type"],
+                    row["actor"],
+                    row["payload_json"],
+                    row["prev_hash"],
+                    row["hash"],
+                    row["created_at"],
+                ),
+            )
+        return row
+
+    def iter_audit(
+        self,
+        from_seq: int = 1,
+        to_seq: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM audit_ledger WHERE seq >= ?"
+        params: List[Any] = [int(from_seq)]
+        if to_seq is not None:
+            sql += " AND seq <= ?"
+            params.append(int(to_seq))
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY seq ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(row) for row in self._fetchall(sql, tuple(params))]
 
     def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
         return _event_from_row(
@@ -6074,19 +9725,55 @@ class SqliteRepository:
 
     # -------------------------------------------------------------- proactive
     def append_proactive(self, event: Dict[str, Any]) -> None:
+        created_at = float(event.get("created_at", time.time()))
+        event_id = event.get("id") or ("pro_" + uuid.uuid4().hex[:16])
         self._execute(
             "INSERT OR REPLACE INTO proactive_events "
             "(id, character_id, user_id, kind, payload, decision, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
-                event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                event_id,
                 event["character_id"],
                 event["user_id"],
                 event["kind"],
                 json.dumps(event.get("payload", {}), ensure_ascii=False),
                 json.dumps(event.get("decision", {}), ensure_ascii=False),
-                float(event.get("created_at", time.time())),
+                created_at,
             ),
+        )
+        if event.get("kind") == "decision" and event.get("user_id") \
+                and event.get("character_id"):
+            character = self.get_character(str(event["character_id"]))
+            stored = dict(event, id=event_id, created_at=created_at)
+            self.log_proactive_decision(_proactive_ledger_record(
+                stored, str((character or {}).get("tenant_id") or "default")
+            ))
+
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool:
+        # ``INSERT OR IGNORE`` on the primary key is the reservation itself:
+        # the check and the write are one statement, so two ticks (or two
+        # processes) cannot both believe they won the window.
+        return (
+            self._execute_count(
+                "INSERT OR IGNORE INTO proactive_events "
+                "(id, character_id, user_id, kind, payload, decision, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                    event["character_id"],
+                    event["user_id"],
+                    event["kind"],
+                    json.dumps(event.get("payload", {}), ensure_ascii=False),
+                    json.dumps(event.get("decision", {}), ensure_ascii=False),
+                    float(event.get("created_at", time.time())),
+                ),
+            )
+            > 0
+        )
+
+    def release_proactive(self, event_id: str) -> None:
+        self._execute(
+            "DELETE FROM proactive_events WHERE id = ?", (str(event_id),)
         )
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
@@ -6095,18 +9782,46 @@ class SqliteRepository:
             "ORDER BY rowid DESC LIMIT ?",
             (character_id, int(limit)),
         )
-        return [
-            {
-                "id": row["id"],
-                "character_id": row["character_id"],
-                "user_id": row["user_id"],
-                "kind": row["kind"],
-                "payload": json.loads(row["payload"] or "{}"),
-                "decision": json.loads(row["decision"] or "{}"),
-                "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
+        return [self._proactive_row(row) for row in rows]
+
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses = ["user_id = ?"]
+        params: List[Any] = [user_id]
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at < ?")
+            params.append(float(until))
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM proactive_events WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._proactive_row(row) for row in rows]
+
+    @staticmethod
+    def _proactive_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "user_id": row["user_id"],
+            "kind": row["kind"],
+            "payload": json.loads(row["payload"] or "{}"),
+            "decision": json.loads(row["decision"] or "{}"),
+            "created_at": row["created_at"],
+        }
 
     # ---------------------------------------------------------------- billing
     def save_subscription(self, subscription: Dict[str, Any]) -> None:
@@ -6481,6 +10196,111 @@ class SqliteRepository:
         )
         return value
 
+    def log_proactive_decision(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_decision(record)
+        self._execute(
+            "INSERT INTO proactive_decisions (id, tenant_id, user_id, character_id, "
+            "context_json, utility, action, propensity, model_version, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            (value["id"], value["tenant_id"], value["user_id"], value["character_id"],
+             json.dumps(value["context_json"], sort_keys=True, separators=(",", ":")),
+             value["utility"], value["action"], value["propensity"],
+             value["model_version"], value["created_at"]),
+        )
+        if self.get_proactive_decision(value["id"]) != value:
+            raise BadRequest(f"proactive decision {value['id']} already exists")
+        return value
+
+    def get_proactive_decision(self, decision_id: str) -> Optional[Dict[str, Any]]:
+        decision_id = decision_id.get("id") if isinstance(decision_id, dict) else decision_id
+        row = self._fetchone("SELECT * FROM proactive_decisions WHERE id = ?",
+                             (str(decision_id),))
+        if row is None:
+            return None
+        try:
+            context = json.loads(row["context_json"] or "{}")
+        except (TypeError, ValueError):
+            context = {}
+        return {"id": row["id"], "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"], "character_id": row["character_id"],
+                "context_json": context if isinstance(context, dict) else {},
+                "utility": float(row["utility"]), "action": row["action"],
+                "propensity": float(row["propensity"]),
+                "model_version": row["model_version"],
+                "created_at": float(row["created_at"])}
+
+    def record_proactive_outcome(self, decision_id: str, *, outcome: str,
+                                 latency: Optional[float] = None,
+                                 created_at: Optional[float] = None) -> Dict[str, Any]:
+        value = _normalize_proactive_outcome(decision_id, outcome, latency, created_at)
+        if self.get_proactive_decision(value["decision_id"]) is None:
+            raise BadRequest(f"unknown proactive decision: {value['decision_id']}")
+        self._execute(
+            "INSERT INTO proactive_outcomes (decision_id, outcome, latency, created_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(decision_id) DO NOTHING",
+            (value["decision_id"], value["outcome"], value["latency"], value["created_at"]),
+        )
+        row = self._fetchone("SELECT * FROM proactive_outcomes WHERE decision_id = ?",
+                             (value["decision_id"],))
+        stored = {"decision_id": row["decision_id"], "outcome": row["outcome"],
+                  "latency": float(row["latency"]) if row["latency"] is not None else None,
+                  "created_at": float(row["created_at"])}
+        if (stored["outcome"], stored["latency"]) != (value["outcome"], value["latency"]):
+            raise BadRequest("proactive outcome already recorded")
+        return stored
+
+    def list_proactive_decisions(
+        self, user_id: str, limit: int = 1000
+    ) -> List[Dict[str, Any]]:
+        """The subject's own ledger rows, oldest first, each with its outcome."""
+
+        rows = self._fetchall(
+            "SELECT d.id, d.tenant_id, d.user_id, d.character_id, d.context_json, "
+            "d.utility, d.action, d.propensity, d.model_version, d.created_at, "
+            "o.outcome AS outcome_value "
+            "FROM proactive_decisions d "
+            "LEFT JOIN proactive_outcomes o ON o.decision_id = d.id "
+            "WHERE d.user_id = ? ORDER BY d.created_at ASC, d.id ASC LIMIT ?",
+            (str(user_id), int(limit)),
+        )
+        out = []
+        for row in rows:
+            try:
+                context = json.loads(row["context_json"] or "{}")
+            except (TypeError, ValueError):
+                context = {}
+            out.append({
+                "id": row["id"], "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"], "character_id": row["character_id"],
+                "context_json": context if isinstance(context, dict) else {},
+                "utility": float(row["utility"]), "action": row["action"],
+                "propensity": float(row["propensity"]),
+                "model_version": row["model_version"],
+                "created_at": float(row["created_at"]),
+                "outcome": row["outcome_value"],
+            })
+        return out
+
+    def proactive_ips_report(self, since: float = 0.0, until: Optional[float] = None,
+                             tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        sql = ("SELECT d.id, d.propensity, o.outcome FROM proactive_decisions d "
+               "LEFT JOIN proactive_outcomes o ON o.decision_id = d.id "
+               "WHERE d.created_at >= ?")
+        params: List[Any] = [float(since)]
+        if until is not None:
+            sql += " AND d.created_at <= ?"
+            params.append(float(until))
+        if tenant_id is not None:
+            sql += " AND d.tenant_id = ?"
+            params.append(str(tenant_id))
+        sql += " ORDER BY d.created_at, d.id"
+        decisions, outcomes = [], {}
+        for row in self._fetchall(sql, tuple(params)):
+            decisions.append({"id": row["id"], "propensity": float(row["propensity"])})
+            if row["outcome"] is not None:
+                outcomes[row["id"]] = {"outcome": row["outcome"]}
+        return _proactive_ips_report(decisions, outcomes)
+
     @staticmethod
     def _memory_pattern_row(row: Any) -> Dict[str, Any]:
         try:
@@ -6549,6 +10369,105 @@ class SqliteRepository:
             self._execute("DELETE FROM memory_patterns WHERE id = ?", (str(pattern_id),))
             return True
 
+    def save_memory_approval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_approval(record)
+        with self._lock:
+            existing = self._fetchone(
+                "SELECT * FROM memory_approvals WHERE id = ?", (value["id"],)
+            )
+            if existing is not None:
+                return _memory_approval_row(existing)
+            self._execute(
+                "INSERT INTO memory_approvals "
+                "(id, tenant_id, user_id, character_id, tool, payload_json, "
+                "status, created_at, expires_at, resolved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    value["id"], value["tenant_id"], value["user_id"],
+                    value["character_id"], value["tool"],
+                    json.dumps(value["payload"], ensure_ascii=False, sort_keys=True),
+                    value["status"], value["created_at"], value["expires_at"],
+                    value["resolved_at"],
+                ),
+            )
+        return copy.deepcopy(value)
+
+    def get_memory_approval(
+        self, approval_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        sql = "SELECT * FROM memory_approvals WHERE id = ?"
+        params: List[Any] = [str(approval_id)]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(sql, tuple(params))
+        return _memory_approval_row(row) if row is not None else None
+
+    def list_memory_approvals(
+        self,
+        tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        sql = "SELECT * FROM memory_approvals WHERE 1=1"
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("character_id", character_id),
+            ("status", status),
+        ):
+            if value is not None:
+                sql += " AND " + column + " = ?"
+                params.append(value)
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(int(limit))
+        return [
+            _memory_approval_row(row) for row in self._fetchall(sql, tuple(params))
+        ]
+
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]:
+        if status not in ("approved", "denied"):
+            raise BadRequest("an approval resolves to approved or denied")
+        with self._lock:
+            # A late decision is recorded as ``expired``, never applied: the
+            # window is the promise the person was shown.
+            self._execute_count(
+                "UPDATE memory_approvals SET status = 'expired', "
+                "resolved_at = expires_at WHERE id = ? AND tenant_id = ? "
+                "AND status = 'pending' AND expires_at <= ?",
+                (str(approval_id), tenant_id, float(now)),
+            )
+            changed = self._execute_count(
+                "UPDATE memory_approvals SET status = ?, resolved_at = ? "
+                "WHERE id = ? AND tenant_id = ? AND status = 'pending'",
+                (status, float(now), str(approval_id), tenant_id),
+            )
+            if changed != 1:
+                return None
+            row = self._fetchone(
+                "SELECT * FROM memory_approvals WHERE id = ? AND tenant_id = ?",
+                (str(approval_id), tenant_id),
+            )
+        return _memory_approval_row(row)
+
+    def expire_memory_approvals(self, now: float) -> int:
+        return self._execute_count(
+            "UPDATE memory_approvals SET status = 'expired', "
+            "resolved_at = expires_at "
+            "WHERE status = 'pending' AND expires_at <= ?",
+            (float(now),),
+        )
+
+
+
     def usage_spend(
         self,
         tenant_id: str,
@@ -6579,7 +10498,41 @@ class SqliteRepository:
         return int(row["total"]) if row is not None else 0
 
     # -------------------------------------------------------------- provenance
+    def _trace_spans_json(self, value: Dict[str, Any]) -> str:
+        """Serialise spans, sealing the blob when at-rest mode is on.
+
+        The whole JSON string is sealed rather than one span at a time: the
+        merge reads a fully opened list, so the adapter keeps its by-id merge
+        and the stored column never contains readable attributes.
+        """
+
+        encoded = json.dumps(value["spans"], ensure_ascii=False)
+        if self._at_rest is None:
+            return encoded
+        return self._at_rest.seal(
+            str(value["tenant_id"]), _TRACE_SPANS_KIND, encoded
+        )
+
+    def _open_trace_spans(self, row: Any) -> Any:
+        raw = row["spans_json"]
+        if self._at_rest is not None and isinstance(raw, str):
+            return self._at_rest.open(
+                str(row["tenant_id"]), _TRACE_SPANS_KIND, raw
+            )
+        if (
+            self._at_rest is None
+            and isinstance(raw, str)
+            and not raw.lstrip().startswith(("[", "{"))
+        ):
+            # A sealed row read without the seam is a deployment mistake, not
+            # malformed JSON; say so instead of raising JSONDecodeError.
+            raise BadRequest(
+                "turn trace is sealed; configure LARES_AT_REST and the tenant key"
+            )
+        return raw
+
     def _turn_trace_row(self, row: Any) -> Dict[str, Any]:
+        raw = self._open_trace_spans(row)
         return {
             "turn_id": row["turn_id"],
             "tenant_id": row["tenant_id"],
@@ -6587,13 +10540,31 @@ class SqliteRepository:
             "conversation_id": row["conversation_id"],
             "turn": int(row["turn"]),
             "trace_id": row["trace_id"],
-            "spans": json.loads(row["spans_json"]),
+            "spans": json.loads(raw) if isinstance(raw, str) else raw,
             "prompt_hash": row["prompt_hash"],
             "prompt_preview": row["prompt_preview"],
             "status": row["status"],
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
         }
+
+    def _turn_record_row(self, row: Any) -> Dict[str, Any]:
+        record: Dict[str, Any] = {
+            key: row[key]
+            for key in (
+                "id", "tenant_id", "user_id", "conversation_id",
+                "character_id", "persona_version", "prompt_text", "prompt_hash",
+                "output_text", "output_hash",
+            )
+        }
+        for key in ("retrieval", "params", "tool_calls", "usage"):
+            record[key] = json.loads(row[f"{key}_json"])
+        record.update(
+            turn=int(row["turn"]),
+            redacted=bool(row["redacted"]),
+            created_at=float(row["created_at"]),
+        )
+        return record
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
@@ -6609,7 +10580,7 @@ class SqliteRepository:
                 value["conversation_id"],
                 value["turn"],
                 value["trace_id"],
-                json.dumps(value["spans"], ensure_ascii=False),
+                self._trace_spans_json(value),
                 value["prompt_hash"],
                 value["prompt_preview"],
                 value["status"],
@@ -6727,7 +10698,7 @@ class SqliteRepository:
                     None,
                     value["turn"],
                     value["trace_id"],
-                    json.dumps(value["spans"], ensure_ascii=False),
+                    self._trace_spans_json(value),
                     value["prompt_hash"],
                     value["prompt_preview"],
                     value["status"],
@@ -6786,7 +10757,7 @@ class SqliteRepository:
                     value["conversation_id"],
                     value["turn"],
                     value["trace_id"],
-                    json.dumps(value["spans"], ensure_ascii=False),
+                    self._trace_spans_json(value),
                     value["prompt_hash"],
                     value["prompt_preview"],
                     value["status"],
@@ -6842,6 +10813,84 @@ class SqliteRepository:
             )
             self._connection.commit()
             return max(0, cursor.rowcount)
+
+    def save_turn_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_record(record)
+        columns = (
+            "id",
+            "tenant_id",
+            "user_id",
+            "conversation_id",
+            "turn",
+            "character_id",
+            "persona_version",
+            "prompt_text",
+            "prompt_hash",
+            "retrieval_json",
+            "params_json",
+            "tool_calls_json",
+            "usage_json",
+            "output_text",
+            "output_hash",
+            "redacted",
+            "created_at",
+        )
+        stored = {
+            **value,
+            "retrieval_json": json.dumps(value["retrieval"], ensure_ascii=False),
+            "params_json": json.dumps(value["params"], ensure_ascii=False),
+            "tool_calls_json": json.dumps(value["tool_calls"], ensure_ascii=False),
+            "usage_json": json.dumps(value["usage"], ensure_ascii=False),
+            "redacted": int(value["redacted"]),
+        }
+        self._replace_row(
+            "turn_records", columns, tuple(stored[column] for column in columns)
+        )
+        return value
+
+    def get_turn_record(
+        self,
+        conversation_id: str,
+        turn: int,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE conversation_id = ? AND turn = ?"
+        params: List[Any] = [str(conversation_id), int(turn)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone("SELECT * FROM turn_records" + clause, tuple(params))
+        return self._turn_record_row(row) if row is not None else None
+
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if conversation_id is not None:
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_records" + where +
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_record_row(row) for row in rows]
+
+    def prune_turn_records(self, before: float) -> int:
+        return self._execute_count(
+            "DELETE FROM turn_records WHERE created_at < ?", (float(before),)
+        )
 
     def _turn_retrieval_row(self, row: Any) -> Dict[str, Any]:
         return {
@@ -7193,6 +11242,270 @@ class SqliteRepository:
             }
             for row in rows
         ]
+
+    # ----------------------------------------------------------------- media
+    @staticmethod
+    def _media_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "sha256": row["sha256"],
+            "mime": row["mime"],
+            "size": int(row["size"]),
+            "state": row["state"],
+            "scan_labels": json.loads(row["scan_labels"] or "[]"),
+            "decision": row["decision"],
+            "decision_reason": row["decision_reason"],
+            "content": bytes(row["content"]),
+            "created_at": row["created_at"],
+            "decided_at": row["decided_at"],
+            "retention_until": row["retention_until"],
+        }
+
+    _MEDIA_COLUMNS = (
+        "id", "tenant_id", "user_id", "sha256", "mime", "size", "state",
+        "scan_labels", "decision", "decision_reason", "content", "created_at",
+        "decided_at", "retention_until",
+    )
+
+    def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Same contract as the memory adapter, enforced by the schema.
+
+        The ``WHERE`` on the upsert makes a cross-tenant id re-use a no-op
+        instead of a silent move: the row keeps its original ``tenant_id``, the
+        update touches nothing, and the caller gets the same ``ValueError`` the
+        memory adapter raises. A duplicate ``(tenant_id, sha256)`` surfaces as
+        the driver's UNIQUE violation, translated here so both adapters refuse
+        in one vocabulary.
+        """
+
+        columns = self._MEDIA_COLUMNS
+        updates = ", ".join(f"{name} = excluded.{name}" for name in columns[1:])
+        sql = (
+            f"INSERT INTO media_assets ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)}) "
+            f"ON CONFLICT(id) DO UPDATE SET {updates} "
+            "WHERE media_assets.tenant_id = excluded.tenant_id"
+        )
+        params = (
+            asset["id"],
+            asset["tenant_id"],
+            asset.get("user_id", ""),
+            asset["sha256"],
+            asset["mime"],
+            int(asset["size"]),
+            asset["state"],
+            json.dumps(list(asset.get("scan_labels") or [])),
+            asset.get("decision", ""),
+            asset.get("decision_reason", ""),
+            bytes(asset["content"]),
+            float(asset["created_at"]),
+            asset.get("decided_at"),
+            float(asset["retention_until"]),
+        )
+        try:
+            written = self._execute_count(sql, params)
+        except Exception as exc:  # re-raised unless it is a uniqueness one
+            if _is_unique_violation(exc):
+                raise ValueError(_MEDIA_DIGEST_TAKEN) from exc
+            raise
+        if not written:
+            raise ValueError(_MEDIA_ID_TAKEN)
+
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM media_assets WHERE id = ?", (str(asset_id),)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM media_assets WHERE id = ? AND tenant_id = ?",
+                (str(asset_id), str(tenant_id)),
+            )
+        return None if row is None else self._media_from_row(row)
+
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM media_assets WHERE tenant_id = ? AND sha256 = ?",
+            (str(tenant_id), str(sha256)),
+        )
+        return None if row is None else self._media_from_row(row)
+
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if state is None:
+            rows = self._fetchall(
+                "SELECT * FROM media_assets WHERE tenant_id = ? "
+                "ORDER BY created_at DESC, id",
+                (str(tenant_id),),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM media_assets WHERE tenant_id = ? AND state = ? "
+                "ORDER BY created_at DESC, id",
+                (str(tenant_id), str(state)),
+            )
+        return [self._media_from_row(row) for row in rows]
+
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]:
+        """One conditional ``UPDATE``: the row either moves or stays put.
+
+        The ``state IN (...)`` predicate is the claim. A loser's update matches
+        no row and answers ``None``, so it writes no review row; two interleaved
+        decisions cannot both commit because the second one's ``state`` no
+        longer matches what it read.
+        """
+
+        wanted = tuple(str(state) for state in from_states)
+        if not wanted:
+            return None
+        marks = ", ".join("?" for _ in wanted)
+        sql = (
+            "UPDATE media_assets SET state = ?, decision = ?, "
+            "decision_reason = ?, decided_at = ? "
+            f"WHERE id = ? AND tenant_id = ? AND state IN ({marks})"
+        )
+        params = (
+            str(to_state),
+            str(decision),
+            str(decision_reason),
+            float(decided_at),
+            str(asset_id),
+            str(tenant_id),
+            *wanted,
+        )
+        if not self._execute_count(sql, params):
+            return None
+        return self.get_media_asset(asset_id, tenant_id)
+
+    @staticmethod
+    def _media_review_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "asset_id": row["asset_id"],
+            "queue": row["queue"],
+            "state": row["state"],
+            "reviewer": row["reviewer"],
+            "decision": row["decision"],
+            "note": row["note"],
+            "decision_id": row["decision_id"],
+            "created_at": row["created_at"],
+            "decided_at": row["decided_at"],
+        }
+
+    def save_media_review(self, review: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT INTO media_reviews (id, tenant_id, asset_id, queue, state, "
+            "reviewer, decision, note, decision_id, created_at, decided_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET state = excluded.state, "
+            "decision = excluded.decision, note = excluded.note, "
+            "decided_at = COALESCE(excluded.decided_at, "
+            "media_reviews.decided_at)",
+            (
+                review["id"],
+                review.get("tenant_id", "default"),
+                review["asset_id"],
+                review["queue"],
+                review["state"],
+                review["reviewer"],
+                review["decision"],
+                review.get("note", ""),
+                review["decision_id"],
+                float(review["created_at"]),
+                review.get("decided_at"),
+            ),
+        )
+
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM media_reviews WHERE id = ?", (str(review_id),)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM media_reviews WHERE id = ? AND tenant_id = ?",
+                (str(review_id), str(tenant_id)),
+            )
+        return None if row is None else self._media_review_from_row(row)
+
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [str(tenant_id)]
+        for column, value in (
+            ("asset_id", asset_id),
+            ("queue", queue),
+            ("state", state),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(str(value))
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(
+            f"SELECT * FROM media_reviews WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC, id LIMIT ?",
+            tuple(params),
+        )
+        return [self._media_review_from_row(row) for row in rows]
+
+    _MEDIA_TRANSITION_FIELDS = frozenset(
+        {"state", "scan_labels", "decision", "decision_reason", "decided_at"}
+    )
+
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        fields = [name for name in changes if name in self._MEDIA_TRANSITION_FIELDS]
+        if not fields or not expected_states:
+            return None
+        values: List[Any] = []
+        assignments = []
+        for name in fields:
+            value = changes[name]
+            if name == "scan_labels":
+                value = json.dumps(list(value or []))
+            assignments.append(f"{name} = ?")
+            values.append(value)
+        placeholders = ", ".join("?" for _ in expected_states)
+        values.extend([str(asset_id), str(tenant_id), *map(str, expected_states)])
+        updated = self._execute_count(
+            f"UPDATE media_assets SET {', '.join(assignments)} "
+            f"WHERE id = ? AND tenant_id = ? AND state IN ({placeholders})",
+            tuple(values),
+        )
+        if updated == 0:
+            return None
+        return self.get_media_asset(asset_id, tenant_id)
 
     def resolve_moderation(
         self,
@@ -8330,10 +12643,26 @@ class SqliteRepository:
 
         statements = (
             (
+                "approvals",
+                "DELETE FROM memory_approvals WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
                 "usage",
                 "DELETE FROM usage_records WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
+            ),
+            (
+                "media_reviews",
+                "DELETE FROM media_reviews WHERE asset_id IN "
+                "(SELECT id FROM media_assets WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "media_assets",
+                "DELETE FROM media_assets WHERE user_id = ?",
+                (user_id,),
             ),
             (
                 "traces",
@@ -8344,6 +12673,12 @@ class SqliteRepository:
             (
                 "retrievals",
                 "DELETE FROM turn_retrievals WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "turn_records",
+                "DELETE FROM turn_records WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
             ),
@@ -8423,6 +12758,12 @@ class SqliteRepository:
             ),
             (
                 "conversations",
+                "DELETE FROM persona_exposures WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "conversations",
                 "DELETE FROM conversations WHERE user_id = ?",
                 (user_id,),
             ),
@@ -8443,6 +12784,11 @@ class SqliteRepository:
             (
                 "memories",
                 "DELETE FROM memories WHERE json_extract(meta, '$.user_id') = ?",
+                (user_id,),
+            ),
+            (
+                "relationships",
+                "DELETE FROM relationship_events WHERE user_id = ?",
                 (user_id,),
             ),
             (
@@ -8477,7 +12823,28 @@ class SqliteRepository:
             ),
             (
                 "proactive",
+                "DELETE FROM proactive_outcomes WHERE decision_id IN "
+                "(SELECT id FROM proactive_decisions WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "proactive",
+                "DELETE FROM proactive_decisions WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive",
                 "DELETE FROM proactive_events WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive_deliveries",
+                "DELETE FROM proactive_deliveries WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "inbox_items",
+                "DELETE FROM inbox_items WHERE user_id = ?",
                 (user_id,),
             ),
         )
@@ -8502,7 +12869,7 @@ class SqliteRepository:
                 ]
                 for name, sql, params in statements:
                     cursor = self._connection.execute(sql, params)
-                    erased[name] = max(0, cursor.rowcount)
+                    erased[name] = erased.get(name, 0) + max(0, cursor.rowcount)
                 entries = []
                 for row in self._connection.execute(
                     "SELECT key, response FROM idempotency_keys"

@@ -37,19 +37,29 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
 | GET | `/v1/characters/:id` | character summary + persona detail |
+| PATCH | `/v1/characters/:id` | edit a Lar or its `drift_threshold`; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
+| GET | `/v1/characters/:id/experiments` | admin: list immutable persona experiment definitions (paginated) |
+| POST | `/v1/characters/:id/experiments` | admin: define a persona experiment (idempotent; audited) |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
+| POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
+| POST | `/v1/tools/memory/write` | agent tool: write a relic from a cited turn + evidence span |
+| POST | `/v1/tools/memory/correct` | agent tool: supersede a relic, keeping `corrected_from` |
+| POST | `/v1/tools/memory/forget` | agent tool: destructive; needs `confirm=true` + admin, else `pending_approval` |
+| POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
 | POST | `/v1/conversations` | start a conversation |
 | GET | `/v1/conversations/:id` | conversation summary |
 | GET | `/v1/conversations/:id/messages` | message history; `receipts=1` attaches the retrieval receipt behind each assistant turn |
-| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction |
+| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction; optional `scene` tag selects voice exemplars |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming optional) |
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
+| POST | `/v1/conversations/:id/persona` | switch persona version (compare-and-set, audited) |
+| POST | `/v1/characters/:id/persona/upgrade` | preview or apply a bulk persona upgrade with a signed token |
 | PATCH | `/v1/memories/:id` | correct a relic (supersede) |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |
@@ -63,7 +73,8 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/memories/do-not-remember` | list do-not-remember admission rules |
 | POST | `/v1/memories/do-not-remember` | add an admission rule |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove an admission rule |
-| GET | `/v1/relationships/:characterId` | affinity and level |
+| GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
+| GET | `/v1/worlds/:worldId/facts` | operator read: one world's facts in timeline order with visibility and validity window |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
 | GET | `/v1/events` | life-log events; `session_id=`, `limit=` |
@@ -77,7 +88,25 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/dsar/:userId/erase` | hard-delete all stored data for a user (owner/admin) |
 | POST | `/v1/maintenance/run` | run one decay + consolidation pass (admin) |
 | POST | `/v1/maintenance/schedule` | enqueue maintenance on the job queue (admin) |
+| GET | `/v1/media/reviews` | review queue: quarantined assets, or `state=rejected`; `queue=`, `limit=` |
+| POST | `/v1/media/reviews/:assetId` | reviewer decision (`approved`/`rejected`); the loser of a race gets 409 |
 
+
+### Media review
+
+Uploads land in `quarantined` and only an `approved` asset serves bytes. A
+decision is a **human override of the scanner verdict**, not a second opinion on
+it: an asset the scanner quarantined can be approved, and a rejected asset stays
+reviewable (`GET /v1/media/reviews?state=rejected` lists them). The scanner's
+`scan_labels` remain on the asset as the record of what was overridden, and each
+decision appends one immutable `media_reviews` row carrying its `decision_id`;
+the queue never returns `content_base64`.
+
+The decision is applied by a conditional store transition rather than by writing
+back the row that was read: of two interleaved decisions exactly one moves the
+asset out of `quarantined`/`rejected`, the other answers `409` and writes no
+review row. A single asset therefore never accumulates two contradictory
+decisions.
 
 ## Memory writes and retrieval
 
@@ -121,6 +150,57 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
   HTTP call has no turn to attribute. The chat path still records its own.
 - `POST /v1/retrieve` and the write route are also the HTTP surface behind the
   MCP tools; see [`MCP.md`](MCP.md).
+
+### Agent memory tools
+
+`POST /v1/tools/memory/write` takes `character_id`, `kind`, `text`,
+`source_turn` and an `evidence` span (`turn`, `start`, `end`, `text`) of that
+turn. A missing or unknown turn, a bad span, or blocked text is `rejected` and
+writes nothing. It runs the extraction pipeline, so the caller cannot set
+`status`, `importance` or `branch_id`. Like every non-streaming `POST`, it honors
+`Idempotency-Key`: a retried call returns the first result instead of writing
+twice. Text carrying PII, or a write that would
+supersede an active relic, is `pending_approval` with an `approval_id`: nothing
+is stored until an admin resolves it, and the pending payload -- the request
+text the detector just flagged -- is sealed at rest when
+`LARES_AT_REST=seal`.
+
+The span is checked structurally: same turn, and `end - start == len(text)`.
+The text is not compared against the cited turn's words — that is the
+extractor's job and it has the same limit, so the tool proves which turn the
+relic came from, not that the sentence paraphrases it.
+
+`POST /v1/tools/memory/correct` writes a superseding relic with
+`corrected_from` and marks the old one `superseded`; it calls the same
+correction path as `PATCH /v1/memories/:id`, so the new relic inherits the
+original turn provenance. Because a correction always supersedes and can carry
+PII, it is approval-gated like the write tool: the call answers
+`pending_approval` with a durable row, the turn's write cap is charged, and an
+approval replays the correction through the same path. A missing id is
+`rejected`.
+
+`POST /v1/tools/memory/forget` is destructive and needs `confirm=true` **and**
+the admin role. Without `confirm=true` it returns `pending_approval` and leaves
+the relic untouched; a caller that passes `confirm=true` without the admin role
+gets `403`. An admin can resolve the pending request, which runs the same
+tombstone path. A deletion spends the same per-turn budget as a write: at the
+cap the tool answers `capped` and deletes nothing, and the tombstone it did
+perform is charged to the turn of the relic, so a loop that is capped for
+writes cannot keep deleting.
+
+`POST /v1/tools/approvals/:id` is admin-only. `approved` replays the stored
+write through the same pipeline exactly once — the pending→approved store
+transition is the claim, so a retry or a second admin gets `not_written` and
+does not write twice. `denied` writes nothing, and an approval past
+`expires_at` is marked `expired` and answers `not_written` without replay.
+
+`POST /v1/tools/memory/search` is the same read as `/v1/retrieve`, wrapped in
+the envelope every P52 tool shares: `tool`, `call_id` (echoed when supplied),
+`decision` (`not_written` for a read), `memory_id`, `provenance` and `reason`,
+plus `memories`, `citations` and `conflicts`. It accepts the `/v1/retrieve`
+body verbatim. Every call appends one `tool_call` event with the SHA-256 of
+the canonical arguments, latency, decision and memory ids — never the query
+or the relic text.
 
 `POST /v1/safety/screen` runs the same baseline policy as the chat path and is
 read-only: it records no moderation log. `action` is `allow`, `support`
@@ -350,6 +430,10 @@ session. The endpoint is not an anonymous login form.
 - Characters and conversations are tenant-scoped. A cross-tenant read returns
   `404`, not `403`, so existence is not leaked.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.
+- `GET /v1/worlds/:worldId/facts` is an operator read: a session needs the
+  `admin` role and an API key needs the `world:read` scope (or `admin`). It
+  returns `private` and `secret` fact text, and a world in another tenant is
+  `404`, not `403`, so existence is not leaked.
 - `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role;
   the `auth.session.issued` class is operator-only.
 
@@ -417,9 +501,17 @@ curl -N -X POST \
 ```
 
 Events: `meta` (turn, turn_id, trace_id, engine), `chunk` (token deltas from
-the model gateway), `error` (mid-stream failure; the turn is still persisted),
-and `done` (the final payload with `memories_used`, `extraction`, `critic`,
-`relationship`).
+the model gateway), `error` (mid-stream failure; the partial turn is persisted
+and marked `meta.partial`), and `done` (the final payload with `memories_used`,
+`extraction`, `critic`, `relationship`).
+An `error` frame carries `code`, `message`, `partial`, `stored`, and `turn`.
+It is written after settlement, so a client that refreshes on it sees the
+stored turn rather than racing the finalisation; `stored: false` means the
+text could not be persisted. No `done` frame follows an `error`.
+While the provider is silent the server writes an SSE comment
+(`: keepalive`) about every 15 seconds. Comments carry no event or data and
+are ignored by EventSource and by the console; they exist so a proxy does not
+treat a slow first token as a dead connection.
 The reference gateway chunks the deterministic reply; a configured
 OpenAI-compatible provider streams real tokens.
 
@@ -565,8 +657,8 @@ Every response includes `X-Request-Id` (incoming or generated). Errors use:
 ```
 
 Status codes: `400` bad request, `401` unauthenticated, `403` policy blocked,
-`404` not found, `409` conflict, `413` body too large, `429` rate limited,
-`500` internal, `502` model provider error.
+`404` not found, `409` conflict, `413` body too large, `422` canon violation,
+`429` rate limited, `500` internal, `502` model provider error.
 
 A `429` with `code: "overloaded"` comes from admission control, not the rate
 limiter: `reason` names the bound (`global`, `tenant`, or `saturated` when the
@@ -575,6 +667,17 @@ on the `Retry-After` header. It covers every route that spends a model turn —
 `POST /v1/conversations/{id}/messages`, `.../regenerate`, the native stream
 (`?stream=1`) and both arms of `POST /v1/chat/completions` — while read routes
 stay available.
+
+A `422` with `code: "canon_violation"` means the reply broke a hard canon
+rule after the constrained regeneration budget was spent (`docs/PERSONA.md`
+section 6). `violations` lists each `rule_id`, `severity`, and a bounded
+`evidence_span`; no assistant message is stored. A reply delivered from the
+validated card greeting after a failed repair is stored with
+`meta.canon_fallback: true`. A native stream ends with a `done` frame
+whose payload carries `stored: false` and `canon_violations`, and
+`POST /v1/chat/completions` returns `400 canon_violation` before its first
+delta when the verdict is known. Soft-rule violations are delivered and listed
+in `canon_violations`; they never raise.
 
 Successful message and completion responses also carry `X-Lares-Turn-Id`
 (`<conversation_id>:<turn>`) and `X-Lares-Trace-Id`. Errors on the
@@ -776,12 +879,18 @@ before parsing JSON.
 | `billing.webhook` | A provider billing webhook was processed. |
 | `budget.rejected` | A turn was rejected by a budget policy. |
 | `conversation.branched` | A conversation was branched. |
+| `conversation.persona.upgraded` | A conversation switched persona version. |
 | `conversation.rolled_back` | A conversation was rolled back to an earlier turn. |
+| `crisis.acknowledged` | An operator marked a crisis escalation handled. |
+| `crisis.escalated` | A self-harm turn was routed to crisis resources. |
 | `decision.recorded` | An explicit decision was recorded. |
 | `dsar.erased` | A data-subject erasure request completed. |
 | `extraction.applied` | An extraction plan was applied to memory. |
 | `maintenance.applied` | A scheduled maintenance run completed. |
 | `mcp.tool.called` | An MCP tool call was served. |
+| `media.scanned` | A scanner verdict was stored for a media asset. |
+| `media.reviewed` | A reviewer approved or rejected a media asset. |
+| `media.uploaded` | Media bytes were stored in quarantine. |
 | `memory.bulk_deleted` | A confirmed bulk delete tombstoned (or purged) memories. |
 | `memory.bulk_updated` | A signed bulk token updated memories. |
 | `memory.forget_topic_previewed` | A forget-topic preview issued a confirmation token. |
@@ -801,8 +910,10 @@ before parsing JSON.
 | `message.assistant` | An assistant message was generated. |
 | `message.regenerated` | An assistant message was regenerated. |
 | `message.user` | A user message was accepted. |
+| `replay.committed` | An operator committed a stored-turn replay. |
 | `residency.rejected` | An explicit cross-region write was refused. |
 | `security.critical` | A security invariant, such as canary secrecy, was violated. |
+| `tool_call` | An agent memory tool call was answered. |
 
 Subscription patterns are `*`, an exact event name, or a prefix ending in
 `.*` (for example `memory.*`). Endpoints registered before the SSRF guard

@@ -8,15 +8,22 @@ from contextlib import contextmanager
 from unittest import mock
 
 import test_outbox
+from test_experiments import _experiment_payload
 from test_outbox import AdapterFailureContract, event
-from test_repository import RepositoryContract, ShareContract
+from test_repository import (
+    PersonaVersionContract,
+    RepositoryContract,
+    ShareContract,
+)
 
 from lares import apikeys
 from lares.app import App
+from lares.audit import verify_chain
 from lares.errors import BadRequest
 from lares.migrations import (
     POSTGRES_MIGRATION_STEPS,
     apply_schema_repair,
+    migration_checksum_verdict,
     schema_repair_plan,
 )
 from lares.postgres import (
@@ -30,6 +37,8 @@ from lares.postgres import (
 from lares.repository import (
     SCHEMA_VERSION,
     InMemoryRepository,
+    PersonaExperimentNotFound,
+    PersonaPatchConflict,
     _json_references_user,
 )
 from lares.store import create_key_record, revoke_key
@@ -150,13 +159,118 @@ class _FaultyConnection:
 @unittest.skipUnless(
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
-class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class PostgresRepositoryTests(
+    RepositoryContract, PersonaVersionContract, ShareContract, unittest.TestCase
+):
     def make_repo(self):
         from lares.postgres import PostgresRepository
 
         repository = PostgresRepository(DSN)
         repository.reset()
         return repository
+
+    def test_a_paused_transition_serialises_with_dsar_erase(self):
+        repo, entered, release, applied = self.make_repo(), threading.Event(), threading.Event(), []
+        self.addCleanup(repo.close)
+        repo.save_relationship({"character_id": "c_dsar", "user_id": "u_dsar", "trust": 0.5, "intimacy": 0.2, "updated_at": 1.0})
+        # Built before the transition starts: a later constructor would run
+        # migration DDL that queues behind the paused transaction instead.
+        second, erased, waiting, passed = PostgresRepository(DSN), {}, threading.Event(), threading.Event()
+        original = repo.save_relationship
+        def pause(row):
+            entered.set()
+            self.assertTrue(release.wait(10), "transition was never released")
+            original(row)
+        repo.save_relationship = pause
+        worker = threading.Thread(target=lambda: applied.append(repo.apply_transition(
+            "c_dsar", "u_dsar", "vulnerability", 1, now=1000.0)[0].applied))
+        worker.start()
+        self.assertTrue(entered.wait(10), "transition never started")
+        def erase():
+            lock = second._lock_subject
+            second._lock_subject = lambda user: (waiting.set(), lock(user), passed.set())
+            try:
+                erased.update(second.hard_delete_user_data("u_dsar"))
+            finally:
+                second.close()
+        eraser = threading.Thread(target=erase)
+        eraser.start()
+        self.assertTrue(waiting.wait(10), "DSAR never reached the subject lock")
+        self.assertFalse(passed.wait(1.0), "DSAR erase passed the subject lock while the transition was paused")
+        self.assertTrue(eraser.is_alive(), "DSAR erase interleaved with transition")
+        release.set()
+        worker.join(10)
+        eraser.join(10)
+        self.assertEqual((applied, repo.get_relationship("c_dsar", "u_dsar"),
+                          repo.list_relationship_events("c_dsar", "u_dsar"),
+                          erased.get("relationships")), ([True], None, [], 2))
+
+    def test_concurrent_patch_apply_keeps_one_reviewed_result(self):
+        first = self.repo
+        second = PostgresRepository(DSN)
+        self.addCleanup(second.close)
+        character_id = "chr_patch_race_postgres"
+        base = first.save_persona_version(
+            character_id=character_id, spec={"voice": "dry"})
+        warm = first.preview_persona_patch(
+            character_id, base["id"], {"voice": "warm"})
+        cold = first.preview_persona_patch(
+            character_id, base["id"], {"voice": "cold"})
+
+        # Pause each connection after it has checked the current base and
+        # before it inserts. Without a per-character lock both pass the check,
+        # then both insert different 1.0.1 rows. With the lock, only the winner
+        # reaches the barrier; its 2s timeout lets it commit and the other
+        # re-checks the now-moved base.
+        gate = threading.Barrier(2)
+
+        def pause_after_preview(repo):
+            original = repo._patch_preview
+
+            def wrapped(*args, **kwargs):
+                preview = original(*args, **kwargs)
+                try:
+                    gate.wait(timeout=2.0)
+                except threading.BrokenBarrierError:
+                    pass
+                return preview
+
+            repo._patch_preview = wrapped
+
+        pause_after_preview(first)
+        pause_after_preview(second)
+        results, errors = [], []
+        start = threading.Barrier(2)
+
+        def worker(repo, patch, reviewed_hash):
+            try:
+                start.wait(timeout=5)
+                results.append(repo.apply_persona_patch(
+                    character_id, base["id"], patch,
+                    reviewed_hash=reviewed_hash))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker,
+                             args=(first, {"voice": "warm"},
+                                   warm["reviewed_hash"])),
+            threading.Thread(target=worker,
+                             args=(second, {"voice": "cold"},
+                                   cold["reviewed_hash"])),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], PersonaPatchConflict)
+        rows = first.list_persona_versions(character_id)
+        self.assertEqual([row["semver"] for row in rows], ["1.0.0", "1.0.1"])
+        self.assertEqual(rows[0]["spec"], {"voice": "dry"})
+        self.assertEqual(rows[1]["id"], results[0]["id"])
 
     def test_index_mode_reports_json_or_pgvector(self):
         # #461: the mode is reported by the adapter's own probe, so this runs
@@ -213,7 +327,7 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
 
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
-        # migration list; #105 only moved the SQLite outbox into v8.
+        # migration list; its v8 step creates the outbox (#3).
         self.assertEqual(self.repo.schema_version(), SCHEMA_VERSION)
 
     def test_a_takeover_loser_is_told_in_flight(self):
@@ -448,6 +562,86 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             self.assertTrue(self.repo.outbox_offset_recorded("probe", event_id))
         marker = self.repo.list_events(limit=10)[0]
         self.assertEqual(marker["payload"]["erased"]["outbox"], erased["outbox"])
+
+    def test_reset_takes_subject_lock_so_erase_cannot_orphan_reset_event(self):
+        from lares.postgres import PostgresRepository
+
+        resetter = PostgresRepository(DSN)
+        eraser = PostgresRepository(DSN)
+        self.addCleanup(resetter.close)
+        self.addCleanup(eraser.close)
+        self.repo.save_relationship(
+            {"character_id": "c_race", "user_id": "u_race", "trust": 0.7,
+             "intimacy": 0.4, "tension": 0.3, "updated_at": 1000.0})
+
+        paused = threading.Event()
+        release = threading.Event()
+        original_insert = resetter._insert_relationship_event
+
+        def paused_insert(event):
+            paused.set()
+            if not release.wait(10):
+                raise RuntimeError("reset pause timed out")
+            return original_insert(event)
+
+        resetter._insert_relationship_event = paused_insert
+        reset_result = []
+        reset_errors = []
+
+        def run_reset():
+            try:
+                reset_result.append(resetter.reset_relationship(
+                    "c_race", "u_race", confirmed=True, actor="operator",
+                    reason="race reset", now=2000.0))
+            except BaseException as error:  # pragma: no cover - failure path
+                reset_errors.append(error)
+
+        reset_thread = threading.Thread(target=run_reset)
+        reset_thread.start()
+        self.assertTrue(paused.wait(10), "reset never reached event insert")
+
+        erase_entered = threading.Event()
+        original_lock = eraser._lock_subject
+
+        def lock_subject(user_id):
+            erase_entered.set()
+            return original_lock(user_id)
+
+        eraser._lock_subject = lock_subject
+        erase_errors = []
+
+        def run_erase():
+            try:
+                eraser.hard_delete_user_data("u_race")
+            except BaseException as error:  # pragma: no cover - failure path
+                erase_errors.append(error)
+
+        erase_thread = threading.Thread(target=run_erase)
+        erase_thread.start()
+        self.assertTrue(erase_entered.wait(10), "erase never started")
+        time.sleep(0.2)
+        release.set()
+        reset_thread.join(10)
+        erase_thread.join(10)
+
+        self.assertFalse(reset_thread.is_alive())
+        self.assertFalse(erase_thread.is_alive())
+        self.assertEqual(reset_errors, [])
+        self.assertEqual(erase_errors, [])
+        self.assertEqual(len(reset_result), 1)
+        self.assertIsNotNone(reset_result[0])
+        self.assertIsNone(self.repo.get_relationship("c_race", "u_race"))
+        self.assertEqual(
+            self.repo.list_relationship_events("c_race", "u_race"), [])
+
+    def test_prune_jobs_deletes_only_the_finished_rows(self):
+        # #47: the retention sweep calls prune_jobs on every adapter, and the
+        # inherited SQLite body reads ``_connection``, which this pool has not.
+        self.repo.enqueue_job({"type": "noop", "status": "done"})
+        self.repo.enqueue_job({"type": "noop", "status": "pending"})
+        self.assertEqual(self.repo.prune_jobs(1e12), 1)
+        # The second sweep finds the pending row still out of scope.
+        self.assertEqual(self.repo.prune_jobs(1e12), 0)
 
 
 def _postgres_repo():
@@ -744,6 +938,66 @@ class LeaseTests(unittest.TestCase):
 @unittest.skipUnless(
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
+class PostgresAuditReplicaTests(unittest.TestCase):
+    """``seq`` is global, so two replicas appending for two tenants must not collide.
+
+    This is the probe from the #47 review, kept as a test: with a per-tenant
+    advisory lock the two threads read the same ``MAX(seq)`` and the second
+    insert dies on ``audit_ledger_pkey``. One instance cannot show it, because
+    ``transaction()`` already serialises its own threads.
+    """
+
+    PER_TENANT = 20
+
+    def test_two_replicas_do_not_collide_on_the_global_seq(self):
+        from lares.postgres import PostgresRepository
+
+        replicas = [PostgresRepository(DSN), PostgresRepository(DSN)]
+        self.addCleanup(replicas[0].close)
+        self.addCleanup(replicas[1].close)
+        replicas[0].reset()
+        self.addCleanup(replicas[0].reset)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def append(repository, tenant):
+            try:
+                barrier.wait(timeout=30)
+                for number in range(self.PER_TENANT):
+                    repository.append_audit(
+                        {
+                            "tenant_id": tenant,
+                            "event_type": "auth.failure",
+                            "actor": "api",
+                            "payload": {"n": number},
+                        }
+                    )
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append((tenant, type(error).__name__, str(error)))
+
+        threads = [
+            threading.Thread(target=append, args=(replicas[0], "alpha")),
+            threading.Thread(target=append, args=(replicas[1], "beta")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+        self.assertEqual(errors, [])
+        rows = replicas[0].iter_audit()
+        self.assertEqual(len(rows), 2 * self.PER_TENANT)
+        self.assertEqual(len({row["seq"] for row in rows}), 2 * self.PER_TENANT)
+        self.assertTrue(verify_chain(rows)["ok"], verify_chain(rows))
+        for tenant in ("alpha", "beta"):
+            export = replicas[0].iter_audit(tenant_id=tenant)
+            self.assertEqual(len(export), self.PER_TENANT)
+            report = verify_chain(export, allow_gaps=True)
+            self.assertTrue(report["ok"], report)
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
 class PostgresApiKeyAuthTests(unittest.TestCase):
     """`api_keys` create/verify/revoke against Postgres (#7 DoD gap).
 
@@ -819,6 +1073,22 @@ class PostgresApiKeyAuthTests(unittest.TestCase):
 @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
 class PostgresRepairContractTests(unittest.TestCase):
     """The same repair contract on the Postgres adapter."""
+
+    def test_reopen_adopts_the_pre_ladder_outbox_step(self):
+        # P01b-3 (#3): a database built by the flat baseline has the outbox
+        # tables but no v8 row. Re-opening records v8 once its post-check
+        # proves both tables exist; the checksum is the step's own text.
+        repository = PostgresRepository(DSN)
+        self.addCleanup(repository.close)
+        repository._execute("DELETE FROM schema_migrations WHERE version = 8")
+        repository.close()
+        repository = PostgresRepository(DSN)
+        self.addCleanup(repository.close)
+        rows = {row["version"]: row["checksum"] for row in repository.recorded_migrations()}
+        self.assertIn(8, rows)
+        self.assertEqual(
+            migration_checksum_verdict(8, rows[8], POSTGRES_MIGRATION_STEPS), "ok"
+        )
 
     def test_missing_row_repair(self):
         from lares.postgres import PostgresRepository
@@ -970,3 +1240,82 @@ class PostgresEraseWindowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(export["traces"], [])
         self.assertNotIn(self.TEXT, json.dumps(export))
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresPersonaExperimentRaceTests(unittest.TestCase):
+    """#822: concurrent identical defines must create and audit exactly once."""
+
+    def test_concurrent_identical_create_records_one_decision(self):
+        first = PostgresRepository(DSN)
+        second = PostgresRepository(DSN)
+        self.addCleanup(second.close)
+        self.addCleanup(first.close)
+        first.reset()
+        self.addCleanup(first.reset)
+        apps = [
+            App(token="operator", auth_secret="secret", repository=repository)
+            for repository in (first, second)
+        ]
+        admin = {"Authorization": "Bearer operator"}
+        status, character = apps[0].dispatch(
+            "POST", "/v1/characters", {"name": "Aurelia"}, admin
+        )
+        self.assertEqual(status, 201)
+        path = f"/v1/characters/{character['id']}/experiments"
+        body = _experiment_payload(first, character["id"])
+
+        gate = threading.Barrier(2)
+
+        def pause_after_missing(repository):
+            original = repository.get_persona_experiment
+
+            def wrapped(character_id, name):
+                try:
+                    return original(character_id, name)
+                except PersonaExperimentNotFound:
+                    try:
+                        gate.wait(timeout=2.0)
+                    except threading.BrokenBarrierError:
+                        pass
+                    raise
+
+            repository.get_persona_experiment = wrapped
+
+        for repository in (first, second):
+            pause_after_missing(repository)
+
+        responses = [None, None]
+        errors = []
+        start = threading.Barrier(2)
+
+        def define(slot):
+            try:
+                start.wait(timeout=5)
+                responses[slot] = apps[slot].dispatch(
+                    "POST", path, body, admin
+                )
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append((slot, type(error).__name__, str(error)))
+
+        threads = [
+            threading.Thread(target=define, args=(slot,)) for slot in (0, 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+
+        self.assertEqual(errors, [])
+        self.assertEqual([status for status, _ in responses], [201, 201])
+        self.assertEqual(responses[0][1]["id"], responses[1][1]["id"])
+        rows = first.list_persona_experiments(character["id"])
+        self.assertEqual(len(rows), 1)
+        decisions = [
+            entry["payload"]
+            for entry in first.list_events(event_type="decision.recorded")
+            if entry["payload"].get("action") == "persona_experiment_created"
+        ]
+        self.assertEqual(len(decisions), 1)

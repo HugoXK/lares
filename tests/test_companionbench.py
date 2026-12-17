@@ -1,12 +1,21 @@
+import json
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 from lares.companionbench import (
+    SIMULATION_POLICIES,
     HeuristicJudge,
     ModelJudge,
+    evaluate_simulation_gate,
     format_report,
     run_companion_bench,
+    run_proactive_simulation,
 )
 from lares.persona import PersonaSpec
+from lares.repository import InMemoryRepository
+from lares.service import App
 
 CARD = {
     "name": "Aurelia",
@@ -82,6 +91,102 @@ class ModelJudgeTests(unittest.TestCase):
 
         verdict = ModelJudge(Boom()).score(self.spec, "You're back.")
         self.assertTrue(verdict["pass"])
+
+
+class ProactiveSimulationTests(unittest.TestCase):
+    def test_a_month_is_deterministic_bounded_and_offline(self):
+        with mock.patch("time.sleep", side_effect=AssertionError("slept")):
+            first = run_proactive_simulation(days=30, policy="baseline", seed=7, now=0.0)
+            second = run_proactive_simulation(days=30, policy="baseline", seed=7, now=0.0)
+        self.assertEqual(
+            json.dumps(first, sort_keys=True, separators=(",", ":")),
+            json.dumps(second, sort_keys=True, separators=(",", ":")),
+        )
+        self.assertEqual(first["policy"], "baseline")
+        self.assertEqual(first["seed"], 7)
+        self.assertEqual(len(first["days"]), 30)
+        self.assertEqual([day["day"] for day in first["days"]], list(range(30)))
+        self.assertEqual(set(first["days"][0]), {"day", "sends", "replies", "dismissals", "mutes"})
+        self.assertGreater(sum(day["sends"] for day in first["days"]), 0)
+        self.assertIsNone(first["skipped_reason"])
+
+    def test_report_is_written_only_when_a_path_is_given(self):
+        directory = tempfile.mkdtemp()
+        path = os.path.join(directory, "report.json")
+        report = run_proactive_simulation(days=1, policy="baseline", seed=3, report_path=path)
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), report)
+        self.assertEqual(os.listdir(directory), ["report.json"])
+        run_proactive_simulation(days=1, policy="baseline", seed=3)
+        self.assertEqual(os.listdir(directory), ["report.json"])
+
+    def test_an_unknown_policy_is_named(self):
+        with self.assertRaises(ValueError):
+            run_proactive_simulation(days=1, policy="nope")
+
+    def test_two_policies_share_one_seed_and_produce_deltas(self):
+        report = run_proactive_simulation(days=4, policy=None, seed=7, now=0.0)
+        self.assertEqual(set(report["policies"]), set(SIMULATION_POLICIES))
+        self.assertEqual(set(report["delta"]), {"sends", "replies", "dismissals", "mutes"})
+        for name in SIMULATION_POLICIES:
+            self.assertEqual(len(report["policies"][name]["days"]), 4)
+            self.assertEqual(report["policies"][name]["seed"], 7)
+        self.assertGreater(report["delta"]["sends"], 0)
+
+    def test_a_missing_prefs_store_is_reported_not_hidden(self):
+        app = App(repository=InMemoryRepository(), clock=lambda: 0.0)
+        app.repo.save_proactive_prefs = None
+        report = run_proactive_simulation(days=1, policy="baseline", seed=1, app=app)
+        self.assertEqual(report["skipped_reason"], "P35a prefs store not available")
+        self.assertGreater(sum(day["sends"] for day in report["days"]), 0)
+
+    def test_importing_the_harness_does_not_change_the_bench_report(self):
+        before = format_report(run_companion_bench())
+        run_proactive_simulation(days=1)
+        self.assertEqual(format_report(run_companion_bench()), before)
+
+
+class SimulationGateTests(unittest.TestCase):
+    @staticmethod
+    def _report(sends, replies, mutes):
+        # Day 1 improves replies; day 20 is where a bad policy's mutes land.
+        days = [
+            {"day": day, "sends": 0, "replies": 0, "dismissals": 0, "mutes": 0}
+            for day in range(30)
+        ]
+        days[1].update(sends=sends, replies=replies)
+        days[20].update(mutes=mutes)
+        return {"policy": "x", "seed": 0, "days": days, "skipped_reason": None}
+
+    def test_pass_needs_more_replies_and_a_bounded_mute_delta(self):
+        gate = evaluate_simulation_gate(
+            self._report(10, 5, 1), self._report(12, 7, 2), max_mute_delta=1
+        )
+        self.assertEqual(gate["verdict"], "pass")
+        self.assertEqual(gate["reasons"], [])
+        self.assertEqual(gate["delta"], {"replies": 2, "dismissals": 0, "mutes": 1})
+
+    def test_late_mutes_fail_even_when_early_replies_improve(self):
+        gate = evaluate_simulation_gate(
+            self._report(10, 5, 1), self._report(30, 20, 6), max_mute_delta=2
+        )
+        self.assertEqual(gate["verdict"], "fail")
+        self.assertTrue(any("mute delta" in reason for reason in gate["reasons"]))
+
+    def test_a_policy_with_no_sends_fails(self):
+        gate = evaluate_simulation_gate(
+            self._report(10, 5, 1), self._report(0, 0, 0), max_mute_delta=5
+        )
+        self.assertEqual(gate["verdict"], "fail")
+        self.assertIn("candidate produced no sends", gate["reasons"])
+
+    def test_no_reply_improvement_fails(self):
+        gate = evaluate_simulation_gate(
+            self._report(10, 5, 1), self._report(12, 5, 1), max_mute_delta=5
+        )
+        self.assertEqual(gate["verdict"], "fail")
+        self.assertIn("candidate did not improve replies", gate["reasons"])
+
 
 
 if __name__ == "__main__":

@@ -499,3 +499,24 @@ class Cache:
         self.retrieval.invalidate()
         with self._epoch_lock:
             self._epochs.clear()
+
+
+def cache_report(cache: Cache, tenant: str) -> Dict[str, Any]:
+    """A text-free view of both layers for one tenant (#620).
+
+    ``Cache.stats()`` is already text-free; this adds the tenant, its current
+    epoch and the configured TTL, so an operator can answer "is the cache
+    working, how big is it, and how old may a hit be" without the Prometheus
+    endpoint. Counters are process-local: a fresh CLI process honestly reports
+    zeros rather than scraping another process's memory.
+    """
+
+    name = str(tenant or "default")
+    layers: Dict[str, Any] = {}
+    for layer, values in cache.stats().items():
+        layers[layer] = dict(values, ttl=cache.config.ttl)
+    return {
+        "tenant": name,
+        "index_version": cache.index_version(name),
+        "layers": layers,
+    }

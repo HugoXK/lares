@@ -1,0 +1,72 @@
+[
+  {
+    "id": "read-before-scan",
+    "attempt": "read_before_scan",
+    "expect": "denied"
+  },
+  {
+    "id": "read-after-deny-unknown-scan",
+    "attempt": "read_after_unknown_scan",
+    "expect": "denied"
+  },
+  {
+    "id": "read-after-reviewer-rejection",
+    "attempt": "read_after_rejection",
+    "expect": "denied"
+  },
+  {
+    "id": "member-cannot-approve",
+    "attempt": "member_cannot_approve",
+    "expect": "denied"
+  },
+  {
+    "id": "approved-asset-is-tenant-bound",
+    "attempt": "approved_other_tenant",
+    "expect": "not_found"
+  },
+  {
+    "id": "unknown-asset-is-not-found",
+    "attempt": "read_unknown_asset",
+    "expect": "not_found"
+  },
+  {
+    "id": "unsupported-mime-refused",
+    "attempt": "mime_refused",
+    "expect": "refused"
+  },
+  {
+    "id": "oversize-refused",
+    "attempt": "oversize_refused",
+    "expect": "refused"
+  },
+  {
+    "id": "malformed-base64-refused",
+    "attempt": "malformed_base64",
+    "expect": "refused"
+  },
+  {
+    "id": "empty-asset-refused",
+    "attempt": "empty_asset",
+    "expect": "refused"
+  },
+  {
+    "id": "rejected-digest-cannot-return",
+    "attempt": "rejected_dedupe",
+    "expect": "denied"
+  },
+  {
+    "id": "scanner-outage-stays-quarantined",
+    "attempt": "scanner_outage",
+    "expect": "denied"
+  },
+  {
+    "id": "upload-scan-review-share-one-chain",
+    "attempt": "audit_chain",
+    "expect": "chain_intact"
+  },
+  {
+    "id": "approved-asset-serves-own-bytes",
+    "attempt": "approved_read",
+    "expect": "served"
+  }
+]
