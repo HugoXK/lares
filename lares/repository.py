@@ -333,6 +333,18 @@ class PersonaExperimentConflict(ValueError):
         self.name = name
 
 
+class ExemplarIdConflict(ValueError):
+    """An exemplar id is already owned by another character."""
+
+    def __init__(
+        self, exemplar_id: str, character_id: Optional[str] = None
+    ) -> None:
+        owner = f" by character {character_id}" if character_id else ""
+        super().__init__(f"exemplar id {exemplar_id!r} is already owned{owner}")
+        self.exemplar_id = exemplar_id
+        self.character_id = character_id
+
+
 def migration_lock_wait(default: float = 30.0) -> float:
     """Seconds a migrator waits for the lock, from ``LARES_MIGRATION_LOCK_WAIT``."""
 
@@ -2991,7 +3003,12 @@ class Repository(Protocol):
         filters exactly and ignores the snooze clock.
         """
     def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
-        """Store one exemplar by id; ``consent`` gates selection."""
+        """Store one exemplar by id; ``consent`` gates selection.
+
+        An id already owned by another character is refused with
+        :class:`ExemplarIdConflict`: the ownership check and the write are one
+        atomic operation at the repository boundary.
+        """
 
     def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
         """One exemplar, or ``None``."""
@@ -4264,6 +4281,9 @@ class InMemoryRepository(
         return visible
     def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
         row = _normalise_exemplar(exemplar)
+        existing = self.voice_exemplars.get(row["id"])
+        if existing is not None and existing.get("character_id") != row["character_id"]:
+            raise ExemplarIdConflict(row["id"], existing.get("character_id"))
         self.voice_exemplars[row["id"]] = row
         return dict(row)
 
@@ -8507,13 +8527,14 @@ class SqliteRepository(
         return _filter_inbox(rows, state, stamp)
     def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
         row = _normalise_exemplar(exemplar)
-        self._execute(
+        updated = self._execute_count(
             "INSERT INTO voice_exemplars (id, character_id, scene_tags, text, "
             "source, consent, style_json, created_at) VALUES (?,?,?,?,?,?,?,?) "
             "ON CONFLICT (id) DO UPDATE SET character_id = excluded.character_id, "
             "scene_tags = excluded.scene_tags, text = excluded.text, "
             "source = excluded.source, consent = excluded.consent, "
-            "style_json = excluded.style_json, created_at = excluded.created_at",
+            "style_json = excluded.style_json, created_at = excluded.created_at "
+            "WHERE voice_exemplars.character_id = excluded.character_id",
             (
                 row["id"],
                 row["character_id"],
@@ -8525,6 +8546,11 @@ class SqliteRepository(
                 row["created_at"],
             ),
         )
+        if not updated:
+            existing = self.get_exemplar(row["id"])
+            raise ExemplarIdConflict(
+                row["id"], existing.get("character_id") if existing else None
+            )
         return row
 
     def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:

@@ -2419,7 +2419,7 @@ def _voice_promote(args: argparse.Namespace) -> int:
     from .factory import build_repository
     from .observability import new_request_id
     from .promptguard import redact_canaries
-    from .repository import compute_style_vector
+    from .repository import ExemplarIdConflict, compute_style_vector
     from .validation import MAX_TEXT
 
     def fail(message: str, code: str) -> int:
@@ -2469,23 +2469,24 @@ def _voice_promote(args: argparse.Namespace) -> int:
         if len(text) > MAX_TEXT:
             return fail("turn output exceeds the exemplar text cap", "text_too_long")
         exemplar_id = args.exemplar_id or "ex_{}_{}".format(args.conversation, args.turn)
-        existing = repository.get_exemplar(exemplar_id)
-        if existing is not None and existing.get("character_id") != args.character:
-            # Ids are unique across the bank, so a colliding id would silently
-            # overwrite another character's voice. Refuse instead.
+        try:
+            saved = repository.save_exemplar(
+                {
+                    "id": exemplar_id,
+                    "character_id": args.character,
+                    "scene_tags": scenes,
+                    "text": text,
+                    "source": "approved",
+                    "consent": True,
+                    "style_json": compute_style_vector(text),
+                    "created_at": record.get("created_at"),
+                }
+            )
+        except ExemplarIdConflict:
+            # Ids are unique across the bank. The repository refuses an id
+            # owned by another character atomically, so a concurrent promoter
+            # cannot overwrite the other character's voice.
             return fail("exemplar id belongs to another character", "exemplar_id_conflict")
-        saved = repository.save_exemplar(
-            {
-                "id": exemplar_id,
-                "character_id": args.character,
-                "scene_tags": scenes,
-                "text": text,
-                "source": "approved",
-                "consent": True,
-                "style_json": compute_style_vector(text),
-                "created_at": record.get("created_at"),
-            }
-        )
         decision = DecisionRecord.build(
             tenant_id=str(character.get("tenant_id") or resolved or "default"),
             actor=args.actor,
