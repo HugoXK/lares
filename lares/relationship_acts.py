@@ -62,22 +62,79 @@ _LEADING_NEGATION = re.compile(
     r"haven't|hasn't|hadn't|shouldn't|couldn't|mustn't|mightn't|ain't)\b|"
     r"(?:不|没|未|别|莫|勿|无|非)"
 )
-_QUOTE_OPENERS = ("\"", "'", "\u201c", "\u2018", "\u300c", "\u300e")
+_QUOTE_PAIRS = (
+    ('"', '"'),
+    ("\u201c", "\u201d"),
+    ("'", "'"),
+    ("\u300c", "\u300d"),
+    ("\u300e", "\u300f"),
+    ("\u00ab", "\u00bb"),
+)
+
+
+def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
+    """Return paired quotation spans as ``(open, close_exclusive)`` tuples."""
+    spans = []
+    for opening, closing in _QUOTE_PAIRS:
+        start = 0
+        while True:
+            left = text.find(opening, start)
+            if left < 0:
+                break
+            # A straight single quote inside a word is a contraction, not speech.
+            if opening == "'" and left > 0 and text[left - 1].isalnum():
+                start = left + 1
+                continue
+            right = text.find(closing, left + 1)
+            while (
+                opening == "'"
+                and right > 0
+                and right + 1 < len(text)
+                and text[right - 1].isalnum()
+                and text[right + 1].isalnum()
+            ):
+                # Skip apostrophes inside contractions (I'm, don't, it's).
+                right = text.find(closing, right + 1)
+            if right < 0:
+                break
+            spans.append((left, right + 1))
+            start = right + 1
+    return tuple(spans)
+
+
+def _negated_in_clause(prefix: str) -> bool:
+    cut = 0
+    for separator in _CLAUSE_SEPARATORS.finditer(prefix):
+        cut = separator.end()
+    return bool(_LEADING_NEGATION.search(prefix[cut:]))
 
 
 def _negated_before(normalized: str, start: int) -> bool:
-    """Return whether a leading clause negates the cue starting at ``start``."""
+    """Return whether a leading clause negates the cue starting at ``start``.
+
+    A quotation is a single object of its reporting verb: comma/colon
+    separators inside the quote do not split the negation scope of an outer
+    ``I never said: "..."``, while negations and clause breaks inside a quoted
+    sentence still apply normally to other clauses inside that quote.
+    """
     prefix = normalized[:start]
-    cut = 0
-    for separator in _CLAUSE_SEPARATORS.finditer(prefix):
-        # A comma/colon that introduces a quotation ("I never said: \"sorry\"")
-        # does not start a new clause: the quote is the object of the negated
-        # reporting verb, so the cue inside it stays negated.
-        if separator.group(0) in (",", ":") and \
-                prefix[separator.end():].lstrip().startswith(_QUOTE_OPENERS):
-            continue
-        cut = separator.end()
-    return bool(_LEADING_NEGATION.search(prefix[cut:]))
+    enclosing = [
+        (left, right)
+        for left, right in _quoted_spans(normalized)
+        if left <= start < right
+    ]
+    if not enclosing:
+        return _negated_in_clause(prefix)
+
+    quote_open, _ = max(enclosing, key=lambda span: span[0])
+    outside = prefix[:quote_open].rstrip()
+    # A comma/colon introducing the quotation is the reporting verb's object,
+    # not a clause break between the negation and the quoted cue.
+    while outside.endswith((",", ":")):
+        outside = outside[:-1].rstrip()
+    if _negated_in_clause(outside):
+        return True
+    return _negated_in_clause(prefix[quote_open + 1:])
 
 
 def _unnegated_search(pattern: Pattern[str], normalized: str) -> Optional[Any]:

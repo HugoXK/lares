@@ -92,6 +92,16 @@ class DialogueActTests(unittest.TestCase):
         for neutral in (
             'I never said: "I\'m sorry."',
             'I never said, "I hate you."',
+            'I never said: "I\'m sorry, I was wrong."',
+            "I never said: \"I'm sorry, I'm not angry, you're wrong.\"",
+            'I never said, "I hate you, you\'re stupid."',
+            "I never said, \"I'm sorry,\" and I don't owe you one.",
+            'I said, "I\'m not sorry."',
+            "我没说：\"对不起，我错了。\"",
+            "我没说：“我恨你，你真没用。”",
+            "我从没说过：「对不起，我错了。」",
+            "I never said, 'I'm sorry, I was wrong.'",
+            "我没说：‘对不起，我错了。’",
             "我们做到了。",
             "我们做到了！",
         ):
@@ -99,6 +109,20 @@ class DialogueActTests(unittest.TestCase):
                 self.assertIsNone(classify_dialogue_act(neutral))
         self.assertEqual(classify_dialogue_act('I said, "I\'m sorry."').name, "apology")
         self.assertEqual(classify_dialogue_act('I said: "I hate you."').name, "boundary_violation")
+        self.assertEqual(
+            classify_dialogue_act('I said: "I\'m sorry, I was wrong."').name,
+            "apology",
+        )
+        self.assertEqual(
+            classify_dialogue_act('I said, "I\'m not angry, you\'re wrong."').name,
+            "conflict",
+        )
+        self.assertEqual(classify_dialogue_act("我说：\"对不起，我错了。\"").name, "apology")
+        self.assertEqual(
+            classify_dialogue_act("I said, 'I'm sorry, I was wrong.'").name,
+            "apology",
+        )
+        self.assertEqual(classify_dialogue_act("我说：‘对不起，我错了。’").name, "apology")
         self.assertEqual(classify_dialogue_act("纪念日快乐！").name, "milestone")
 
     def test_invalid_input_is_rejected_and_length_is_bounded(self):
@@ -195,6 +219,10 @@ class DialogueActServiceTests(unittest.TestCase):
             "We made it to the airport.",
             "I need you to send me the file.",
             "I want to fix this bug in the build.",
+            'I never said: "I\'m sorry, I was wrong."',
+            'I never said, "I hate you, you\'re stupid."',
+            "我没说：\"对不起，我错了。\"",
+            "我没说：“我恨你，你真没用。”",
         )
         for turn, text in enumerate(probes, start=2):
             with self.subTest(text=text):
