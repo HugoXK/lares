@@ -21,7 +21,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest
@@ -32,6 +32,7 @@ from .migrations import (
     POSTGRES_V6_TABLE,
     POSTGRES_V7_TABLE,
     pending_migrations,
+    persona_spec_from_card,
     steps,
 )
 from .repository import (
@@ -52,8 +53,12 @@ from .repository import (
     _outbox_list_tenant,
     _outbox_since,
     _outbox_tenant,
+    _PersonaBulkConflict,
+    _proactive_ledger_record,
+    _relationship_record,
     _usage_bucket,
     aging_sql_params,
+    encode_stream_frame_payload,
     migration_checksum,
     migration_checksum_verdict,
     migration_lock_wait,
@@ -89,7 +94,8 @@ POSTGRES_SCHEMA = [
         parent_id TEXT,
         turn INTEGER NOT NULL,
         created_at DOUBLE PRECISION NOT NULL,
-        tenant_id TEXT NOT NULL DEFAULT 'default'
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        persona_version_id TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_conversations_character ON conversations(character_id)",
@@ -140,9 +146,33 @@ POSTGRES_SCHEMA = [
         level INTEGER NOT NULL,
         interactions INTEGER NOT NULL,
         last_interaction_at DOUBLE PRECISION,
+        trust DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        intimacy DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        tension DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        updated_at DOUBLE PRECISION NOT NULL DEFAULT 0.0,
         PRIMARY KEY (character_id, user_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS relationship_events (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        delta_json TEXT NOT NULL,
+        source_turn INTEGER NOT NULL,
+        conversation_id TEXT,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    # #29: a database opened before the migration step added the column still
+    # has the three-column table, and Postgres resolves the index columns before
+    # it consults ``IF NOT EXISTS`` -- so the add must come first or every open
+    # of such a database dies in ``__init__`` before ``_migrate()`` can run.
+    "ALTER TABLE relationship_events "
+    "ADD COLUMN IF NOT EXISTS conversation_id TEXT",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_relationship_events_turn "
+    "ON relationship_events(character_id, user_id, conversation_id, source_turn)",
     """
     CREATE TABLE IF NOT EXISTS lar_state (
         lar_id TEXT PRIMARY KEY,
@@ -240,22 +270,8 @@ POSTGRES_SCHEMA = [
     POSTGRES_V5_TABLE,
     POSTGRES_V6_TABLE,
     POSTGRES_V7_TABLE,
-    """
-    CREATE TABLE IF NOT EXISTS outbox (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
-        type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
-        occurred_at DOUBLE PRECISION NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
-        causation_id TEXT NOT NULL DEFAULT '', payload JSONB NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0, available_at DOUBLE PRECISION NOT NULL,
-        locked_by TEXT, locked_at DOUBLE PRECISION,
-        lease_expires_at DOUBLE PRECISION, published_at DOUBLE PRECISION,
-        last_error TEXT
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at)",
-    "CREATE TABLE IF NOT EXISTS outbox_consumers (consumer TEXT NOT NULL, "
-    "event_id TEXT NOT NULL, consumed_at DOUBLE PRECISION NOT NULL, "
-    "PRIMARY KEY (consumer, event_id))",
+    # P01b-3 (#3): the outbox objects are created by migration step 8 now, on
+    # the same checksummed ladder as every other table.
     """
     CREATE TABLE IF NOT EXISTS usage_records (
         id TEXT PRIMARY KEY,
@@ -375,16 +391,156 @@ POSTGRES_SCHEMA = [
     "ON memory_patterns(tenant_id, user_id, pattern)",
     "CREATE INDEX IF NOT EXISTS idx_memory_patterns_user "
     "ON memory_patterns(tenant_id, user_id, created_at)",
+    # #625 P07c-1: shared replay window (see repository.STREAM_REPLAY_SCHEMA).
+    """
+    CREATE TABLE IF NOT EXISTS stream_frames (
+        tenant_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        event TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (tenant_id, turn_id, seq)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_stream_frames_created "
+    "ON stream_frames(created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS proactive_deliveries (
+        id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL, character_id TEXT NOT NULL, channel TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL, attempts INTEGER NOT NULL,
+        last_error TEXT, created_at DOUBLE PRECISION NOT NULL,
+        delivered_at DOUBLE PRECISION
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_tenant "
+    "ON proactive_deliveries(tenant_id, created_at)",
+    # #46 (P43): the quarantined upload and its scan evidence. Keyed per tenant
+    # for dedupe and by uploader for DSAR erase; ``content`` is BYTEA here.
+    """
+    CREATE TABLE IF NOT EXISTS media_assets (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime TEXT NOT NULL,
+        size BIGINT NOT NULL, state TEXT NOT NULL,
+        scan_labels TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '',
+        decision_reason TEXT NOT NULL DEFAULT '', content BYTEA NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL, decided_at DOUBLE PRECISION,
+        retention_until DOUBLE PRECISION NOT NULL,
+        UNIQUE (tenant_id, sha256)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state "
+    "ON media_assets(tenant_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
+    "ON media_assets(tenant_id, retention_until)",
+    """
+    CREATE TABLE IF NOT EXISTS scenes (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, world_id TEXT,
+        turn_policy TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_scenes_conversation "
+    "ON scenes(conversation_id)",
+    """
+    CREATE TABLE IF NOT EXISTS inbox_items (
+        id TEXT PRIMARY KEY,
+        decision_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        character_id TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        read_at DOUBLE PRECISION,
+        dismissed_at DOUBLE PRECISION,
+        snoozed_until DOUBLE PRECISION,
+        state TEXT NOT NULL,
+        UNIQUE (tenant_id, user_id, decision_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_inbox_items_user "
+    "ON inbox_items(tenant_id, user_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS persona_versions (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        semver TEXT NOT NULL,
+        spec_hash TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        rules_hash TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        created_by TEXT NOT NULL,
+        notes TEXT NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_persona_versions_spec "
+    "ON persona_versions(character_id, spec_hash) "
+    "WHERE notes NOT LIKE 'rollback:%'",
+    """
+    CREATE TABLE IF NOT EXISTS persona_experiments (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        definition_hash TEXT NOT NULL,
+        definition_json TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        created_by TEXT NOT NULL,
+        UNIQUE(character_id, name)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS persona_exposures (
+        id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        arm TEXT NOT NULL,
+        persona_version_id TEXT NOT NULL,
+        algorithm TEXT NOT NULL,
+        experiment_hash TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        UNIQUE(experiment_id, conversation_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS voice_exemplars (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        scene_tags TEXT NOT NULL,
+        text TEXT NOT NULL,
+        source TEXT NOT NULL,
+        consent INTEGER NOT NULL,
+        style_json TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_voice_exemplars_character "
+    "ON voice_exemplars(character_id, scene_tags)",
 ]
+#: The advisory key that serialises every ledger append (#47). ``seq`` is
+#: allocated globally (``MAX(seq) + 1`` over the whole table), so the lock must
+#: be global too: a per-tenant key lets two tenants appending through two
+#: replicas read the same maximum and collide on the primary key. Over-
+#: serialising every append is the cost of a sequence that is global by design.
+AUDIT_SEQ_LOCK_KEY = 0x4C4152455331  # "LARES1"
+
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, webhook_endpoints, "
     "webhook_deliveries, memory_embeddings, "
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
-    "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
+    "turn_records, rate_limit_buckets, concurrency_leases, turn_retrievals, "
+    "memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries, memory_shares, leases"
+    "queue_tenants, lore_entries, memory_shares, proactive_deliveries, scenes, "
+    "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
+    "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
+    "world_facts, character_knowledge, relationship_events, "
+    "audit_ledger, voice_exemplars, media_assets, media_reviews, "
+    "persona_experiments, persona_exposures"
 )
 
 
@@ -423,6 +579,54 @@ def upsert_sql(
     if not updates:
         return statement + "DO NOTHING"
     return statement + f"DO UPDATE SET {updates}"
+
+
+#: pgvector indexes a fixed-dimension vector, so each dimension gets its own
+#: partial index. Pure, so the plan is testable without a server.
+EMBEDDING_INDEX_KINDS = ("hnsw", "ivfflat")
+MAX_EMBEDDING_DIM = 2000
+MAX_IVFFLAT_LISTS = 32768
+
+
+def embedding_index_ddl(
+    dimension: int,
+    *,
+    kind: str = "hnsw",
+    lists: int = 100,
+    concurrent: bool = True,
+) -> Tuple[str, str]:
+    """Validate the knobs and render ``(index_name, ddl)`` for one dimension."""
+
+    name_kind = str(kind or "").strip().lower()
+    if name_kind not in EMBEDDING_INDEX_KINDS:
+        raise ValueError(
+            "embedding index kind must be one of " + ", ".join(EMBEDDING_INDEX_KINDS)
+        )
+    dim = int(dimension)
+    if dim < 1 or dim > MAX_EMBEDDING_DIM:
+        raise ValueError(
+            f"embedding index dimension must be 1..{MAX_EMBEDDING_DIM}, got {dim}"
+        )
+    count = int(lists)
+    if name_kind == "ivfflat" and (count < 1 or count > MAX_IVFFLAT_LISTS):
+        raise ValueError(
+            f"ivfflat lists must be 1..{MAX_IVFFLAT_LISTS}, got {count}"
+        )
+    name = f"idx_memory_embeddings_{name_kind}_{dim}"
+    modifier = "CONCURRENTLY " if concurrent else ""
+    with_clause = (
+        f"WITH (lists = {count}) "
+        if name_kind == "ivfflat"
+        else "WITH (m = 16, ef_construction = 64) "
+    )
+    ddl = (
+        f"CREATE INDEX {modifier}IF NOT EXISTS {name} "
+        f"ON memory_embeddings USING {name_kind} "
+        f"((\"vector\"::vector({dim})) vector_cosine_ops) "
+        f"{with_clause}"
+        f"WHERE embedding_dim = {dim}"
+    )
+    return name, ddl
 
 
 # --------------------------------------------------------------- connection pool
@@ -603,7 +807,13 @@ class _ConnectionPool:
 class PostgresRepository(SqliteRepository):
     """Durable Postgres adapter sharing the SQLite contract."""
 
-    def __init__(self, dsn: str, *, apply_migrations: bool = True) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        apply_migrations: bool = True,
+        at_rest: Optional[Any] = None,
+    ) -> None:
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -616,6 +826,7 @@ class PostgresRepository(SqliteRepository):
         self.dsn = dsn
         self.path = dsn
         self._lock = threading.RLock()
+        self._at_rest = at_rest
         self._transaction_depth = 0
         self._local = threading.local()
         self.pool = pool_settings()
@@ -765,8 +976,12 @@ class PostgresRepository(SqliteRepository):
                 )
                 current_row = cursor.fetchone()
                 current = int((current_row or {}).get("version") or 0)
-                # #232: the same one-walk registry as SQLite. A step with no
-                # Postgres text (v8, the outbox split) is skipped; a recorded
+                # P01b-3 (#3): a database built before the outbox had a
+                # Postgres step carries both tables but no v8 row. Adoption is
+                # safe only because the step's own post-check proves the shape
+                # first; a missing table still fails loudly here.
+                self._adopt_legacy_steps(connection, cursor, registry, current)
+                # #232: the same one-walk registry as SQLite. A recorded
                 # version is never re-run, which is why the two index
                 # re-asserts live in POSTGRES_SCHEMA (``#242``), replayed on
                 # every open, instead of relying on a guarded step.
@@ -797,6 +1012,31 @@ class PostgresRepository(SqliteRepository):
             cursor.execute(
                 "ALTER TABLE schema_migrations ADD COLUMN checksum TEXT"
             )
+
+    def _adopt_legacy_steps(
+        self, connection: Any, cursor: Any, registry: Any, current: int
+    ) -> None:
+        """Record a step a pre-ladder baseline already built (#3).
+
+        Only a step with a post-check and with Postgres text is adopted, and
+        only below the recorded tip: the check has to prove the objects exist
+        before the row can claim the step ran. A failing check aborts the open
+        inside its transaction, the same loud failure ``db migrate`` gives.
+        """
+
+        cursor.execute("SELECT version FROM schema_migrations")
+        recorded = {int(row["version"]) for row in cursor.fetchall()}
+        for step in registry:
+            if (
+                step.version > current
+                or step.version in recorded
+                or not step.postgres_statements
+                or step.check_fn is None
+            ):
+                continue
+            with connection.transaction():
+                step.post_check(cursor)
+                self._record_postgres_migration(cursor, step.version)
 
     def _record_postgres_migration(self, cursor: Any, version: int) -> None:
         cursor.execute(
@@ -843,6 +1083,22 @@ class PostgresRepository(SqliteRepository):
             with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
 
+    def _audit_serialize(self, tenant_id: str) -> None:
+        """Serialise the ledger's ``seq`` allocation with one global lock (#47).
+
+        Two things must be held together: the tenant tail read (``prev_hash``)
+        and the global ``MAX(seq) + 1``. ``SELECT ... FOR UPDATE`` cannot lock a
+        tail row that does not exist, so the first two appends of a tenant would
+        both read :data:`GENESIS`; and because ``seq`` is global, a per-tenant
+        lock would let two tenants on two replicas read the same maximum and
+        collide on the primary key. One constant advisory key covers both, is
+        held to the end of the transaction and released even when the insert
+        fails. ``tenant_id`` stays in the signature because SQLite's
+        ``BEGIN IMMEDIATE`` path has the same call shape.
+        """
+
+        self._execute("SELECT pg_advisory_xact_lock(?)", (AUDIT_SEQ_LOCK_KEY,))
+
     def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
         with self._lock:
             with self._lease() as connection, connection.cursor() as cursor:
@@ -860,6 +1116,16 @@ class PostgresRepository(SqliteRepository):
             with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 return list(cursor.fetchall())
+
+    def _run_ddl(self, sql: str) -> None:
+        """Run DDL without the adapter lock, so reads keep flowing.
+
+        ``CREATE INDEX CONCURRENTLY`` must not hold the per-process lock for
+        the length of a table build: reads use their own pooled connection.
+        """
+
+        with self._lease() as connection, connection.cursor() as cursor:
+            cursor.execute(sql)
 
     def _schema_table_exists(self) -> bool:
         rows = self._fetchall(
@@ -944,9 +1210,9 @@ class PostgresRepository(SqliteRepository):
         ``SqliteRepository.schema_status`` enumerates ``sqlite_master``, which
         Postgres does not have, and the CLI cannot tell the adapters apart by
         attribute presence — so this adapter answers for itself through the
-        Postgres catalog. Postgres keeps its own forward-only migration list
-        (#105 versioned the SQLite outbox into v8 only), so its latest version
-        is its own tip and it has no pending step to report.
+        Postgres catalog. Postgres keeps its own forward-only migration list,
+        including its own v8 outbox step (#3), so its latest version is its own
+        tip and it has no pending step to report.
         """
         names = {
             row["table_name"]
@@ -984,11 +1250,19 @@ class PostgresRepository(SqliteRepository):
 
     @contextmanager
     def transaction(self) -> Iterator["PostgresRepository"]:
-        """One real transaction; the SQLite override sends BEGIN IMMEDIATE."""
+        """One real transaction; the SQLite override sends BEGIN IMMEDIATE.
 
-        if self._transaction_depth:
-            raise RuntimeError("nested repository transactions are not supported")
+        The depth check is inside the lock: ``_transaction_depth`` is shared by
+        the repository, so a second thread must wait for the first transaction
+        to finish rather than read another thread's depth as a nested call.
+        ``_lock`` is reentrant, so a real nested call still raises.
+        """
+
         with self._lock:
+            if self._transaction_depth:
+                raise RuntimeError(
+                    "nested repository transactions are not supported"
+                )
             with self._transaction_scope():
                 self._transaction_depth = 1
                 try:
@@ -1006,6 +1280,19 @@ class PostgresRepository(SqliteRepository):
         self._execute(upsert_sql(table, columns, conflict), values)
 
     # -------------------------------------------------------------- characters
+    _PERSONA_INSERT_IGNORE = (
+        "INSERT INTO persona_versions "
+        "(id, character_id, semver, spec_hash, spec_json, rules_hash, "
+        "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT DO NOTHING"
+    )
+    _PERSONA_EXPERIMENT_INSERT_IGNORE = (
+        "INSERT INTO persona_experiments "
+        "(id, character_id, name, definition_hash, definition_json, "
+        "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT DO NOTHING"
+    )
+
     def save_character(self, character: Dict[str, Any]) -> None:
         self._upsert(
             "characters",
@@ -1019,9 +1306,57 @@ class PostgresRepository(SqliteRepository):
                 character.get("tenant_id", "default"),
             ),
         )
+        self.save_persona_version(
+            character_id=character["id"],
+            spec=persona_spec_from_card(character.get("card")),
+            notes="character saved",
+        )
 
     # ------------------------------------------------------------ conversations
+    def save_conversation_turn(
+        self, conversation_id: str, *, tenant_id: str, turn: int
+    ) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET turn = ?, "
+            "persona_version_id = CASE WHEN persona_version_id IS NULL THEN ("
+            "SELECT id FROM persona_versions "
+            "WHERE character_id = conversations.character_id "
+            "ORDER BY created_at DESC, id DESC LIMIT 1) "
+            "ELSE persona_version_id END "
+            "WHERE id = ? AND tenant_id = ?",
+            (int(turn), conversation_id, str(tenant_id or "default")),
+        ) > 0
+
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET persona_version_id = ? "
+            "WHERE id = ? AND tenant_id = ? "
+            "AND persona_version_id IS NOT DISTINCT FROM ?",
+            (target, conversation_id, str(tenant_id or "default"), expected),
+        ) > 0
+
+    def bulk_upgrade_conversation_persona(
+        self, character_id: str, *, tenant_id: str,
+        expected: Mapping[str, Optional[str]], target: str,
+    ) -> bool:
+        try:
+            with self.transaction():
+                for conversation_id in sorted(expected):
+                    if not self._execute_count(
+                        "UPDATE conversations SET persona_version_id = ? "
+                        "WHERE id = ? AND tenant_id = ? AND character_id = ? "
+                        "AND persona_version_id IS NOT DISTINCT FROM ?",
+                        (target, str(conversation_id),
+                         str(tenant_id or "default"), character_id,
+                         expected[conversation_id]),
+                    ):
+                        raise _PersonaBulkConflict(str(conversation_id))
+        except _PersonaBulkConflict:
+            return False
+        return True
+
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
+        pin = self._resolve_conversation_pin(conversation)
         self._upsert(
             "conversations",
             (
@@ -1033,6 +1368,7 @@ class PostgresRepository(SqliteRepository):
                 "turn",
                 "created_at",
                 "tenant_id",
+                "persona_version_id",
             ),
             "id",
             (
@@ -1044,6 +1380,7 @@ class PostgresRepository(SqliteRepository):
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
+                pin,
             ),
         )
 
@@ -1073,14 +1410,85 @@ class PostgresRepository(SqliteRepository):
             ),
         )
 
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool:
+        """Append only while the conversation row is still there (#582).
+
+        Same shape as the SQLite adapter: the predicate travels with the
+        insert, so the store evaluates both rather than trusting a read the
+        caller took earlier. An erase that already committed makes the
+        ``WHERE EXISTS`` false and nothing is written.
+
+        The residual this statement does not cover on this adapter is ordering,
+        not the predicate: a concurrent erase whose ``messages`` sweep has
+        already run inside its transaction can commit after this insert and
+        leave the row orphaned. Closing that needs a foreign key on
+        ``messages.conversation_id`` with ``ON DELETE CASCADE``, which is a
+        schema change plus an ADR, so it is filed rather than smuggled in here.
+        """
+
+        return (
+            self._execute_count(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
+                "ON CONFLICT (id) DO UPDATE SET conversation_id = EXCLUDED.conversation_id, "
+                "role = EXCLUDED.role, text = EXCLUDED.text, turn = EXCLUDED.turn, "
+                "engine = EXCLUDED.engine, created_at = EXCLUDED.created_at, "
+                "meta = EXCLUDED.meta",
+                (
+                    message["id"],
+                    message["conversation_id"],
+                    message["role"],
+                    message["text"],
+                    int(message.get("turn", 0)),
+                    message.get("engine"),
+                    float(message["created_at"]),
+                    json.dumps(message.get("meta", {}), ensure_ascii=False),
+                    message["conversation_id"],
+                ),
+            )
+            > 0
+        )
+
     def replace_messages(
         self, conversation_id: str, messages: Sequence[Dict[str, Any]]
-    ) -> None:
-        self._execute(
-            "DELETE FROM messages WHERE conversation_id = ?", (conversation_id,)
-        )
-        for message in messages:
-            self.append_message(message)
+    ) -> bool:
+        """Replace the list only while the conversation row is still there.
+
+        ``#583``: the route reads the messages, calls the model, then writes
+        the list back. The existence check is taken under the same transaction
+        that writes, and the row lock (``FOR UPDATE``) makes a concurrent
+        ``hard_delete_user_data`` either commit first -- no row, nothing
+        written, ``False`` -- or wait for this transaction and then sweep the
+        replaced list with the conversation.
+
+        The residual this does not cover on this adapter is ordering, not the
+        predicate: an erase whose ``messages`` sweep has already run inside its
+        transaction can commit after this one and leave the rows orphaned.
+        Closing that needs the FK/``ON DELETE CASCADE`` schema change plus its
+        ADR, so it is filed rather than smuggled in here, exactly as
+        ``append_message_if_conversation_exists`` documents.
+        """
+
+        with self._lock:
+            with self._transaction_scope() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT 1 FROM conversations WHERE id = %s FOR UPDATE",
+                        (conversation_id,),
+                    )
+                    if cursor.fetchone() is None:
+                        return False
+                self._execute(
+                    "DELETE FROM messages WHERE conversation_id = ?",
+                    (conversation_id,),
+                )
+                for message in messages:
+                    self.append_message(message)
+        return True
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         rows = self._fetchall(
@@ -1091,76 +1499,108 @@ class PostgresRepository(SqliteRepository):
         return [self._message_from_row(row) for row in rows]
 
     # ---------------------------------------------------------------- memories
+    # One column order for both the upsert and the conditional update below:
+    # they write the same row, so they must not drift apart (#606).
+    MEMORY_COLUMNS: Tuple[str, ...] = (
+        "id",
+        "kind",
+        "text",
+        "importance",
+        "confidence",
+        "created_at",
+        "last_accessed_at",
+        "last_decayed_at",
+        "branch_id",
+        "source_turn",
+        "source_id",
+        "status",
+        "keywords",
+        "parent_id",
+        "meta",
+        "character_id",
+        "user_id",
+        "event_time",
+        "valid_from",
+        "valid_to",
+        "superseded_by",
+        "temporal_confidence",
+        "tombstoned_at",
+        "scope",
+        "scope_id",
+        "source_trust",
+        "provenance_ref",
+    )
+
+    def _memory_values(self, memory: Memory) -> Tuple[Any, ...]:
+        return (
+            memory.id,
+            memory.kind,
+            memory.text,
+            float(memory.importance),
+            float(memory.confidence),
+            float(memory.created_at),
+            float(memory.last_accessed_at),
+            float(memory.last_decayed_at),
+            memory.branch_id,
+            int(memory.source_turn),
+            memory.source_id,
+            memory.status,
+            json.dumps(memory.keywords, ensure_ascii=False),
+            memory.parent_id,
+            json.dumps(memory.meta, ensure_ascii=False),
+            memory.meta.get("character_id"),
+            memory.meta.get("user_id"),
+            None if memory.event_time is None else float(memory.event_time),
+            float(memory.valid_from),
+            None if memory.valid_to is None else float(memory.valid_to),
+            memory.superseded_by,
+            float(memory.temporal_confidence),
+            None if memory.tombstoned_at is None else float(memory.tombstoned_at),
+            memory_scope(memory),
+            str(memory_scope_id(memory) or ""),
+            memory_trust_tier(memory),
+            (
+                None
+                if memory.meta.get("provenance_ref") is None
+                else str(memory.meta.get("provenance_ref"))
+            ),
+        )
+
     def save_memory(
         self, memory: Memory, *, require_evidence: bool = False
     ) -> None:
         if require_evidence:
             _assert_evidence(memory)
         self._upsert(
-            "memories",
-            (
-                "id",
-                "kind",
-                "text",
-                "importance",
-                "confidence",
-                "created_at",
-                "last_accessed_at",
-                "last_decayed_at",
-                "branch_id",
-                "source_turn",
-                "source_id",
-                "status",
-                "keywords",
-                "parent_id",
-                "meta",
-                "character_id",
-                "user_id",
-                "event_time",
-                "valid_from",
-                "valid_to",
-                "superseded_by",
-                "temporal_confidence",
-                "tombstoned_at",
-                "scope",
-                "scope_id",
-                "source_trust",
-                "provenance_ref",
-            ),
-            "id",
-            (
-                memory.id,
-                memory.kind,
-                memory.text,
-                float(memory.importance),
-                float(memory.confidence),
-                float(memory.created_at),
-                float(memory.last_accessed_at),
-                float(memory.last_decayed_at),
-                memory.branch_id,
-                int(memory.source_turn),
-                memory.source_id,
-                memory.status,
-                json.dumps(memory.keywords, ensure_ascii=False),
-                memory.parent_id,
-                json.dumps(memory.meta, ensure_ascii=False),
-                memory.meta.get("character_id"),
-                memory.meta.get("user_id"),
-                None if memory.event_time is None else float(memory.event_time),
-                float(memory.valid_from),
-                None if memory.valid_to is None else float(memory.valid_to),
-                memory.superseded_by,
-                float(memory.temporal_confidence),
-                None if memory.tombstoned_at is None else float(memory.tombstoned_at),
-                memory_scope(memory),
-                str(memory_scope_id(memory) or ""),
-                memory_trust_tier(memory),
-                (
-                    None
-                    if memory.meta.get("provenance_ref") is None
-                    else str(memory.meta.get("provenance_ref"))
-                ),
-            ),
+            "memories", self.MEMORY_COLUMNS, "id", self._memory_values(memory)
+        )
+
+    def save_memory_if_present(self, memory: Memory) -> bool:
+        """Update one relic only while the row exists; never insert it (#606).
+
+        The SQLite adapter holds a connection and checks inside its ``_lock``.
+        This one has a pool, and one ``UPDATE ... WHERE id = ?`` is already the
+        atomic pair the contract asks for: there is no separate existence check
+        for a concurrent erase to slip past, and a row an erase removed is not
+        re-inserted (the upsert in ``save_memory`` would). ``_execute_count``
+        reports the touched rows, so ``False`` means this call wrote nothing it
+        needs to undo.
+        """
+
+        columns = self.MEMORY_COLUMNS
+        assignments = ", ".join(
+            f"{column} = ?" for column in columns if column != "id"
+        )
+        params = tuple(
+            value
+            for column, value in zip(columns, self._memory_values(memory))
+            if column != "id"
+        ) + (memory.id,)
+        return (
+            self._execute_count(
+                f"UPDATE memories SET {assignments} WHERE id = ?", params
+            )
+            > 0
         )
 
     def _replace_row(
@@ -1195,17 +1635,41 @@ class PostgresRepository(SqliteRepository):
                 "level",
                 "interactions",
                 "last_interaction_at",
+                "trust",
+                "intimacy",
+                "tension",
+                "updated_at",
             ),
             ("character_id", "user_id"),
-            (
-                relationship["character_id"],
-                relationship["user_id"],
-                float(relationship["affinity"]),
-                int(relationship["level"]),
-                int(relationship["interactions"]),
-                relationship.get("last_interaction_at"),
-            ),
+            tuple(_relationship_record(relationship)[field] for field in (
+                "character_id", "user_id", "affinity", "level", "interactions",
+                "last_interaction_at", "trust", "intimacy", "tension", "updated_at",
+            )),
         )
+
+    def _lock_relationship(self, character_id: str, user_id: str) -> None:
+        # Subject lock first coordinates with DSAR erase (#664); the pair lock serialises applies.
+        self._lock_subject(user_id)
+        self._fetchone(
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"relationship:{character_id}\x1f{user_id}",),
+        )
+
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        # #29/#664: DSAR hard_delete_user_data holds _lock_subject(user_id)
+        # before deleting relationship_events and relationships. Without the
+        # same advisory lock here, an erase that ran between the row lock and
+        # commit could miss the reset event and leave it orphaned after the
+        # relationship row was deleted.
+        self._lock_subject(user_id)
+        row = self._fetchone(
+            "SELECT character_id FROM relationships "
+            "WHERE character_id = ? AND user_id = ? FOR UPDATE",
+            (character_id, user_id),
+        )
+        return self.get_relationship(character_id, user_id) if row else None
 
     # ------------------------------------------------------------------- state
     def save_state(self, state: Any) -> None:
@@ -1239,44 +1703,36 @@ class PostgresRepository(SqliteRepository):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
+        window, window_params = self._event_window(since, until)
+        clauses: List[str] = list(window)
+        params: List[Any] = list(window_params)
         if owner_id is not None:
-            predicate = event_owner_predicate(
-                "?", "(payload::jsonb ->> 'user_id')"
+            clauses.append(
+                event_owner_predicate("?", "(payload::jsonb ->> 'user_id')")
             )
-            sql = f"SELECT * FROM events WHERE {predicate}"
-            params: List[Any] = [owner_id, owner_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, int(limit)),
-            )
-        elif session_id is None:
-            if event_type is None:
-                rows = self._fetchall(
-                    "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (int(limit),),
-                )
-            else:
-                rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (event_type, int(limit)),
-                )
-        else:
-            sql = "SELECT * FROM events WHERE session_id = ?"
-            params = [session_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, int(limit)),
-            )
+            params.extend([owner_id, owner_id])
+        elif session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if event_type is not None:
+            clauses.append("type = ?")
+            params.append(event_type)
+        if subject is not None:
+            clauses.append("(payload::jsonb ->> 'subject') = ?")
+            params.append(subject)
+        sql = "SELECT * FROM events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        rows = self._fetchall(
+            f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*params, int(limit)),
+        )
         return [
             {
                 "id": row["id"],
@@ -1465,19 +1921,51 @@ class PostgresRepository(SqliteRepository):
 
     # -------------------------------------------------------------- proactive
     def append_proactive(self, event: Dict[str, Any]) -> None:
+        created_at = float(event.get("created_at", time.time()))
+        event_id = event.get("id") or ("pro_" + uuid.uuid4().hex[:16])
         self._upsert(
             "proactive_events",
             ("id", "character_id", "user_id", "kind", "payload", "decision", "created_at"),
             "id",
             (
-                event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                event_id,
                 event["character_id"],
                 event["user_id"],
                 event["kind"],
                 json.dumps(event.get("payload", {}), ensure_ascii=False),
                 json.dumps(event.get("decision", {}), ensure_ascii=False),
-                float(event.get("created_at", time.time())),
+                created_at,
             ),
+        )
+        if event.get("kind") == "decision" and event.get("user_id") and event.get("character_id"):
+            tenant = (self.get_character(str(event["character_id"])) or {}).get("tenant_id")
+            self.log_proactive_decision(_proactive_ledger_record(
+                dict(event, id=event_id, created_at=created_at), str(tenant or "default")))
+
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool:
+        # ``ON CONFLICT DO NOTHING`` makes the reservation one statement; the
+        # rowcount says whether this caller created the marker.
+        return (
+            self._execute_count(
+                "INSERT INTO proactive_events "
+                "(id, character_id, user_id, kind, payload, decision, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                (
+                    event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                    event["character_id"],
+                    event["user_id"],
+                    event["kind"],
+                    json.dumps(event.get("payload", {}), ensure_ascii=False),
+                    json.dumps(event.get("decision", {}), ensure_ascii=False),
+                    float(event.get("created_at", time.time())),
+                ),
+            )
+            > 0
+        )
+
+    def release_proactive(self, event_id: str) -> None:
+        self._execute(
+            "DELETE FROM proactive_events WHERE id = ?", (str(event_id),)
         )
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
@@ -1858,6 +2346,7 @@ class PostgresRepository(SqliteRepository):
 
     # -------------------------------------------------------------- provenance
     def _turn_trace_row(self, row: Mapping[str, Any]) -> Dict[str, Any]:
+        raw = self._open_trace_spans(row)
         return {
             "turn_id": row["turn_id"],
             "tenant_id": row["tenant_id"],
@@ -1865,11 +2354,7 @@ class PostgresRepository(SqliteRepository):
             "conversation_id": row["conversation_id"],
             "turn": int(row["turn"]),
             "trace_id": row["trace_id"],
-            "spans": (
-                json.loads(row["spans_json"])
-                if isinstance(row["spans_json"], str)
-                else row["spans_json"]
-            ),
+            "spans": json.loads(raw) if isinstance(raw, str) else raw,
             "prompt_hash": row["prompt_hash"],
             "prompt_preview": row["prompt_preview"],
             "status": row["status"],
@@ -1903,7 +2388,7 @@ class PostgresRepository(SqliteRepository):
                 value["conversation_id"],
                 value["turn"],
                 value["trace_id"],
-                json.dumps(value["spans"], ensure_ascii=False),
+                self._trace_spans_json(value),
                 value["prompt_hash"],
                 value["prompt_preview"],
                 value["status"],
@@ -1943,6 +2428,191 @@ class PostgresRepository(SqliteRepository):
                 self.save_turn_trace(value)
         return value
 
+    def _user_erased_since(
+        self, user_id: Optional[str], created_at: float
+    ) -> bool:
+        """Whether a DSAR erase for ``user_id`` landed at/after a trace began.
+
+        The ``dsar.erased`` marker is written in the erase transaction and
+        carries the subject in ``payload.user_id``; a marker at or after the
+        trace's start means the row is the last copy of an erased tool call
+        (#592).
+        """
+
+        if not user_id:
+            return False
+        row = self._fetchone(
+            "SELECT 1 AS present FROM events "
+            "WHERE type = 'dsar.erased' "
+            "AND (payload::jsonb ->> 'user_id') = ? "
+            "AND created_at >= ? LIMIT 1",
+            (str(user_id), float(created_at or 0.0)),
+        )
+        return row is not None
+
+    def _lock_subject(self, user_id: Optional[str]) -> None:
+        """Serialise one subject's erase against a trace write (#664).
+
+        Postgres runs both sides under READ COMMITTED, where a statement
+        snapshot taken before the erase commits still misses the
+        ``dsar.erased`` marker. Both ``hard_delete_user_data`` and this sink
+        take the same transaction-scoped advisory lock on the subject id, so
+        the erase and the write cannot interleave: the loser of the lock sees
+        the other's committed state (a marker to refuse, or a row to sweep).
+        """
+
+        if not user_id:
+            return
+        self._fetchone(
+            "SELECT pg_advisory_xact_lock(hashtext(?))", (str(user_id),)
+        )
+
+    def _merge_turn_trace_without_conversation(
+        self, value: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Write a conversation-less trace with the erase predicate in the insert.
+
+        #664: same shape as the SQLite adapter. ``_user_erased_since`` is only
+        an early exit; the statement that stores the row repeats the marker
+        predicate, and both it and ``hard_delete_user_data`` hold the subject
+        advisory lock, so no erase can commit between the check and the write.
+        """
+
+        user_id = value.get("user_id")
+        created_at = float(value["created_at"] or 0.0)
+        with self._lock:
+            with self._transaction_scope():
+                self._lock_subject(user_id)
+                row = self._fetchone(
+                    "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
+                    (value["turn_id"],),
+                )
+                if row is not None:
+                    value = _normalize_turn_trace(
+                        merge_trace_records(self._turn_trace_row(row), value)
+                    )
+                written = self._execute_count(
+                    "INSERT INTO turn_traces "
+                    "(turn_id, tenant_id, user_id, conversation_id, turn, "
+                    "trace_id, spans_json, prompt_hash, prompt_preview, status, "
+                    "created_at, updated_at) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                    "WHERE NOT EXISTS ("
+                    "SELECT 1 FROM events WHERE type = 'dsar.erased' "
+                    "AND (payload::jsonb ->> 'user_id') = ? "
+                    "AND created_at >= ?) "
+                    "ON CONFLICT (turn_id) DO UPDATE SET "
+                    "tenant_id = EXCLUDED.tenant_id, "
+                    "user_id = EXCLUDED.user_id, "
+                    "conversation_id = EXCLUDED.conversation_id, "
+                    "turn = EXCLUDED.turn, "
+                    "trace_id = EXCLUDED.trace_id, "
+                    "spans_json = EXCLUDED.spans_json, "
+                    "prompt_hash = EXCLUDED.prompt_hash, "
+                    "prompt_preview = EXCLUDED.prompt_preview, "
+                    "status = EXCLUDED.status, "
+                    "created_at = EXCLUDED.created_at, "
+                    "updated_at = EXCLUDED.updated_at",
+                    (
+                        value["turn_id"],
+                        value["tenant_id"],
+                        user_id,
+                        None,
+                        value["turn"],
+                        value["trace_id"],
+                        self._trace_spans_json(value),
+                        value["prompt_hash"],
+                        value["prompt_preview"],
+                        value["status"],
+                        value["created_at"],
+                        value["updated_at"],
+                        user_id,
+                        created_at,
+                    ),
+                )
+        if written <= 0:
+            return None
+        return value
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        Same shape as the SQLite adapter: the predicate is part of the insert,
+        so the store evaluates the existence and the write in one statement
+        rather than trusting a read the caller took earlier. ``None`` means the
+        conversation was already gone when the statement ran, which is what
+        keeps ``prompt_preview`` out of the subject's export after an erase.
+
+        The residual this does not cover is ordering with an erase that has
+        already swept ``turn_traces`` inside its own transaction and commits
+        after this statement; closing that needs a foreign key with
+        ``ON DELETE CASCADE``, which is the schema change filed separately.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            # #592: ``user_id`` is the only anchor for a conversation-less
+            # trace. The ``dsar.erased`` marker survives the erase, so a marker
+            # created at/after the trace began means the row is the last copy
+            # of an erased tool call and must not land. #664: the read is only
+            # an early exit; the insert below carries the same predicate.
+            if self._user_erased_since(
+                value.get("user_id"), value["created_at"]
+            ):
+                return None
+            return self._merge_turn_trace_without_conversation(value)
+        with self._lock:
+            with self._transaction_scope():
+                row = self._fetchone(
+                    "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
+                    (value["turn_id"],),
+                )
+                if row is not None:
+                    value = _normalize_turn_trace(
+                        merge_trace_records(self._turn_trace_row(row), value)
+                    )
+                written = self._execute_count(
+                    "INSERT INTO turn_traces "
+                    "(turn_id, tenant_id, user_id, conversation_id, turn, "
+                    "trace_id, spans_json, prompt_hash, prompt_preview, status, "
+                    "created_at, updated_at) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                    "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
+                    "ON CONFLICT (turn_id) DO UPDATE SET "
+                    "tenant_id = EXCLUDED.tenant_id, "
+                    "user_id = EXCLUDED.user_id, "
+                    "conversation_id = EXCLUDED.conversation_id, "
+                    "turn = EXCLUDED.turn, "
+                    "trace_id = EXCLUDED.trace_id, "
+                    "spans_json = EXCLUDED.spans_json, "
+                    "prompt_hash = EXCLUDED.prompt_hash, "
+                    "prompt_preview = EXCLUDED.prompt_preview, "
+                    "status = EXCLUDED.status, "
+                    "created_at = EXCLUDED.created_at, "
+                    "updated_at = EXCLUDED.updated_at",
+                    (
+                        value["turn_id"],
+                        value["tenant_id"],
+                        value["user_id"],
+                        value["conversation_id"],
+                        value["turn"],
+                        value["trace_id"],
+                        self._trace_spans_json(value),
+                        value["prompt_hash"],
+                        value["prompt_preview"],
+                        value["status"],
+                        value["created_at"],
+                        value["updated_at"],
+                        conversation_id,
+                    ),
+                )
+        if written <= 0:
+            return None
+        return value
+
     def list_turn_traces(
         self,
         tenant_id: Optional[str] = None,
@@ -1979,6 +2649,30 @@ class PostgresRepository(SqliteRepository):
         )
         return [self._turn_trace_row(row) for row in rows]
 
+    # ---------------------------------------------------------------- pruning
+    def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int:
+        """#47: the inherited sweep runs on SQLite's ``_connection``, which this
+        pool does not have; the statement itself stays identical."""
+
+        keep = [str(item) for item in keep_types]
+        return self._execute_count(
+            "DELETE FROM events WHERE created_at < ? AND type NOT IN ("
+            + ", ".join("?" for _ in keep or ["__none__"])
+            + ")",
+            (float(before), *(keep or ["__none__"])),
+        )
+
+    def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int:
+        """#47: same inherited-adapter gap as :meth:`prune_events`."""
+
+        wanted = [str(item) for item in statuses] or ["done", "dead", "failed"]
+        return self._execute_count(
+            "DELETE FROM jobs WHERE updated_at < ? AND status IN ("
+            + ", ".join("?" for _ in wanted)
+            + ")",
+            (float(before), *wanted),
+        )
+
     def prune_turn_traces(self, before: float) -> int:
         with self._lock:
             with self._lease() as connection:
@@ -1990,6 +2684,35 @@ class PostgresRepository(SqliteRepository):
                     removed = max(0, cursor.rowcount)
                 connection.commit()
         return removed
+
+    # ------------------------------------------------------- shared replay
+    def append_stream_frame(
+        self,
+        tenant_id: str,
+        turn_id: str,
+        seq: int,
+        event: str,
+        payload: Any,
+        created_at: float,
+    ) -> None:
+        """Upsert one frame; Postgres has no ``INSERT OR REPLACE`` (#625)."""
+
+        if int(seq) < 0:
+            raise BadRequest("stream frame seq must be non-negative")
+        encoded = encode_stream_frame_payload(payload)
+        self._upsert(
+            "stream_frames",
+            ("tenant_id", "turn_id", "seq", "event", "payload", "created_at"),
+            ("tenant_id", "turn_id", "seq"),
+            (
+                str(tenant_id),
+                str(turn_id),
+                int(seq),
+                str(event),
+                encoded,
+                float(created_at),
+            ),
+        )
 
     def _turn_retrieval_row(self, row: Mapping[str, Any]) -> Dict[str, Any]:
         return {
@@ -2111,7 +2834,6 @@ class PostgresRepository(SqliteRepository):
                 connection.commit()
         return removed
 
-    # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._upsert(
             "moderation_logs",
@@ -2196,8 +2918,73 @@ class PostgresRepository(SqliteRepository):
 
         return self._embedding_mode
 
+    def ensure_embedding_index(
+        self,
+        dimension: int,
+        *,
+        kind: str = "hnsw",
+        lists: int = 100,
+        concurrent: bool = True,
+    ) -> Dict[str, Any]:
+        """Create the ANN index for one embedding dimension, or report why not.
+
+        pgvector indexes a fixed-dimension vector, so the JSON text is cast to
+        ``vector(<dim>)`` in a partial index over ``embedding_dim = <dim>``;
+        the read uses the same cast so the planner can pick it. Without the
+        extension this is a no-op that reports ``mode: json``.
+        """
+
+        name, ddl = embedding_index_ddl(
+            dimension, kind=kind, lists=lists, concurrent=concurrent
+        )
+        dim = int(dimension)
+        if self._embedding_mode != "pgvector":
+            return {
+                "mode": "json",
+                "kind": str(kind).lower(),
+                "dimension": dim,
+                "index": None,
+                "created": False,
+                "rebuilt": False,
+                "reason": "pgvector extension is not installed",
+            }
+        existing = self._fetchone(
+            "SELECT i.indisvalid AS valid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = ?",
+            (name,),
+        )
+        if existing is not None and existing.get("valid"):
+            return {
+                "mode": "pgvector",
+                "kind": str(kind).lower(),
+                "dimension": dim,
+                "index": name,
+                "created": False,
+                "rebuilt": False,
+                "reason": "index already present",
+            }
+        rebuilt = existing is not None
+        if rebuilt:
+            # An invalid index is left behind by a failed concurrent build;
+            # drop it before retrying, or every retry fails the same way.
+            self._run_ddl(
+                f"DROP INDEX {'CONCURRENTLY ' if concurrent else ''}"
+                f"IF EXISTS {name}"
+            )
+        self._run_ddl(ddl)
+        return {
+            "mode": "pgvector",
+            "kind": str(kind).lower(),
+            "dimension": dim,
+            "index": name,
+            "created": True,
+            "rebuilt": rebuilt,
+            "reason": "created",
+        }
+
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]:
         limit = int(k)
         if limit <= 0:
@@ -2205,23 +2992,24 @@ class PostgresRepository(SqliteRepository):
         if self._embedding_mode != "pgvector":
             # The JSON path is the SQLite body: one implementation, and a
             # server without the extension never takes a different route.
-            return super().exact_embedding_scan(tenant_id, vector, limit)
+            return super().exact_embedding_scan(tenant_id, vector, limit, model=model)
         values = [float(value) for value in vector]
-        # The stored column stays TEXT (a typed vector column needs a
-        # migration and an ADR); the cast makes the existing JSON literal a
-        # vector for the comparison without changing what is stored.
+        # The stored column stays TEXT (a typed column needs a fixed dimension
+        # and a migration); the per-dimension cast matches both the read and
+        # the partial HNSW/IVFFlat index, so the planner can use it without
+        # changing what is stored.
+        dimension = len(values)
         literal = json.dumps(values)
         rows = self._fetchall(
             "SELECT e.memory_id AS memory_id, "
-            "(e.vector::vector <=> ?::vector) AS distance "
+            f"(e.vector::vector({dimension}) <=> ?::vector({dimension})) AS distance "
             "FROM memory_embeddings e "
             "JOIN memories m ON m.id = e.memory_id "
-            "LEFT JOIN characters c ON c.id = m.character_id "
-            "WHERE COALESCE(c.tenant_id, 'default') = ? "
+            "WHERE e.tenant_id = ? AND e.model = ? "
             "AND e.embedding_dim = ? "
             "ORDER BY distance ASC, e.memory_id ASC "
             "LIMIT ?",
-            (literal, str(tenant_id), len(values), limit),
+            (literal, str(tenant_id), model, dimension, limit),
         )
         return [
             {"memory_id": row["memory_id"], "score": 1.0 - float(row["distance"])}
@@ -2235,9 +3023,11 @@ class PostgresRepository(SqliteRepository):
         # The shared guard keeps the identity rule identical to SQLite; only
         # the write differs (ON CONFLICT instead of INSERT OR REPLACE).
         self._reject_embedding_identity(memory_id, model, len(values))
+        tenant = self._embedding_tenant(memory_id) or ""
         self._upsert(
             "memory_embeddings",
             (
+                "tenant_id",
                 "memory_id",
                 "model",
                 "vector",
@@ -2245,8 +3035,9 @@ class PostgresRepository(SqliteRepository):
                 "embedding_dim",
                 "index_version",
             ),
-            "memory_id",
+            ("tenant_id", "memory_id", "model"),
             (
+                tenant,
                 memory_id,
                 model,
                 json.dumps(values),
@@ -2455,6 +3246,8 @@ class PostgresRepository(SqliteRepository):
         erased: Dict[str, int] = {}
         with self._lock:
             with self._transaction_scope() as connection:
+                # #664: shared with the conversation-less trace sink.
+                self._lock_subject(user_id)
                 with connection.cursor() as cursor:
                     cursor.execute(
                         "SELECT id FROM memories WHERE "
@@ -2539,6 +3332,22 @@ class PostgresRepository(SqliteRepository):
 
         statements = (
             (
+                "approvals",
+                "DELETE FROM memory_approvals WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "media_reviews",
+                "DELETE FROM media_reviews WHERE asset_id IN "
+                "(SELECT id FROM media_assets WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "media_assets",
+                "DELETE FROM media_assets WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
                 "usage",
                 "DELETE FROM usage_records WHERE user_id = %s OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
@@ -2553,6 +3362,12 @@ class PostgresRepository(SqliteRepository):
             (
                 "retrievals",
                 "DELETE FROM turn_retrievals WHERE user_id = %s OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id, user_id),
+            ),
+            (
+                "turn_records",
+                "DELETE FROM turn_records WHERE user_id = %s OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id, user_id),
             ),
@@ -2608,6 +3423,25 @@ class PostgresRepository(SqliteRepository):
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id,),
             ),
+            (
+                "stream_frames",
+                "DELETE FROM stream_frames WHERE EXISTS ("
+                "SELECT 1 FROM conversations c WHERE c.user_id = %s AND "
+                "left(stream_frames.turn_id, length(c.id) + 1) = c.id || ':')",
+                (user_id,),
+            ),
+            (
+                "scenes",
+                "DELETE FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "conversations",
+                "DELETE FROM persona_exposures WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id,),
+            ),
             ("conversations", "DELETE FROM conversations WHERE user_id = %s", (user_id,)),
             (
                 "shares",
@@ -2623,6 +3457,7 @@ class PostgresRepository(SqliteRepository):
                 "DELETE FROM memories WHERE (meta::jsonb ->> 'user_id') = %s",
                 (user_id,),
             ),
+            ("relationships", "DELETE FROM relationship_events WHERE user_id = %s", (user_id,)),
             ("relationships", "DELETE FROM relationships WHERE user_id = %s", (user_id,)),
             ("transactions", "DELETE FROM transactions WHERE user_id = %s", (user_id,)),
             (
@@ -2647,7 +3482,28 @@ class PostgresRepository(SqliteRepository):
             ),
             (
                 "proactive",
+                "DELETE FROM proactive_outcomes WHERE decision_id IN "
+                "(SELECT id FROM proactive_decisions WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "proactive",
+                "DELETE FROM proactive_decisions WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "proactive",
                 "DELETE FROM proactive_events WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "proactive_deliveries",
+                "DELETE FROM proactive_deliveries WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "inbox_items",
+                "DELETE FROM inbox_items WHERE user_id = %s",
                 (user_id,),
             ),
         )
@@ -2655,6 +3511,9 @@ class PostgresRepository(SqliteRepository):
         erased: Dict[str, int] = {}
         with self._lock:
             with self._transaction_scope() as connection:
+                # #664: the trace sink takes the same lock, so an erase cannot
+                # commit between a conversation-less trace's check and write.
+                self._lock_subject(user_id)
                 with connection.cursor() as cursor:
                     cursor.execute(
                         "SELECT id FROM conversations WHERE user_id = %s",
@@ -2669,7 +3528,7 @@ class PostgresRepository(SqliteRepository):
                     message_ids = [row["id"] for row in cursor.fetchall()]
                     for name, sql, params in statements:
                         cursor.execute(sql, params)
-                        erased[name] = max(0, cursor.rowcount)
+                        erased[name] = erased.get(name, 0) + max(0, cursor.rowcount)
                     cursor.execute("SELECT key, response FROM idempotency_keys")
                     entries = []
                     for row in cursor.fetchall():
@@ -2755,6 +3614,14 @@ class PostgresRepository(SqliteRepository):
                             (webhook_stub, webhook_id),
                         )
                     erased["webhook_events"] = len(webhook_ids)
+                    # #612: the one table a subject erase cannot reach is still
+                    # counted, so the marker carries one key per real table.
+                    # ``lar_state`` is keyed by character and has no user column
+                    # (``dsar.ERASE_EXEMPTIONS``), so this zero is structural,
+                    # not a missing count: a non-zero value only becomes possible
+                    # when a sweep names the characters the erase touched, which
+                    # is a different path (G3, #120).
+                    erased["lar_state"] = 0
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
                         payload["erased"] = erased

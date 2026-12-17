@@ -3,7 +3,7 @@
 A seeded world of people, places, events and preferences is turned into
 conversation turns and stored as memories. Every memory carries the session id
 and the turn that produced it, so nothing in the bench is unattributable. Two
-categories are measured:
+categories are measured on that world:
 
 - ``single_hop`` — the answer follows from one recalled turn. ``recall_at_5``
   is the fraction of questions whose gold memory is among the five retrieved.
@@ -23,11 +23,22 @@ preference). A question with no such neighbour is not a trap, so every trap
 carries the memory id it must not be answered with and
 ``tests/test_memorybench.py`` asserts that memory exists in the world.
 
+P21c adds the two categories the pinned world cannot carry: ``preference_flip``
+(somebody changes their mind later in the same session) and ``contradiction`` (a
+later session asserts a different value for the same key). Both live in their
+own corpus, because superseding a claim inside the pinned world would move the
+gold memory of a pinned case; both build the stale row through the store's own
+``close_window``, so the category measures the live read path rather than a flag
+the fixture invented. A case passes when the current claim is retrieved *and*
+the stale one is not even a candidate.
+
 Everything is deterministic and offline: the only randomness is an explicit
 splitmix64 step (not ``random``, whose sequence is not part of its contract),
 the clock is frozen, no socket is opened and no model is called — ``model`` is
 ``none`` everywhere in the report. Seeds change the world, never the shape, and
-the same seed reproduces the same report byte for byte.
+the same seed reproduces the same report byte for byte. Each category also
+carries a Wilson interval (``ci``) beside its point estimate, so a reader sees
+what 38 or 20 cases can and cannot support.
 
 Every case carries a stable id so a failing row can be cited rather than
 quoted: ``single-hop-<subject-slug>-<attribute-slug>`` for the single-hop
@@ -44,7 +55,9 @@ decision, and the gate wants the whole world as its regression floor.
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
+from statistics import NormalDist
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .holdout import ALGORITHM as HOLDOUT_ALGORITHM
@@ -60,6 +73,13 @@ DEFAULT_MIN_ABSTENTION = 0.9
 #: with margin between the observed absent cap (~0.51) and the observed present
 #: floor (~0.62) on the seeded world; the report prints both numbers.
 ABSTAIN_SCORE_FLOOR = 0.56
+#: The level every category interval is reported at.
+CI_LEVEL = 0.95
+#: P21c: four people change their mind and four are contradicted later. Eight
+#: cases cannot carry a floor finer than a quarter, so 0.75 is the honest one.
+DEFAULT_MIN_SUPERSESSION = 0.75
+MORNING_DRINKS: Tuple[str, ...] = ("coffee", "green tea", "cocoa", "chamomile")
+BIKE_COLOURS: Tuple[str, ...] = ("red", "blue", "green", "black")
 NOW = 1_800_000_000.0
 MODEL = "none"
 HOUR = 3600.0
@@ -368,10 +388,135 @@ def _abstention_cases(world: Dict[str, Any], k: int) -> List[Dict[str, Any]]:
     return cases
 
 
+def build_supersession_world(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The P21c corpus: claims that were later replaced, and their questions.
+
+    ``preference_flip`` supersedes inside one session (the person changes their
+    mind on a later turn); ``contradiction`` supersedes across sessions (a later
+    session asserts a different value for the same key). Both build the stale row
+    through :meth:`Memory.close_window`, so it carries a real closed window and a
+    ``superseded_by`` pointer rather than a flag the fixture invented. The corpus
+    is deliberately separate from :func:`build_world`: superseding a claim there
+    would move the gold memory of a pinned single-hop case.
+    """
+
+    rng = _Rng(seed ^ 0x5EED)
+    people = rng.shuffled(PEOPLE)
+    drinks, colours = rng.shuffled(MORNING_DRINKS), rng.shuffled(BIKE_COLOURS)
+    memories: List[Memory] = []
+    questions: List[Dict[str, Any]] = []
+
+    def pair(subject, attribute, dimension, stale_value, current_value, stale_text,
+             current_text, question, category, stale_session, stale_turn,
+             current_session, current_turn) -> None:
+        stale = Memory(
+            id="sup-%s-%s-old" % (_slug(subject), _slug(attribute)),
+            kind=MEMORY_KIND[dimension], text=stale_text, importance=0.5,
+            confidence=0.9, created_at=NOW - 12 * HOUR, source_turn=stale_turn,
+            source_id=stale_session, status="active",
+            meta={"key": [subject, attribute], "object": stale_value,
+                  "model": MODEL, "dimension": dimension},
+        )
+        current = Memory(
+            id="sup-%s-%s-new" % (_slug(subject), _slug(attribute)),
+            kind=MEMORY_KIND[dimension], text=current_text, importance=0.5,
+            confidence=0.9, created_at=NOW - 2 * HOUR, source_turn=current_turn,
+            source_id=current_session, status="active",
+            meta={"key": [subject, attribute], "object": current_value,
+                  "model": MODEL, "dimension": dimension},
+        )
+        stale.close_window(at=current.valid_from, superseded_by=current.id)
+        memories.extend([stale, current])
+        questions.append({
+            "id": "%s-%s-%s" % (category.replace("_", "-"), _slug(subject),
+                                _slug(attribute)),
+            "category": category, "text": question, "key": (subject, attribute),
+            "current_id": current.id, "stale_id": stale.id,
+        })
+
+    for index in range(4):
+        person, first = people[index], drinks[index]
+        second = drinks[(index + 1) % len(drinks)]
+        pair(person, "morning drink", "preference", first, second,
+             "%s drinks %s in the morning." % (person, first),
+             "%s switched to %s in the morning." % (person, second),
+             "What does %s drink in the morning?" % person,
+             "preference_flip", "f01", 1, "f01", 3)
+    for index in range(4):
+        person, first = people[4 + index], colours[index]
+        second = colours[(index + 1) % len(colours)]
+        pair(person, "bicycle colour", "person", first, second,
+             "%s's bicycle is %s." % (person, first),
+             "%s's bicycle is %s." % (person, second),
+             "What colour is %s's bicycle?" % person,
+             "contradiction", "c01", 1, "c02", 1)
+    return {"seed": seed, "memories": memories, "questions": questions}
+
+
+def _retrieve_payload(memories: Sequence[Memory], question: str,
+                      k: int) -> Tuple[List[Memory], List[Dict[str, Any]]]:
+    """Retrieve against a fresh copy and keep the whole candidate payload."""
+
+    pool = [replace(memory) for memory in memories]
+    return retrieve_with_candidates(pool, question, NOW, k=k, branch="main")
+
+
+def _supersession_cases(world: Dict[str, Any], k: int, category: str) -> List[Dict[str, Any]]:
+    """Score one supersession category.
+
+    A case passes only when the current claim is retrieved *and* the stale one
+    never reached the candidate payload: a superseded row that is merely ranked
+    below the current one has already been read as true once.
+    """
+
+    cases = []
+    for question in world["questions"]:
+        if question["category"] != category:
+            continue
+        selected, candidates = _retrieve_payload(world["memories"], question["text"], k)
+        rank = next((i + 1 for i, memory in enumerate(selected)
+                     if memory.id == question["current_id"]), None)
+        stale_revived = any(str(row["memory_id"]) == question["stale_id"]
+                            for row in candidates)
+        cases.append({"id": question["id"], "category": category,
+                      "question": question["text"], "key": list(question["key"]),
+                      "current_id": question["current_id"], "stale_id": question["stale_id"],
+                      "rank": rank, "stale_revived": stale_revived,
+                      "passed": rank is not None and not stale_revived})
+    return cases
+
+
+def wilson_interval(successes: int, n: int,
+                    level: float = CI_LEVEL) -> Optional[Dict[str, Any]]:
+    """The Wilson score interval for ``successes`` out of ``n``.
+
+    A suite of 20-38 cases cannot carry a two-point regression claim on its
+    own: 20 of 20 still leaves the true rate anywhere above 0.839, so a bare
+    ``1.000`` would read as certainty the sample never earned. Closed form, so
+    the report stays byte-identical for a seed -- no resampling, no extra
+    randomness. ``None`` for an empty sample: no cases, no interval.
+    """
+
+    if n < 0 or successes < 0 or successes > n:
+        raise ValueError("need 0 <= successes <= n and n >= 0")
+    if not 0.0 < level < 1.0:
+        raise ValueError("level must be strictly between 0 and 1")
+    if n == 0:
+        return None
+    z = NormalDist().inv_cdf(0.5 + level / 2.0)
+    share, z2 = successes / n, z * z
+    spread = 1.0 + z2 / n
+    centre = (share + z2 / (2.0 * n)) / spread
+    half = z * math.sqrt(share * (1.0 - share) / n + z2 / (4.0 * n * n)) / spread
+    return {"low": round(max(0.0, centre - half), 6),
+            "high": round(min(1.0, centre + half), 6),
+            "level": level, "method": "wilson"}
+
+
 def _single_hop_summary(cases: Sequence[Dict[str, Any]], k: int) -> Dict[str, Any]:
     hits = sum(1 for case in cases if case["passed"])
     return {"n": len(cases), "k": k, "recall_at_5": hits / len(cases) if cases else 0.0,
-            "cases": list(cases)}
+            "ci": wilson_interval(hits, len(cases)), "cases": list(cases)}
 
 
 def _abstention_summary(cases: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -379,7 +524,20 @@ def _abstention_summary(cases: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return {"n": len(cases), "accuracy": correct / len(cases) if cases else 0.0,
             "floor": ABSTAIN_SCORE_FLOOR,
             "max_top_score": max((case["top_score"] for case in cases), default=0.0),
-            "cases": list(cases)}
+            "ci": wilson_interval(correct, len(cases)), "cases": list(cases)}
+
+
+def _supersession_summary(cases: Sequence[Dict[str, Any]], k: int) -> Dict[str, Any]:
+    """The two supersession numbers: was the current claim found, and was the
+    stale one revived. ``accuracy`` is the fraction that got both right."""
+
+    hits = sum(1 for case in cases if case["rank"] is not None)
+    clean = sum(1 for case in cases if case["passed"])
+    return {"n": len(cases), "k": k,
+            "recall_at_5": hits / len(cases) if cases else 0.0,
+            "accuracy": clean / len(cases) if cases else 0.0,
+            "stale_revived": sum(1 for case in cases if case["stale_revived"]),
+            "ci": wilson_interval(clean, len(cases)), "cases": list(cases)}
 
 
 def _single_hop(world: Dict[str, Any], k: int) -> Dict[str, Any]:
@@ -391,36 +549,56 @@ def _abstention(world: Dict[str, Any], k: int) -> Dict[str, Any]:
 
 
 def _report(world: Dict[str, Any], single_cases: Sequence[Dict[str, Any]],
-            absent_cases: Sequence[Dict[str, Any]], *, k: int,
-            min_recall: float, min_abstention: float) -> Dict[str, Any]:
+            absent_cases: Sequence[Dict[str, Any]],
+            flip_cases: Sequence[Dict[str, Any]],
+            contradiction_cases: Sequence[Dict[str, Any]], *, k: int,
+            min_recall: float, min_abstention: float,
+            min_supersession: float) -> Dict[str, Any]:
     categories = {"single_hop": _single_hop_summary(single_cases, k),
-                  "abstention": _abstention_summary(absent_cases)}
+                  "abstention": _abstention_summary(absent_cases),
+                  "preference_flip": _supersession_summary(flip_cases, k),
+                  "contradiction": _supersession_summary(contradiction_cases, k)}
     return {
         "suite": "memory", "model": MODEL, "seed": world["seed"],
         "sessions": len(world["sessions"]), "turns": world["turns"],
         "memories": len(world["memories"]), "categories": categories,
-        "thresholds": {"min_recall": min_recall, "min_abstention": min_abstention},
+        "thresholds": {"min_recall": min_recall, "min_abstention": min_abstention,
+                       "min_supersession": min_supersession},
         "passed": (categories["single_hop"]["recall_at_5"] >= min_recall
-                   and categories["abstention"]["accuracy"] >= min_abstention),
+                   and categories["abstention"]["accuracy"] >= min_abstention
+                   and categories["preference_flip"]["accuracy"] >= min_supersession
+                   and categories["contradiction"]["accuracy"] >= min_supersession),
     }
+
+
+def _supersession_pair(world: Dict[str, Any], k: int) -> Tuple[List[Dict[str, Any]],
+                                                               List[Dict[str, Any]]]:
+    return (_supersession_cases(world, k, "preference_flip"),
+            _supersession_cases(world, k, "contradiction"))
 
 
 def evaluate(world: Dict[str, Any], *, k: int = DEFAULT_K,
              min_recall: float = DEFAULT_MIN_RECALL,
-             min_abstention: float = DEFAULT_MIN_ABSTENTION) -> Dict[str, Any]:
+             min_abstention: float = DEFAULT_MIN_ABSTENTION,
+             min_supersession: float = DEFAULT_MIN_SUPERSESSION) -> Dict[str, Any]:
     """Score a built world and return the JSON-shaped report."""
 
+    flip_cases, contradiction_cases = _supersession_pair(
+        build_supersession_world(world["seed"]), k)
     return _report(world, _single_hop_cases(world, k), _abstention_cases(world, k),
-                   k=k, min_recall=min_recall, min_abstention=min_abstention)
+                   flip_cases, contradiction_cases,
+                   k=k, min_recall=min_recall, min_abstention=min_abstention,
+                   min_supersession=min_supersession)
 
 
 def run_memory_suite(seed: int = DEFAULT_SEED, *, k: int = DEFAULT_K,
                      min_recall: Optional[float] = DEFAULT_MIN_RECALL,
                      min_abstention: float = DEFAULT_MIN_ABSTENTION,
+                     min_supersession: float = DEFAULT_MIN_SUPERSESSION,
                      holdout: Optional[float] = None) -> Dict[str, Any]:
     """Build the seeded world and score it; the CLI's one entry point.
 
-    With ``holdout`` (a fraction in ``(0, 1)``) the 58 id-bearing cases are
+    With ``holdout`` (a fraction in ``(0, 1)``) the 66 id-bearing cases are
     partitioned by :func:`lares.holdout.partition` on their ids: only the kept
     cases are scored, and the report gains a ``holdout`` block naming the seed,
     the fraction, the algorithm, the counts and the withheld ids. The seed is
@@ -432,15 +610,21 @@ def run_memory_suite(seed: int = DEFAULT_SEED, *, k: int = DEFAULT_K,
     world = build_world(seed)
     single_cases = _single_hop_cases(world, k)
     absent_cases = _abstention_cases(world, k)
+    flip_cases, contradiction_cases = _supersession_pair(build_supersession_world(seed), k)
     if holdout is None:
-        return _report(world, single_cases, absent_cases, k=k,
-                       min_recall=min_recall, min_abstention=min_abstention)
-    kept, withheld = partition(single_cases + absent_cases, seed, holdout)
+        return _report(world, single_cases, absent_cases, flip_cases, contradiction_cases,
+                       k=k, min_recall=min_recall, min_abstention=min_abstention,
+                       min_supersession=min_supersession)
+    kept, withheld = partition(single_cases + absent_cases + flip_cases
+                               + contradiction_cases, seed, holdout)
     kept_ids = {case["id"] for case in kept}
     report = _report(world,
                      [case for case in single_cases if case["id"] in kept_ids],
                      [case for case in absent_cases if case["id"] in kept_ids],
-                     k=k, min_recall=min_recall, min_abstention=min_abstention)
+                     [case for case in flip_cases if case["id"] in kept_ids],
+                     [case for case in contradiction_cases if case["id"] in kept_ids],
+                     k=k, min_recall=min_recall, min_abstention=min_abstention,
+                     min_supersession=min_supersession)
     report["holdout"] = {
         "seed": seed,
         "fraction": holdout,
@@ -459,7 +643,9 @@ def format_memory(report: Dict[str, Any]) -> str:
     lines = ["Memory suite (%d sessions, %d turns, %d memories, seed %d)"
              % (report["sessions"], report["turns"], report["memories"], report["seed"]),
              "=" * 60]
-    single, absent = report["categories"]["single_hop"], report["categories"]["abstention"]
+    categories = report["categories"]
+    single, absent = categories["single_hop"], categories["abstention"]
+    flip, contradiction = categories["preference_flip"], categories["contradiction"]
     for case in single["cases"]:
         lines.append("%s single_hop rank=%s %s"
                      % ("PASS" if case["passed"] else "FAIL", case["rank"], case["question"]))
@@ -467,9 +653,26 @@ def format_memory(report: Dict[str, Any]) -> str:
         lines.append("%s abstention score=%.3f %s"
                      % ("PASS" if case["passed"] else "FAIL", case["top_score"],
                         case["question"]))
+    for case in flip["cases"] + contradiction["cases"]:
+        lines.append("%s %s rank=%s stale=%s %s"
+                     % ("PASS" if case["passed"] else "FAIL", case["category"],
+                        case["rank"], "revived" if case["stale_revived"] else "none",
+                        case["question"]))
     failed = (len([c for c in single["cases"] if not c["passed"]])
               + len([c for c in absent["cases"] if not c["passed"]]))
     lines.append("recall@5 %.3f (n=%d) / abstention %.3f (n=%d), %d checks, %d failed"
                  % (single["recall_at_5"], single["n"], absent["accuracy"], absent["n"],
                     single["n"] + absent["n"], failed))
+    lines.append("%d%% CI (wilson): recall@5 %s / abstention %s"
+                 % (round(100 * CI_LEVEL), _span(single["ci"]), _span(absent["ci"])))
+    lines.append("flip %.3f (n=%d) / contradiction %.3f (n=%d), %d checks, %d stale revived"
+                 % (flip["accuracy"], flip["n"], contradiction["accuracy"], contradiction["n"],
+                    flip["n"] + contradiction["n"],
+                    flip["stale_revived"] + contradiction["stale_revived"]))
+    lines.append("%d%% CI (wilson): flip %s / contradiction %s"
+                 % (round(100 * CI_LEVEL), _span(flip["ci"]), _span(contradiction["ci"])))
     return "\n".join(lines)
+
+
+def _span(ci: Optional[Dict[str, Any]]) -> str:
+    return "n/a" if ci is None else "[%.3f, %.3f]" % (ci["low"], ci["high"])

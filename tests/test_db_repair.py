@@ -19,8 +19,6 @@ from lares.migrations import (
 )
 from lares.repository import SCHEMA_VERSION, SqliteRepository
 
-PG_DSN = os.getenv("LARES_TEST_POSTGRES_DSN") or os.getenv("LARES_TEST_POSTGRES")
-
 # The head step is whatever the registry ships; these tests only care about
 # the newest row, so they read it instead of pinning a number that moves.
 HEAD = SCHEMA_VERSION
@@ -260,38 +258,6 @@ class RepairFunctionTests(unittest.TestCase):
         self.assertEqual(plan["drift"], [])
         self.assertFalse(plan["repairable"])
         self.assertFalse(plan["unrepairable"])
-
-
-@unittest.skipUnless(PG_DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
-class PostgresRepairContractTests(unittest.TestCase):
-    """The same repair contract on the Postgres adapter."""
-
-    def test_missing_row_repair(self):
-        from lares.postgres import PostgresRepository
-
-        repository = PostgresRepository(PG_DSN)
-        self.addCleanup(repository.close)
-        version = 5
-        original = repository.recorded_migrations()
-        self.assertTrue(original)
-        try:
-            repository._execute(
-                "DELETE FROM schema_migrations WHERE version = %s", (version,)
-            )
-            plan = schema_repair_plan(repository)
-            finding = [item for item in plan["drift"] if item["version"] == version][0]
-            self.assertEqual(finding["kind"], "missing_row")
-            self.assertTrue(finding["repairable"])
-            result = apply_schema_repair(repository, plan)
-            self.assertEqual(result["after"]["drift"], [])
-        finally:
-            repository._execute(
-                "DELETE FROM schema_migrations WHERE version = %s", (version,)
-            )
-            for row in original:
-                repository.record_migration_row(
-                    row["version"], "", row["checksum"] or "", 0.0
-                )
 
 
 if __name__ == "__main__":

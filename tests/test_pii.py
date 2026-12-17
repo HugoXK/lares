@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from lares.cli import main
-from lares.observability import JsonFormatter, log_event
+from lares.observability import JsonFormatter, PlainFormatter, log_event
 from lares.pii import (
     _valid_cn_id,
     detect,
@@ -160,7 +160,79 @@ class LogRedactionTests(unittest.TestCase):
             self.assertNotIn(value, raw)
 
 
+class PlainLogRedactionTests(unittest.TestCase):
+    """F1 (CR at 9701b989): LARES_LOG_JSON=false is a supported surface."""
+
+    def _logger(self, stream):
+        logger = logging.getLogger("lares.test.pii.plain")
+        logger.handlers[:] = []
+        logger.propagate = False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(
+            PlainFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        return logger
+
+    def test_the_plain_formatter_redacts_every_class(self):
+        stream = io.StringIO()
+        logger = self._logger(stream)
+        # One value per line: the classes are independent here, and a phone
+        # printed directly before a spaced card is a separate ordering question
+        # in pii.json that this slice does not change.
+        for value in CANARIES.values():
+            log_event(logger, "value " + value)
+        try:
+            raise RuntimeError("leaked " + CANARIES["iban"])
+        except RuntimeError:
+            logger.exception("failed")
+        raw = stream.getvalue()
+        for value in CANARIES.values():
+            self.assertNotIn(value, raw)
+        for token in (
+            "[redacted:email]",
+            "[redacted:phone]",
+            "[redacted:card]",
+            "[redacted:gov_id]",
+            "[redacted:iban]",
+        ):
+            self.assertIn(token, raw)
+
+
 class TraceRedactionTests(unittest.TestCase):
+    def test_an_identifier_key_still_keeps_the_documented_tail(self):
+        # F2: ``*_id`` keys take the identifier path, which skipped the policy,
+        # so the natural spellings of card/gov/IBAN attributes stored raw while
+        # the docs promised a tail. Opaque handles must still survive.
+        collector = TraceCollector(
+            InMemoryRepository(),
+            turn_id="conv_1:0",
+            trace_id="a" * 32,
+            tenant_id="default",
+            user_id="u1",
+            conversation_id="conv_1",
+        )
+        with collector.span(
+            "chat.turn",
+            {
+                "gov_id": CANARIES["gov_id"],
+                "card_id": CANARIES["card"],
+                "iban_id": CANARIES["iban"],
+                "conversation_id": "conv_423730561100",
+            },
+        ):
+            pass
+        raw = json.dumps(collector.finish())
+        for value in (
+            CANARIES["gov_id"],
+            CANARIES["card"],
+            CANARIES["iban"],
+        ):
+            self.assertNotIn(value, raw)
+        self.assertIn("[redacted:card:1111]", raw)
+        self.assertIn("conv_423730561100", raw)
+
     def test_span_attributes_never_store_the_canaries(self):
         collector = TraceCollector(
             InMemoryRepository(),
@@ -293,3 +365,123 @@ class AuditCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# Thirteen-digit epoch-millisecond values that satisfy Luhn. A detector keyed
+# on Luhn alone reports every one of them as a payment card, so a log line
+# loses its timestamp (review F1 on #562).
+LUHN_VALID_EPOCH_MS = (
+    "1672542000000",
+    "1672552800000",
+    "1686787200000",
+    "1709845200000",
+    "1732082400000",
+    "1738605600000",
+    "1757376000000",
+)
+
+
+class CardFalsePositiveTests(unittest.TestCase):
+    """F1: a digit run is a card only when its issuer prefix says so."""
+
+    def test_an_epoch_millisecond_value_is_not_a_card(self):
+        for value in LUHN_VALID_EPOCH_MS:
+            with self.subTest(value=value):
+                self.assertEqual(classes_of("at=%s" % value), [], value)
+
+    def test_a_real_log_line_keeps_its_timestamp(self):
+        line = "event=proactive_decision at=1732082400000 user=u1 latency_ms=12"
+        self.assertEqual(detect(line), [])
+        self.assertEqual(redact(line, "logs")[0], line)
+
+    def test_a_thirteen_digit_visa_is_still_a_card(self):
+        # The issuer prefix is the discriminator, not the length: 13-digit
+        # Visa numbers are real cards and must keep working.
+        found = detect("card 4111111111119")
+        self.assertEqual([item["pii_class"] for item in found], ["card"])
+        self.assertEqual(found[0]["span"], (5, 18))
+
+    def test_an_issuer_prefixed_non_luhn_run_is_not_a_card(self):
+        self.assertEqual(classes_of("4111 1111 1111 1112"), [])
+
+
+class WrittenFormTests(unittest.TestCase):
+    """F2/F3: the printed forms of the same value are the same class."""
+
+    def test_a_grouped_iban_is_detected_with_its_spaces(self):
+        text = "IBAN: GB82 WEST 1234 5698 7654 32"
+        found = detect(text)
+        self.assertEqual([item["pii_class"] for item in found], ["iban"])
+        start, end = found[0]["span"]
+        self.assertEqual(text[start:end], "GB82 WEST 1234 5698 7654 32")
+        redacted, classes = redact(text, "logs")
+        self.assertNotIn("GB82", redacted)
+        self.assertEqual(classes, ["iban"])
+
+    def test_a_lowercase_iban_is_detected(self):
+        self.assertEqual(
+            classes_of("iban gb82 west 1234 5698 7654 32"), ["iban"]
+        )
+        self.assertEqual(classes_of("iban gb82west12345698765432"), ["iban"])
+
+    def test_a_spaced_cjk_phone_is_a_phone(self):
+        self.assertEqual(classes_of("call 138 0013 8000"), ["phone"])
+
+    def test_a_spaced_ssn_is_a_government_id(self):
+        self.assertEqual(classes_of("ssn 123 45 6789"), ["gov_id"])
+
+    def test_an_obfuscated_span_maps_back_to_the_original_string(self):
+        # NFKC expands the ligature; ``redact`` slices the original string at
+        # this span, so the span has to name the original characters.
+        text = "mail u\ufb01x@example.com"
+        found = detect(text)
+        self.assertEqual([item["pii_class"] for item in found], ["email"])
+        start, end = found[0]["span"]
+        self.assertEqual(text[start:end], "u\ufb01x@example.com")
+
+
+class GroupedIbanTailTests(unittest.TestCase):
+    """N1 (#48): a word printed after a full final group is not the value."""
+
+    def test_a_short_word_after_a_full_group_is_not_swallowed(self):
+        # The grouped pattern allows a 1-3 character tail so that an IBAN whose
+        # length is not a multiple of four (NL, 18 characters) is still caught.
+        # A full final group plus a following word matched that tail instead,
+        # the mod-97 check then failed on the longer span, and the scanner
+        # never retried the shorter one: the IBAN was not detected at all.
+        text = "x BE68 5390 0754 7034 EUR"
+        found = detect(text)
+        self.assertEqual([item["pii_class"] for item in found], ["iban"])
+        start, end = found[0]["span"]
+        self.assertEqual(text[start:end], "BE68 5390 0754 7034")
+
+    def test_the_swallowed_word_survives_a_log_redaction(self):
+        redacted, classes = redact("pay BE68 5390 0754 7034 EUR now", "logs")
+        self.assertEqual(classes, ["iban"])
+        self.assertIn("EUR now", redacted)
+        self.assertNotIn("BE68", redacted)
+
+    def test_a_second_grouped_iban_inside_the_greedy_match_is_scanned(self):
+        # Two adjacent values: the greedy match runs across both, the first
+        # validates, and the scan used to resume at the end of that match, so
+        # the second IBAN was never tried and was exported raw (#48, CR at
+        # 9701b989). Resuming at the end of the accepted value fixes it.
+        text = "BE68 5390 0754 7034 NL91 ABNA 0417 1643 00"
+        found = detect(text)
+        self.assertEqual([item["pii_class"] for item in found], ["iban", "iban"])
+        self.assertEqual(
+            [text[start:end] for start, end in (item["span"] for item in found)],
+            ["BE68 5390 0754 7034", "NL91 ABNA 0417 1643 00"],
+        )
+        redacted, classes = redact(text, "logs")
+        self.assertEqual(classes, ["iban"])
+        self.assertEqual(redacted, "[redacted:iban] [redacted:iban]")
+
+    def test_a_short_final_group_is_still_part_of_the_value(self):
+        # NL 18 characters print as four full groups and a two-character tail;
+        # shrinking a failed candidate must not drop a real tail.
+        text = "iban NL91 ABNA 0417 1643 00"
+        found = detect(text)
+        self.assertEqual([item["pii_class"] for item in found], ["iban"])
+        start, end = found[0]["span"]
+        self.assertEqual(text[start:end], "NL91 ABNA 0417 1643 00")

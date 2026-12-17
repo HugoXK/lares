@@ -58,9 +58,12 @@ def _write_corpus(rows):
 
 
 def _calibrate(path, *extra):
+    # The synthetic rows below are deliberately thin (40 cases, one
+    # dimension): these tests pin the kappa floor, which needs enough answered
+    # rows to bite, not the 300-row corpus floor (#523).
     return subprocess.run(
         [sys.executable, "-m", "lares", "bench", "calibrate",
-         "--fixtures", path, *extra],
+         "--fixtures", path, "--allow-thin", *extra],
         cwd=str(ROOT),
         capture_output=True,
         text=True,

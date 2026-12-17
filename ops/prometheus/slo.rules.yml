@@ -1,0 +1,34 @@
+# P58 (#61): error-budget burn alerts for the standard tier. The thresholds
+# are burn_alerts() in lares/slo.py: 2% of the 30-day budget in 1h (14.4x the
+# budget rate) and 5% in 6h (6x, only while the short window is quiet). The
+# enterprise objective is tighter; a deployment that serves it overrides the
+# fast/slow expressions with its own rule file, so a single checked-in rule
+# never pages the wrong tier.
+groups:
+  - name: lares-slo-burn
+    rules:
+      - alert: LaresSloFastBurn
+        expr: |
+          (sum(rate(lares_request_errors_total{status_class="5xx"}[1h]))
+           / sum(rate(lares_requests_total[1h]))) > 0.0144
+        for: 2m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "the 1h error rate is burning the 30-day budget too fast"
+          runbook_url: "#larasslofastburn"
+      - alert: LaresSloSlowBurn
+        expr: |
+          (sum(rate(lares_request_errors_total{status_class="5xx"}[6h]))
+           / sum(rate(lares_requests_total[6h]))) > 0.0060
+          and
+          (sum(rate(lares_request_errors_total{status_class="5xx"}[1h]))
+           / sum(rate(lares_requests_total[1h]))) <= 0.0144
+        for: 30m
+        labels:
+          severity: warning
+          slo: availability
+        annotations:
+          summary: "a sustained error rate is spending the 30-day budget"
+          runbook_url: "#larassloslowburn"

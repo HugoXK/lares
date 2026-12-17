@@ -131,6 +131,8 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 8787
     database_url: str = "sqlite:///lares.db"
+    #: ``off`` stores message text as written; ``seal`` requires LARES_CIPHER=aead.
+    at_rest_mode: str = "off"
     token: Optional[str] = None
     auth_secret: Optional[str] = None
     log_level: str = "INFO"
@@ -157,11 +159,23 @@ class Config:
     model_api_key: Optional[str] = None
     model_name: str = "deepseek-chat"
     model_timeout: float = 30.0
+    #: Upper bound on one reply. A companion answer is routinely longer than
+    #: the old hard-coded 512 tokens, and a cut reply is indistinguishable from
+    #: a finished one unless the provider's ``finish_reason`` is checked.
+    model_max_tokens: int = 2048
+    #: Optional bounded continuation when a provider stops at the output
+    #: budget. ``0`` keeps the honest failure (the default); each unit is one
+    #: extra provider call, and the whole assembled reply is screened once.
+    model_continuations: int = 0
     model_retries: int = 2
     model_retry_backoff: float = 0.2
     model_fallback_base_url: Optional[str] = None
     model_fallback_api_key: Optional[str] = None
     model_fallback_name: Optional[str] = None
+    #: Production contract: refuse to serve the deterministic demo when no
+    #: provider is configured. Off by default so local play and tests keep
+    #: working; a partial provider config (one of base/key) always fails closed.
+    model_required: bool = False
     stream_include_usage: bool = True
     fixture_dir: str = "tests/fixtures/chat"
     fixture_mode: str = "off"
@@ -193,10 +207,22 @@ class Config:
     #: One token budget for the whole turn (persona/canon, relics, history and
     #: the user turn). ``None`` keeps the legacy ``history_max_chars`` cap.
     context_budget_tokens: Optional[int] = None
+    #: Token budget one turn's world-knowledge section may spend (#30 P27b).
+    #: ``0`` keeps the section off; the default fits a few dozen short facts.
+    world_fact_max_tokens: int = 512
     openai_models: Tuple[Tuple[str, str], ...] = ()
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
     retention_days: float = 90.0
+    #: #55: accepted write-tool calls per turn before the tool answers
+    #: ``capped``. The cap stops an agent loop; ``0`` disables tool writes.
+    tool_writes_per_turn: int = 3
+    #: #628: adult gate for companion features. ``off`` keeps the historical
+    #: behaviour; ``require`` fails closed unless a stored vendor verification
+    #: says the subject is an unexpired adult for the active regional matrix.
+    age_gate_mode: str = "off"
+    age_region: str = "US"
+    age_matrix_path: Optional[str] = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -210,6 +236,11 @@ class Config:
             raise ValueError(
                 "LARES_BUDGET_MODE must be off, observe, or reject"
             )
+        # At-rest sealing is a data-shape change: an unknown value must stop
+        # startup instead of silently leaving rows in plaintext.
+        at_rest_mode = os.getenv("LARES_AT_REST", "off").strip().lower()
+        if at_rest_mode not in ("off", "seal"):
+            raise ValueError("LARES_AT_REST must be off or seal")
         budget_period = os.getenv("LARES_BUDGET_PERIOD", "month").strip().lower()
         if budget_period not in ("day", "month", "total"):
             raise ValueError(
@@ -232,6 +263,10 @@ class Config:
         fixture_mode = os.getenv("LARES_FIXTURE_MODE", "off").strip().lower()
         if fixture_mode not in ("off", "record", "replay"):
             raise ValueError("LARES_FIXTURE_MODE must be off, record, or replay")
+        age_gate_mode = os.getenv("LARES_AGE_GATE", "off").strip().lower()
+        if age_gate_mode not in ("off", "require"):
+            raise ValueError("LARES_AGE_GATE must be off or require")
+        age_region = os.getenv("LARES_AGE_REGION", "US").strip().upper()
         return cls(
             host=os.getenv("LARES_HOST", "127.0.0.1"),
             port=_env_int("LARES_PORT", 8787),
@@ -270,15 +305,21 @@ class Config:
             model_api_key=os.getenv("LARES_MODEL_API_KEY") or None,
             model_name=os.getenv("LARES_MODEL_NAME", "deepseek-chat"),
             model_timeout=_env_float("LARES_MODEL_TIMEOUT", 30.0),
+            model_max_tokens=max(1, _env_int("LARES_MODEL_MAX_TOKENS", 2048)),
+            model_continuations=max(
+                0, min(8, _env_int("LARES_MODEL_CONTINUATIONS", 0))
+            ),
             model_retries=max(0, _env_int("LARES_MODEL_RETRIES", 2)),
             model_retry_backoff=max(0.0, _env_float("LARES_MODEL_RETRY_BACKOFF", 0.2)),
             model_fallback_base_url=os.getenv("LARES_MODEL_FALLBACK_BASE_URL") or None,
             model_fallback_api_key=os.getenv("LARES_MODEL_FALLBACK_API_KEY") or None,
             model_fallback_name=os.getenv("LARES_MODEL_FALLBACK_NAME") or None,
+            model_required=_env_bool("LARES_MODEL_REQUIRED", False),
             stream_include_usage=_env_bool("LARES_STREAM_INCLUDE_USAGE", True),
             fixture_dir=os.getenv("LARES_FIXTURE_DIR") or "tests/fixtures/chat",
             fixture_mode=fixture_mode,
             usage_ledger=_env_bool("LARES_USAGE_LEDGER", False),
+            at_rest_mode=at_rest_mode,
             budget_mode=budget_mode,
             budget_period=budget_period,
             budget_tenant_micros=max(
@@ -309,6 +350,7 @@ class Config:
             otlp_headers=_env_headers("LARES_OTLP_HEADERS"),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
             context_budget_tokens=_env_int("LARES_CONTEXT_BUDGET_TOKENS", 0) or None,
+            world_fact_max_tokens=_env_int("LARES_WORLD_FACT_MAX_TOKENS", 512),
             openai_models=_env_str_map("LARES_OPENAI_MODELS"),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(
@@ -320,6 +362,12 @@ class Config:
             embedding_dim=max(16, _env_int("LARES_EMBEDDING_DIM", 256)),
             embedding_timeout=max(0.1, _env_float("LARES_EMBEDDING_TIMEOUT", 5.0)),
             retention_days=max(0.0, _env_float("LARES_RETENTION_DAYS", 90.0)),
+            tool_writes_per_turn=max(
+                0, _env_int("LARES_TOOL_WRITES_PER_TURN", 3)
+            ),
+            age_gate_mode=age_gate_mode,
+            age_region=age_region,
+            age_matrix_path=os.getenv("LARES_AGE_MATRIX") or None,
         )
 
     @property

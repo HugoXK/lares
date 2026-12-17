@@ -1,12 +1,14 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
+.PHONY: help test test-warnings web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate bench-recall coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
 	@echo ""
 	@echo "  make test      run the unit test suite"
 	@echo "  make test-warnings  run it strictly (tracemalloc + -W error::ResourceWarning)"
+	@echo "  make web-test  run the console fixture under node --test"
 	@echo "  make bench-gate  compare a live bench run against the pinned baseline"
 	@echo "  make bench-calibrate  fail when judge agreement drops below the kappa floor"
+	@echo "  make bench-recall  fail when retrieval recall or cost regresses"
 	@echo "  make demo      run the end-to-end reference demo"
 	@echo "  make ask       retrieve memories for a sample query"
 	@echo "  make bench     run CompanionBench v0 + v1"
@@ -38,6 +40,16 @@ test:
 test-warnings:
 	python3 scripts/check_resource_warnings.py
 
+# The console is plain ES modules with no build step, so the only thing that can
+# run its receipt hydration is Node itself. It is a language runtime, not a
+# project dependency: nothing under lares/ imports it.
+web-test:
+	@command -v node >/dev/null 2>&1 || { \
+		echo "node is required to run the console fixture (tests/test_web_receipts.mjs)" >&2; \
+		exit 1; \
+	}
+	node --test tests/test_web_receipts.mjs
+
 demo:
 	python3 -m lares demo
 
@@ -49,6 +61,9 @@ bench:
 
 bench-adversarial:
 	python3 -m lares bench --suite adversarial
+
+bench-security:
+	python3 -m lares bench security --redteam
 
 bench-multilingual:
 	python3 -m lares bench --suite multilingual
@@ -118,7 +133,21 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
+# Regenerate the reference/home pages, then build the site (#70). `make ci`
+# keeps its current meaning; this is its own target and its own CI job.
+docs:
+	python3 scripts/gen_docs_reference.py --api
+	python3 scripts/gen_docs_reference.py --cli
+	python3 scripts/gen_docs_reference.py --home
+	mkdocs build --strict
+
+docs-check:
+	python3 scripts/gen_docs_reference.py --api --check
+	python3 scripts/gen_docs_reference.py --cli --check
+	python3 scripts/gen_docs_reference.py --home --check
+	python3 scripts/check_docs_links.py
+
+ci: lint sdk-check test test-warnings web-test bench bench-adversarial bench-security bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate bench-recall coverage
 
 # #271: both release artifacts from the tree, with no network and no `build`
 # package — setuptools' PEP 517 hooks are called directly. `DIST_DIR` is
@@ -161,3 +190,9 @@ CALIBRATION_MIN_KAPPA := 0.6
 bench-calibrate:
 	python3 -m lares bench calibrate --fixtures $(CALIBRATION_FIXTURES) \
 		--min-kappa $(CALIBRATION_MIN_KAPPA)
+
+# P14b-3: recall@k, latency, and scan cost against human-labelled neighbours.
+# The fixture is deterministic (hash embedder, fixed instant), so a regression
+# here is a retrieval change, not machine noise.
+bench-recall:
+	python3 -m lares bench recall --baseline benchmarks/recall-baseline.json

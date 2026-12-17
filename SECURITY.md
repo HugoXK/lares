@@ -92,6 +92,10 @@ removed by the maintenance pass; `dsar.erased` is the only permanently retained
 event type (it keeps `user_id` and counts as proof of erasure). DSAR erase
 removes content and relationships, not these accountability records.
 
+- `lar_state` is retained per character: the G3a audit (#611) classifies every
+  persisted key and found no user-id or email shape, but whether the table is
+  in DSAR scope is still open in #120 G3.
+
 ## Known limitations
 
 - The reference server has no TLS; terminate TLS at a gateway.

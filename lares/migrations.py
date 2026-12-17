@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -22,6 +24,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -221,9 +224,32 @@ POSTGRES_V7_TABLE = """
         updated_at DOUBLE PRECISION NOT NULL
     )
     """
-# #234: same forward-only step as the SQLite ladder. v8 (the outbox split) has
-# no Postgres counterpart in this ladder, so the step is recorded at 9 and a
-# fresh database reaches both tables in one open.
+# P01b-3 (#3): the three outbox objects now have their own numbered Postgres
+# step, the counterpart of the SQLite v8 text. A fresh database creates them
+# here; a database built by the old flat baseline already has them, so the
+# statements stay ``IF NOT EXISTS`` and the open adopts the step once its
+# post-check proves both tables exist.
+POSTGRES_V8_OUTBOX = (
+    """
+    CREATE TABLE IF NOT EXISTS outbox (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
+        type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+        occurred_at DOUBLE PRECISION NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
+        causation_id TEXT NOT NULL DEFAULT '', payload JSONB NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, available_at DOUBLE PRECISION NOT NULL,
+        locked_by TEXT, locked_at DOUBLE PRECISION,
+        lease_expires_at DOUBLE PRECISION, published_at DOUBLE PRECISION,
+        last_error TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at)",
+    "CREATE TABLE IF NOT EXISTS outbox_consumers (consumer TEXT NOT NULL, "
+    "event_id TEXT NOT NULL, consumed_at DOUBLE PRECISION NOT NULL, "
+    "PRIMARY KEY (consumer, event_id))",
+)
+
+# #234: same forward-only step as the SQLite ladder. v8 is now on both ladders;
+# v9 keeps its own text because the two adapters hash different dialects.
 POSTGRES_V9_RATE_LIMIT = (
     "CREATE TABLE IF NOT EXISTS rate_limit_buckets ("
     " bucket_key TEXT PRIMARY KEY, tokens DOUBLE PRECISION NOT NULL,"
@@ -649,7 +675,560 @@ POSTGRES_V23_LEASES = (
     " name TEXT PRIMARY KEY, owner TEXT NOT NULL,"
     " expires_at DOUBLE PRECISION NOT NULL)",
 )
+# #67: an operator changes behaviour without a deploy. The registry of known
+# flags lives in code (``lares/flags.py``), so a typo cannot become a flag; this
+# table only holds the overrides. ``enabled`` is INTEGER on both engines rather
+# than BOOLEAN so one row shape reads back the same on SQLite and Postgres.
+MIGRATION_V24_FEATURE_FLAGS = (
+    "CREATE TABLE IF NOT EXISTS feature_flags ("
+    "name TEXT PRIMARY KEY, "
+    "enabled INTEGER NOT NULL, "
+    "updated_at DOUBLE PRECISION NOT NULL, "
+    "updated_by TEXT NOT NULL)",
+)
+POSTGRES_V24_FEATURE_FLAGS = MIGRATION_V24_FEATURE_FLAGS
+# P14b-1 (#623): the vector store is keyed by the tenant and model that
+# produced the vector, so a relic holds one vector per model and the tenant is
+# a column the scan filters in SQL. SQLite cannot alter a primary key, so the
+# step rebuilds the table (replay-safe); an orphan keeps the ``''`` sentinel.
+# The tenant is derived from ``memories.character_id`` here while the runtime
+# path derives it from ``memories.meta.character_id``; ``save_memory`` writes
+# both from the same memory, so they agree for every row this app wrote. A row
+# that hand-sets them differently freezes the column value into the vector's
+# tenant, which is the value the migration can see.
+MIGRATION_V25_EMBEDDING_KEYS = """
+DROP TABLE IF EXISTS memory_embeddings_v25;
+CREATE TABLE memory_embeddings_v25 (
+    tenant_id TEXT NOT NULL DEFAULT '',
+    memory_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    vector TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    embedding_dim INTEGER,
+    index_version TEXT,
+    PRIMARY KEY (tenant_id, memory_id, model)
+);
+INSERT OR REPLACE INTO memory_embeddings_v25
+    (tenant_id, memory_id, model, vector, updated_at,
+     embedding_dim, index_version)
+SELECT CASE WHEN m.id IS NULL THEN ''
+            ELSE COALESCE(c.tenant_id, 'default') END,
+       e.memory_id, e.model, e.vector, e.updated_at,
+       e.embedding_dim, e.index_version
+FROM memory_embeddings e
+LEFT JOIN memories m ON m.id = e.memory_id
+LEFT JOIN characters c ON c.id = m.character_id;
+DROP TABLE memory_embeddings;
+ALTER TABLE memory_embeddings_v25 RENAME TO memory_embeddings;
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant
+    ON memory_embeddings(tenant_id, model);
+"""
+# P27a (#30): a shared world, the facts it holds, and who may know each fact.
+# Visibility is checked in SQL, not by a Python-side filter that a second
+# caller can forget: only ``public`` is free; every other level is absent
+# unless an explicit ``knows = 1`` edge names the reading character.
+# ``valid_from`` and ``valid_to`` are nullable epoch seconds; a fact with no
+# end is still true.
+MIGRATION_V32_WORLD = """
+CREATE TABLE IF NOT EXISTS worlds (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS world_facts (
+    id TEXT PRIMARY KEY,
+    world_id TEXT NOT NULL,
+    fact TEXT NOT NULL,
+    visibility TEXT NOT NULL
+        CHECK (visibility IN ('public', 'faction', 'private', 'secret')),
+    valid_from REAL,
+    valid_to REAL
+);
+CREATE INDEX IF NOT EXISTS idx_world_facts_world ON world_facts(world_id);
+CREATE TABLE IF NOT EXISTS character_knowledge (
+    character_id TEXT NOT NULL,
+    fact_id TEXT NOT NULL,
+    knows INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (character_id, fact_id)
+);
+"""
+# Postgres keeps the same shape with a double-precision timeline so a future
+# ``valid_from`` cannot round down into the present on a float4 column. One
+# statement per element: ``Migration.up`` executes each on its own, and a
+# multi-command string only survives today because psycopg3 falls back to the
+# simple protocol when nothing is bound - the first parameterised change to
+# this step would fail with "cannot insert multiple commands into a prepared
+# statement".
+_V32_WORLD_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS worlds ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS world_facts ("
+    "id TEXT PRIMARY KEY, world_id TEXT NOT NULL, fact TEXT NOT NULL, "
+    "visibility TEXT NOT NULL "
+    "CHECK (visibility IN ('public', 'faction', 'private', 'secret')), "
+    "valid_from DOUBLE PRECISION, valid_to DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_world_facts_world ON world_facts(world_id)",
+    "CREATE TABLE IF NOT EXISTS character_knowledge ("
+    "character_id TEXT NOT NULL, fact_id TEXT NOT NULL, knows INTEGER NOT NULL, "
+    "source TEXT NOT NULL, PRIMARY KEY (character_id, fact_id))",
+)
+POSTGRES_V32_WORLD = _V32_WORLD_STATEMENTS
+# Postgres can move a primary key in place, so it keeps one table: add the
+# column, derive the tenant with the same join the SQLite script uses, then
+# swap the constraint. Every statement is replay-safe.
+POSTGRES_V25_EMBEDDING_KEYS = (
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT ''",
+    "UPDATE memory_embeddings e SET tenant_id = "
+    "CASE WHEN m.id IS NULL THEN '' "
+    "ELSE COALESCE(c.tenant_id, 'default') END "
+    "FROM memories m LEFT JOIN characters c ON c.id = m.character_id "
+    "WHERE m.id = e.memory_id",
+    "ALTER TABLE memory_embeddings "
+    "DROP CONSTRAINT IF EXISTS memory_embeddings_pkey",
+    "ALTER TABLE memory_embeddings "
+    "ADD PRIMARY KEY (tenant_id, memory_id, model)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant "
+    "ON memory_embeddings(tenant_id, model)",
+)
+_V26_DELIVERY_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS proactive_deliveries ("
+    "id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, "
+    "tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+    "character_id TEXT NOT NULL, channel TEXT NOT NULL, "
+    "dedupe_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL, "
+    "attempts INTEGER NOT NULL, last_error TEXT, created_at DOUBLE PRECISION NOT NULL, "
+    "delivered_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_tenant "
+    "ON proactive_deliveries(tenant_id, created_at)",
+)
+MIGRATION_V26_DELIVERIES = ";\n".join(_V26_DELIVERY_STATEMENTS) + ";"
+POSTGRES_V26_DELIVERIES = _V26_DELIVERY_STATEMENTS
 
+# P30a (#33): a scene is a shared transcript; tenant ownership is the
+# conversation's, so the scene row carries no duplicate tenant column.
+# v26 went to proactive_deliveries (#712), so scenes take v27.
+_V27_SCENE_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS scenes ("
+    "id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, world_id TEXT, "
+    "turn_policy TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_scenes_conversation "
+    "ON scenes(conversation_id)",
+)
+MIGRATION_V27_SCENES = ";\n".join(_V27_SCENE_STATEMENTS) + ";"
+POSTGRES_V27_SCENES = _V27_SCENE_STATEMENTS
+
+# v28 (#40): the proactive inbox. One row per delivered decision; ``state`` is
+# the lifecycle ("unread", "read", "dismissed", "snoozed", "started") and the
+# timestamps record the first transition, never a delete. The unique key is
+# (tenant, user, decision) so a redelivery updates the existing item instead of
+# stacking a second one. No message text: title/body arrive with the API slice.
+_V28_INBOX_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS inbox_items ("
+    "id TEXT PRIMARY KEY, "
+    "decision_id TEXT NOT NULL, "
+    "tenant_id TEXT NOT NULL, "
+    "user_id TEXT NOT NULL, "
+    "character_id TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, "
+    "read_at DOUBLE PRECISION, "
+    "dismissed_at DOUBLE PRECISION, "
+    "snoozed_until DOUBLE PRECISION, "
+    "state TEXT NOT NULL, "
+    "UNIQUE (tenant_id, user_id, decision_id))",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_items_user "
+    "ON inbox_items(tenant_id, user_id, created_at)",
+)
+MIGRATION_V28_INBOX = ";\n".join(_V28_INBOX_STATEMENTS) + ";"
+POSTGRES_V28_INBOX = _V28_INBOX_STATEMENTS
+
+# P52 (#55): a tool decision is stored before anybody is asked, so a crash
+# cannot turn "pending" into a silent write.
+MIGRATION_V29_APPROVALS = """
+CREATE TABLE IF NOT EXISTS memory_approvals (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    character_id TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_approvals_pending
+    ON memory_approvals(tenant_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_memory_approvals_user
+    ON memory_approvals(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_approvals_character
+    ON memory_approvals(tenant_id, character_id, created_at);
+"""
+POSTGRES_V29_APPROVALS = (
+    "CREATE TABLE IF NOT EXISTS memory_approvals ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " user_id TEXT, character_id TEXT NOT NULL DEFAULT '',"
+    " tool TEXT NOT NULL, payload_json TEXT NOT NULL,"
+    " status TEXT NOT NULL DEFAULT 'pending',"
+    " created_at DOUBLE PRECISION NOT NULL,"
+    " expires_at DOUBLE PRECISION NOT NULL, resolved_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_approvals_pending "
+    "ON memory_approvals(tenant_id, status, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_approvals_user "
+    "ON memory_approvals(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_approvals_character "
+    "ON memory_approvals(tenant_id, character_id, created_at)",
+)
+
+# #34 / P31a: the proactive decision/outcome ledger; outcomes are one row per
+# decision and propensity is logged so off-policy scoring works from row one.
+MIGRATION_V30_PROACTIVE_LEDGER = """
+CREATE TABLE IF NOT EXISTS proactive_decisions (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    character_id TEXT NOT NULL, context_json TEXT NOT NULL, utility REAL NOT NULL,
+    action TEXT NOT NULL, propensity REAL NOT NULL, model_version TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proactive_decisions_created ON proactive_decisions(created_at);
+CREATE INDEX IF NOT EXISTS idx_proactive_decisions_tenant ON proactive_decisions(tenant_id, created_at);
+CREATE TABLE IF NOT EXISTS proactive_outcomes (
+    decision_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, latency REAL, created_at REAL NOT NULL
+);
+"""
+POSTGRES_V30_PROACTIVE_LEDGER = (
+    "CREATE TABLE IF NOT EXISTS proactive_decisions (id TEXT PRIMARY KEY, "
+    "tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, character_id TEXT NOT NULL, "
+    "context_json TEXT NOT NULL, utility DOUBLE PRECISION NOT NULL, action TEXT NOT NULL, "
+    "propensity DOUBLE PRECISION NOT NULL, model_version TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_proactive_decisions_created ON proactive_decisions(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_proactive_decisions_tenant ON proactive_decisions(tenant_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS proactive_outcomes (decision_id TEXT PRIMARY KEY, "
+    "outcome TEXT NOT NULL, latency DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)",
+)
+
+MIGRATION_V31_PERSONA = """
+CREATE TABLE IF NOT EXISTS persona_versions (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    semver TEXT NOT NULL,
+    spec_hash TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    rules_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    notes TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_persona_versions_spec
+    ON persona_versions(character_id, spec_hash)
+    WHERE notes NOT LIKE 'rollback:%';
+"""
+MIGRATION_V31_CONVERSATION = (
+    "ALTER TABLE conversations ADD COLUMN persona_version_id TEXT",
+)
+POSTGRES_V31_PERSONA = (
+    "CREATE TABLE IF NOT EXISTS persona_versions ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, semver TEXT NOT NULL, "
+    "spec_hash TEXT NOT NULL, spec_json TEXT NOT NULL, rules_hash TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, "
+    "notes TEXT NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_persona_versions_spec "
+    "ON persona_versions(character_id, spec_hash) "
+    "WHERE notes NOT LIKE 'rollback:%'",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS persona_version_id TEXT",
+)
+
+# P26a (#29): the three relationship dimensions are bounded floats with a
+# neutral value at 0.0. The event log is append-only and unique per
+# (character, user, source turn), so a replayed turn cannot double-apply.
+MIGRATION_V33_RELATIONSHIP = """
+CREATE TABLE IF NOT EXISTS relationship_events (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    delta_json TEXT NOT NULL,
+    source_turn INTEGER NOT NULL,
+    conversation_id TEXT,
+    created_at REAL NOT NULL
+);
+DROP INDEX IF EXISTS idx_relationship_events_turn;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relationship_events_turn
+    ON relationship_events(character_id, user_id, conversation_id, source_turn);
+"""
+POSTGRES_V33_RELATIONSHIP = (
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS trust "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS intimacy "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS tension "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS updated_at "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "UPDATE relationships SET updated_at = COALESCE(last_interaction_at, 0.0) "
+    "WHERE updated_at = 0.0",
+    "ALTER TABLE relationship_events ADD COLUMN IF NOT EXISTS conversation_id TEXT",
+    "CREATE TABLE IF NOT EXISTS relationship_events ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+    "type TEXT NOT NULL, delta_json TEXT NOT NULL, "
+    "source_turn INTEGER NOT NULL, conversation_id TEXT, "
+    "created_at DOUBLE PRECISION NOT NULL)",
+    "DROP INDEX IF EXISTS idx_relationship_events_turn",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_relationship_events_turn "
+    "ON relationship_events(character_id, user_id, conversation_id, source_turn)",
+)
+
+
+def _sqlite_up_v33(conn: SqliteMigrationConnection) -> None:
+    columns = _sqlite_columns(conn, "relationships")
+    for column in ("trust", "intimacy", "tension", "updated_at"):
+        if column not in columns:
+            conn.execute(
+                f"ALTER TABLE relationships ADD COLUMN {column} "
+                "REAL NOT NULL DEFAULT 0.0"
+            )
+    # The backfill only touches rows the upgrade has not stamped: a row whose
+    # last_interaction_at is NULL keeps 0.0, and an already-written updated_at
+    # is left alone (#29 review).
+    conn.execute(
+        "UPDATE relationships SET updated_at = COALESCE(last_interaction_at, 0.0) "
+        "WHERE updated_at = 0.0"
+    )
+    # A database created from a baseline that predates #29 already has
+    # ``relationship_events`` without ``conversation_id``; SQLite has no
+    # ``ADD COLUMN IF NOT EXISTS``, so the column is added only when it is
+    # missing. The step then drops the old three-column index and rebuilds the
+    # four-column one, which would otherwise fail on the missing column.
+    events = _sqlite_columns(conn, "relationship_events")
+    if events and "conversation_id" not in events:
+        conn.execute("ALTER TABLE relationship_events ADD COLUMN conversation_id TEXT")
+    conn.executescript(MIGRATION_V33_RELATIONSHIP)
+
+
+# P53a (#56): one replayable record per settled turn. The hashes cover the
+# stored (redacted) text, and the unique key is the turn identity, so a retried
+# finalisation updates the record instead of leaving two answers. JSON payloads
+# are text so a direct adapter read cannot depend on a driver's decoder. SQLite
+# gives ``DOUBLE PRECISION`` REAL affinity, so one statement list serves both
+# dialects; the SQLite script is its joined form.
+_TURN_RECORD_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS turn_records ("
+    " id TEXT PRIMARY KEY,"
+    " tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " user_id TEXT,"
+    " conversation_id TEXT NOT NULL,"
+    " turn INTEGER NOT NULL,"
+    " character_id TEXT NOT NULL,"
+    " persona_version TEXT,"
+    " prompt_text TEXT NOT NULL,"
+    " prompt_hash TEXT NOT NULL,"
+    " retrieval_json TEXT NOT NULL DEFAULT '[]',"
+    " params_json TEXT NOT NULL DEFAULT '{}',"
+    " tool_calls_json TEXT NOT NULL DEFAULT '[]',"
+    " usage_json TEXT NOT NULL DEFAULT '{}',"
+    " output_text TEXT NOT NULL,"
+    " output_hash TEXT NOT NULL,"
+    " redacted INTEGER NOT NULL DEFAULT 0,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_records_turn"
+    " ON turn_records(tenant_id, conversation_id, turn)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_records_tenant_created"
+    " ON turn_records(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_records_user_created"
+    " ON turn_records(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_records_conversation"
+    " ON turn_records(conversation_id, turn)",
+)
+MIGRATION_V34_TURN_RECORDS = ";\n".join(_TURN_RECORD_STATEMENTS)
+POSTGRES_V34_TURN_RECORDS = _TURN_RECORD_STATEMENTS
+
+# #47 (P44): the tamper-evident audit chain. ``seq`` is the adapter's global
+# identity and the hash binds it, so the store allocates it under the same
+# serialised step that reads the tenant tail. The index serves the tail read
+# (``tenant_id`` newest first) and a tenant-scoped range export.
+MIGRATION_V35_AUDIT = ";".join(
+    (
+        "CREATE TABLE IF NOT EXISTS audit_ledger ("
+        "seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " tenant_id TEXT NOT NULL,"
+        " event_type TEXT NOT NULL,"
+        " actor TEXT NOT NULL,"
+        " payload_json TEXT NOT NULL,"
+        " prev_hash TEXT NOT NULL,"
+        " hash TEXT NOT NULL,"
+        " created_at REAL NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS audit_ledger_tenant_seq "
+        "ON audit_ledger (tenant_id, seq)",
+    )
+)
+POSTGRES_V35_AUDIT = (
+    "CREATE TABLE IF NOT EXISTS audit_ledger ("
+    " seq BIGSERIAL PRIMARY KEY,"
+    " tenant_id TEXT NOT NULL,"
+    " event_type TEXT NOT NULL,"
+    " actor TEXT NOT NULL,"
+    " payload_json TEXT NOT NULL,"
+    " prev_hash TEXT NOT NULL,"
+    " hash TEXT NOT NULL,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS audit_ledger_tenant_seq "
+    "ON audit_ledger (tenant_id, seq)",
+)
+
+# v36 (#27): the voice exemplar bank. One row is a sanitised, consented text
+# sample tagged with the scenes it fits; ``style_json`` stores
+# ``compute_style_vector`` as a sorted-key JSON object so selection compares
+# vectors without re-reading text. The row carries no user id (the character is
+# the scope), and ``consent`` is INTEGER on both engines so one row shape reads
+# back the same everywhere. Only ``consent = 1`` is selectable.
+_V36_VOICE_EXEMPLAR_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS voice_exemplars ("
+    "id TEXT PRIMARY KEY, "
+    "character_id TEXT NOT NULL, "
+    "scene_tags TEXT NOT NULL, "
+    "text TEXT NOT NULL, "
+    "source TEXT NOT NULL, "
+    "consent INTEGER NOT NULL, "
+    "style_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_voice_exemplars_character "
+    "ON voice_exemplars(character_id, scene_tags)",
+)
+MIGRATION_V36_VOICE_EXEMPLARS = (
+    ";\n".join(_V36_VOICE_EXEMPLAR_STATEMENTS) + ";"
+)
+POSTGRES_V36_VOICE_EXEMPLARS = _V36_VOICE_EXEMPLAR_STATEMENTS
+# #46 (P43): media is unsafe until a scan approves it. The asset row keeps the
+# bytes and the scan evidence in one place so a review, an erase or a retention
+# sweep is one statement. ``sha256`` is unique per tenant, not globally: a
+# dedupe hit must never hand tenant B the id of tenant A's upload. ``user_id``
+# is the DSAR key; ``tenant_id`` is the access-control key, so neither can be
+# derived from the other. ``content`` is BLOB (SQLite) / BYTEA (Postgres).
+# Main took v26..v36 while this branch waited, so the store lands as v37.
+MIGRATION_V37_MEDIA = """
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    scan_labels TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL DEFAULT '',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    content BLOB NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL,
+    retention_until REAL NOT NULL,
+    UNIQUE (tenant_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state
+    ON media_assets(tenant_id, state);
+CREATE INDEX IF NOT EXISTS idx_media_assets_retention
+    ON media_assets(tenant_id, retention_until);
+"""
+POSTGRES_V37_MEDIA = (
+    "CREATE TABLE IF NOT EXISTS media_assets ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, "
+    "user_id TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime TEXT NOT NULL, "
+    "size BIGINT NOT NULL, state TEXT NOT NULL, "
+    "scan_labels TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '', "
+    "decision_reason TEXT NOT NULL DEFAULT '', content BYTEA NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, decided_at DOUBLE PRECISION, "
+    "retention_until DOUBLE PRECISION NOT NULL, UNIQUE (tenant_id, sha256))",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state "
+    "ON media_assets(tenant_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
+    "ON media_assets(tenant_id, retention_until)",
+)
+# #46 (P43): the review chain. The evidence is append-only: a row is written
+# once with who decided what, on which asset, and when it was opened, and a
+# later save resolves the same row in place (state, decision, note, decided_at)
+# on one column whitelist shared by every adapter. The asset row keeps the
+# current state, and this table keeps the path, so ``lares audit media --asset``
+# can reconstruct it without rewriting who reviewed what. ``decision_id`` is the audit handle; ``tenant_id`` keeps a queue
+# query inside one tenant even when two tenants store the same digest.
+MIGRATION_V38_MEDIA_REVIEWS = """
+CREATE TABLE IF NOT EXISTS media_reviews (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    queue TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_queue
+    ON media_reviews(tenant_id, queue, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_asset
+    ON media_reviews(tenant_id, asset_id, created_at);
+"""
+POSTGRES_V38_MEDIA_REVIEWS = (
+    "CREATE TABLE IF NOT EXISTS media_reviews ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, asset_id TEXT NOT NULL, "
+    "queue TEXT NOT NULL, state TEXT NOT NULL, reviewer TEXT NOT NULL, "
+    "decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', "
+    "decision_id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "decided_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_queue "
+    "ON media_reviews(tenant_id, queue, state, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_asset "
+    "ON media_reviews(tenant_id, asset_id, created_at)",
+)
+
+# P25g (#28): immutable experiment definitions (unique by character and name)
+# plus one exposure per (experiment, conversation), so replay is idempotent.
+MIGRATION_V39_PERSONA_EXPERIMENTS = """
+CREATE TABLE IF NOT EXISTS persona_experiments (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition_hash TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    UNIQUE(character_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_experiments_character
+    ON persona_experiments(character_id, created_at);
+CREATE TABLE IF NOT EXISTS persona_exposures (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    arm TEXT NOT NULL,
+    persona_version_id TEXT NOT NULL,
+    algorithm TEXT NOT NULL,
+    experiment_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(experiment_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation
+    ON persona_exposures(conversation_id, created_at);
+"""
+_V39_PERSONA_EXPERIMENTS_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS persona_experiments ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, name TEXT NOT NULL, "
+    "definition_hash TEXT NOT NULL, definition_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, "
+    "UNIQUE(character_id, name))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS persona_exposures ("
+    "id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, "
+    "conversation_id TEXT NOT NULL, arm TEXT NOT NULL, "
+    "persona_version_id TEXT NOT NULL, algorithm TEXT NOT NULL, "
+    "experiment_hash TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "UNIQUE(experiment_id, conversation_id))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+)
+POSTGRES_V39_PERSONA_EXPERIMENTS = _V39_PERSONA_EXPERIMENTS_STATEMENTS
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -719,6 +1298,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "ON webhook_events(tenant_id, created_at)",
     ),
     7: (POSTGRES_V7_TABLE,),
+    8: POSTGRES_V8_OUTBOX,
     9: POSTGRES_V9_RATE_LIMIT,
     # #235: the idempotency row gains its reservation lifecycle; the backfill
     # turns rows written by the old cache-only writer into completed replays.
@@ -972,6 +1552,285 @@ def _sqlite_columns(conn: SqliteMigrationConnection, table: str) -> set:
     # index 1 is the column name. Index 0 is the cid, which never matches a
     # name and would make every partial-column guard try the ALTER again.
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _canonical_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _canonical_value(value[k]) for k in sorted(value, key=str)}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(item) for item in value]
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("spec contains a non-finite float")
+        return 0.0 if value == 0.0 else (int(value) if value.is_integer() else value)
+    return value
+
+
+def canonical_spec_json(spec: Any) -> str:
+    return json.dumps(
+        _canonical_value(spec), sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def canonical_spec_hash(spec: Any) -> str:
+    return hashlib.sha256(canonical_spec_json(spec).encode("utf-8")).hexdigest()
+
+
+def persona_spec_from_card(card: Any) -> Dict[str, Any]:
+    if not isinstance(card, dict):
+        return {}
+    spec = card.get("spec") if isinstance(card.get("spec"), dict) else card
+    return spec.get("data") if isinstance(spec.get("data"), dict) else spec
+
+
+def _semver_tuple(semver: Any) -> Tuple[int, int, int]:
+    try:
+        parts = tuple(int(part) for part in str(semver).split(".")[:3])
+    except (TypeError, ValueError):
+        return (0, 0, 0)
+    return parts if len(parts) == 3 else (0, 0, 0)
+
+
+def latest_persona_spec(rows: Iterable[Mapping[str, Any]]) -> Any:
+    """The spec of the highest-semver version, or ``None`` when absent."""
+
+    ordered = list(rows)
+    if not ordered:
+        return None
+    row = max(
+        ordered,
+        key=lambda item: (
+            _semver_tuple(item.get("semver")),
+            float(item.get("created_at") or 0.0),
+        ),
+    )
+    return row.get("spec")
+
+
+def _semver_is_mapping(value: Any) -> bool:
+    return isinstance(value, Mapping)
+
+
+def _semver_is_list(value: Any) -> bool:
+    return isinstance(value, (list, tuple))
+
+
+def _semver_container_kind(value: Any) -> str:
+    if _semver_is_mapping(value):
+        return "mapping"
+    if _semver_is_list(value):
+        return "list"
+    return "scalar"
+
+
+def _semver_list_key(value: Any) -> str:
+    try:
+        return canonical_spec_json(value)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _semver_mapping_identity(value: Mapping) -> Optional[str]:
+    if "id" not in value or value["id"] is None:
+        return None
+    return _semver_list_key(value["id"])
+
+
+def _semver_pair_containers(
+    previous: List[Any], current: List[Any], kind: str
+) -> List[Tuple[Any, Any]]:
+    """Pair edited containers only when they share stable identity.
+
+    Mapping entries are paired by the canonical value of their ``id`` key.
+    Entries without an ``id``, or with different ids, are treated as a
+    removal and an addition rather than an in-place edit.
+    """
+
+    if kind != "mapping":
+        left = sorted(previous, key=_semver_list_key)
+        right = sorted(current, key=_semver_list_key)
+        return list(zip(left, right))
+
+    old_by_identity: Dict[str, List[Any]] = {}
+    new_by_identity: Dict[str, List[Any]] = {}
+    for item in previous:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            old_by_identity.setdefault(identity, []).append(item)
+    for item in current:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            new_by_identity.setdefault(identity, []).append(item)
+
+    pairs: List[Tuple[Any, Any]] = []
+    for identity in sorted(set(old_by_identity) & set(new_by_identity)):
+        old_bucket = sorted(old_by_identity[identity], key=_semver_list_key)
+        new_bucket = sorted(new_by_identity[identity], key=_semver_list_key)
+        pairs.extend(zip(old_bucket, new_bucket))
+    return pairs
+
+
+def _semver_mapping_bump(previous: Mapping, current: Mapping) -> str:
+    removed = set(previous) - set(current)
+    if removed:
+        return "major"
+    bump = "minor" if set(current) - set(previous) else "patch"
+    for key in set(previous) & set(current):
+        nested = _semver_value_bump(previous[key], current[key])
+        if nested == "major":
+            return "major"
+        if nested == "minor":
+            bump = "minor"
+    return bump
+
+
+def _semver_value_bump(previous: Any, current: Any) -> str:
+    old_kind = _semver_container_kind(previous)
+    new_kind = _semver_container_kind(current)
+    if old_kind != new_kind:
+        return "major"
+    if old_kind == "mapping":
+        return _semver_mapping_bump(previous, current)
+    if old_kind == "list":
+        return _semver_list_bump(previous, current)
+    return "patch"
+
+
+def _semver_list_bump(previous: Sequence, current: Sequence) -> str:
+    old_items = list(previous)
+    new_items = list(current)
+    old_keys = [_semver_list_key(item) for item in old_items]
+    new_keys = [_semver_list_key(item) for item in new_items]
+
+    # Remove exact multiset matches first so duplicates and reordering are
+    # count-aware; what remains is either added/removed or edited in place.
+    remaining_new = Counter(new_keys)
+    old_left: List[Any] = []
+    for item, key in zip(old_items, old_keys):
+        if remaining_new[key] > 0:
+            remaining_new[key] -= 1
+        else:
+            old_left.append(item)
+    remaining_old = Counter(old_keys)
+    new_left: List[Any] = []
+    for item, key in zip(new_items, new_keys):
+        if remaining_old[key] > 0:
+            remaining_old[key] -= 1
+        else:
+            new_left.append(item)
+
+    if not old_left and not new_left:
+        return "patch"
+
+    bump = "patch"
+    for item in old_left:
+        if _semver_container_kind(item) == "scalar":
+            return "major"
+    for item in new_left:
+        if _semver_container_kind(item) == "scalar":
+            bump = "minor"
+
+    for kind in ("mapping", "list"):
+        old_group = [item for item in old_left
+                     if _semver_container_kind(item) == kind]
+        new_group = [item for item in new_left
+                     if _semver_container_kind(item) == kind]
+        if not old_group and not new_group:
+            continue
+        pairs = _semver_pair_containers(old_group, new_group, kind)
+        if len(old_group) > len(pairs):
+            return "major"
+        if len(new_group) > len(pairs):
+            bump = "minor"
+        for old, new in pairs:
+            nested = _semver_value_bump(old, new)
+            if nested == "major":
+                return "major"
+            if nested == "minor":
+                bump = "minor"
+    return bump
+
+
+def persona_semver_bump(previous: Any, current: Any) -> str:
+    """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
+
+    Removing a key/list entry (including one duplicate occurrence) or changing
+    a container type, at the top level or nested, is incompatible (major);
+    adding a key/list entry is compatible (minor); changing scalar values or
+    order is a patch. Nested mappings and lists, including mappings inside
+    lists, are inspected recursively; list mappings are paired only when they
+    share the same ``id``.
+    """
+
+    return _semver_value_bump(previous, current)
+
+def next_persona_semver(
+    semvers: Iterable[str], previous: Any = None, spec: Any = None
+) -> str:
+    """Next version: initial 1.0.0, otherwise bump from the spec diff."""
+
+    best = (0, 0, 0)
+    for semver in semvers:
+        best = max(best, _semver_tuple(semver))
+    if best == (0, 0, 0):
+        return "1.0.0"
+    bump = persona_semver_bump(previous, spec) if previous is not None else "patch"
+    if bump == "major":
+        return "%d.0.0" % (best[0] + 1)
+    if bump == "minor":
+        return "%d.%d.0" % (best[0], best[1] + 1)
+    return "%d.%d.%d" % (best[0], best[1], best[2] + 1)
+
+
+def persona_version_id(character_id: str, spec_hash: str) -> str:
+    return "pv_" + hashlib.sha256(f"{character_id}:{spec_hash}".encode()).hexdigest()[:16]
+
+
+def _v26_backfill_rows(rows: Iterable[Any], get: Any) -> Iterable[Tuple[Any, ...]]:
+    for row in rows:
+        raw = get(row, "card", 1)
+        try:
+            card = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            card = {}
+        spec = persona_spec_from_card(card)
+        spec_hash = canonical_spec_hash(spec)
+        yield (
+            persona_version_id(get(row, "id", 0), spec_hash),
+            get(row, "id", 0),
+            spec_hash,
+            canonical_spec_json(spec),
+            canonical_spec_hash({"canon": spec.get("canon", []),
+                                 "canon_rules": spec.get("canon_rules", {})}),
+            float(get(row, "created_at", 2) or 0.0),
+        )
+
+
+def _sqlite_up_v31(conn: SqliteMigrationConnection) -> None:
+    conn.executescript(MIGRATION_V31_PERSONA)
+    if "persona_version_id" not in _sqlite_columns(conn, "conversations"):
+        conn.execute(MIGRATION_V31_CONVERSATION[0])
+    rows = conn.execute("SELECT id, card, created_at FROM characters").fetchall()
+    for values in _v26_backfill_rows(rows, lambda row, key, index: row[index]):
+        conn.execute(
+            "INSERT OR IGNORE INTO persona_versions (id, character_id, semver, "
+            "spec_hash, spec_json, rules_hash, created_at, created_by, notes) "
+            "VALUES (?, ?, '1.0.0', ?, ?, ?, ?, 'migration', 'backfilled')",
+            values,
+        )
+
+
+def _backfill_v31_postgres(conn: Any) -> None:
+    conn.execute("SELECT id, card, created_at FROM characters")
+    for values in _v26_backfill_rows(conn.fetchall(), _v19_row):
+        conn.execute(
+            "INSERT INTO persona_versions (id, character_id, semver, spec_hash, "
+            "spec_json, rules_hash, created_at, created_by, notes) "
+            "VALUES (%s, %s, '1.0.0', %s, %s, %s, %s, 'migration', 'backfilled') "
+            "ON CONFLICT DO NOTHING",
+            values,
+        )
 
 
 def _sqlite_up_v2(conn: SqliteMigrationConnection) -> None:
@@ -1426,8 +2285,32 @@ def _queue_tenants_exists(conn: Any) -> None:
         )
 
 
+def _table_exists(conn: Any, name: str) -> bool:
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        return name in {row[0] for row in rows}
+    conn.execute(
+        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+    )
+    return name in {row["tablename"] for row in conn.fetchall()}
+
+
 def _memory_shares_exist(conn: Any) -> None:
     """v20 post-check: the step recorded last really built ``memory_shares``."""
+
+    if not _table_exists(conn, "memory_shares"):
+        raise RuntimeError("v20 did not build memory_shares")
+
+
+def _proactive_deliveries_exist(conn: Any) -> None:
+    """v26 post-check: the step recorded last really built the ledger."""
+
+    if not _table_exists(conn, "proactive_deliveries"):
+        raise RuntimeError("v26 did not build proactive_deliveries")
+
+
+def _scenes_exist(conn: Any) -> None:
+    """v27 post-check: the step recorded last really built ``scenes``."""
 
     if hasattr(conn, "executescript"):
         rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1437,22 +2320,60 @@ def _memory_shares_exist(conn: Any) -> None:
             "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
         )
         names = {row["tablename"] for row in conn.fetchall()}
-    if "memory_shares" not in names:
-        raise RuntimeError("v20 did not build memory_shares")
+    if "scenes" not in names:
+        raise RuntimeError("v27 did not build scenes")
+
+
+def _inbox_items_exist(conn: Any) -> None:
+    """v28 post-check: the step recorded last really built ``inbox_items``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "inbox_items" not in names:
+        raise RuntimeError("v28 did not build inbox_items")
+
+
+def _voice_exemplars_exist(conn: Any) -> None:
+    """v26 post-check: the step recorded last really built ``voice_exemplars``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "voice_exemplars" not in names:
+        raise RuntimeError("v26 did not build voice_exemplars")
+
+
+def _persona_experiments_exist(conn: Any) -> None:
+    """v39 post-check: the experiment catalog and exposure ledger exist."""
+
+    missing = [
+        name
+        for name in ("persona_experiments", "persona_exposures")
+        if not _table_exists(conn, name)
+    ]
+    if missing:
+        raise RuntimeError(f"v39 post-check: missing table(s) {missing}")
 
 
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
-    if hasattr(conn, "executescript"):
-        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        names = {row[0] for row in rows}
-    else:
-        conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
-        )
-        names = {row["tablename"] for row in conn.fetchall()}
-    missing = [name for name in ("outbox", "outbox_consumers") if name not in names]
+    missing = [
+        name
+        for name in ("outbox", "outbox_consumers")
+        if not _table_exists(conn, name)
+    ]
     if missing:
         raise RuntimeError(f"migration 8 post-check: missing table(s) {missing}")
 
@@ -1462,7 +2383,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 39
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1501,6 +2422,7 @@ STEPS: Tuple[Migration, ...] = (
         8,
         "outbox",
         (OUTBOX_SCHEMA,),
+        POSTGRES_MIGRATION_STEPS[8],
         check_fn=_outbox_tables_exist,
     ),
     Migration(
@@ -1601,6 +2523,110 @@ STEPS: Tuple[Migration, ...] = (
         "named leases",
         MIGRATION_V23_LEASES,
         POSTGRES_V23_LEASES,
+    ),
+    Migration(
+        24,
+        "feature flag overrides",
+        MIGRATION_V24_FEATURE_FLAGS,
+        POSTGRES_V24_FEATURE_FLAGS,
+    ),
+    Migration(
+        25,
+        "tenant and model keyed embeddings",
+        (MIGRATION_V25_EMBEDDING_KEYS,),
+        POSTGRES_V25_EMBEDDING_KEYS,
+    ),
+    Migration(
+        26,
+        "proactive delivery ledger",
+        (MIGRATION_V26_DELIVERIES,),
+        POSTGRES_V26_DELIVERIES,
+        check_fn=_proactive_deliveries_exist,
+    ),
+    Migration(
+        27,
+        "multi-character scenes",
+        (MIGRATION_V27_SCENES,),
+        POSTGRES_V27_SCENES,
+        check_fn=_scenes_exist,
+    ),
+    Migration(
+        28,
+        "proactive inbox items",
+        (MIGRATION_V28_INBOX,),
+        POSTGRES_V28_INBOX,
+        check_fn=_inbox_items_exist,
+    ),
+    Migration(
+        29,
+        "memory write approvals",
+        (MIGRATION_V29_APPROVALS,),
+        POSTGRES_V29_APPROVALS,
+    ),
+    Migration(
+        30,
+        "proactive decision and outcome ledger",
+        (MIGRATION_V30_PROACTIVE_LEDGER,),
+        POSTGRES_V30_PROACTIVE_LEDGER,
+    ),
+    Migration(
+        31,
+        "immutable persona versions and conversation pinning",
+        (MIGRATION_V31_PERSONA,) + MIGRATION_V31_CONVERSATION,
+        POSTGRES_V31_PERSONA,
+        sqlite_up=_sqlite_up_v31,
+        postgres_up=_backfill_v31_postgres,
+    ),
+    Migration(
+        32,
+        "world facts and character knowledge",
+        (MIGRATION_V32_WORLD,),
+        POSTGRES_V32_WORLD,
+    ),
+    Migration(
+        33,
+        "relationship state and append-only events",
+        (MIGRATION_V33_RELATIONSHIP,),
+        POSTGRES_V33_RELATIONSHIP,
+        sqlite_up=_sqlite_up_v33,
+    ),
+    Migration(
+        34,
+        "replayable turn records",
+        (MIGRATION_V34_TURN_RECORDS,),
+        POSTGRES_V34_TURN_RECORDS,
+    ),
+    Migration(
+        35,
+        "audit ledger",
+        (MIGRATION_V35_AUDIT,),
+        POSTGRES_V35_AUDIT,
+    ),
+    Migration(
+        36,
+        "voice exemplars",
+        (MIGRATION_V36_VOICE_EXEMPLARS,),
+        POSTGRES_V36_VOICE_EXEMPLARS,
+        check_fn=_voice_exemplars_exist,
+    ),
+    Migration(
+        37,
+        "media quarantine store",
+        (MIGRATION_V37_MEDIA,),
+        POSTGRES_V37_MEDIA,
+    ),
+    Migration(
+        38,
+        "media review chain",
+        (MIGRATION_V38_MEDIA_REVIEWS,),
+        POSTGRES_V38_MEDIA_REVIEWS,
+    ),
+    Migration(
+        39,
+        "persona experiments and exposure ledger",
+        (MIGRATION_V39_PERSONA_EXPERIMENTS,),
+        POSTGRES_V39_PERSONA_EXPERIMENTS,
+        check_fn=_persona_experiments_exist,
     ),
 )
 
@@ -1796,20 +2822,22 @@ def schema_repair_plan(
             )
 
     highest = max(recorded, default=0)
-    for version in range(1, highest + 1):
-        if version in recorded:
-            continue
-        repairable = version <= SCHEMA_VERSION and version in expected_steps
+    # Iterate the adapter's own ladder, not the integer range: Postgres starts at
+    # v2, so a range walk reports a permanent ``missing_row`` finding for v1
+    # that no one can repair and that makes ``apply_schema_repair`` refuse every
+    # run (#8). A step the ladder does not list is not a row this database was
+    # ever supposed to have.
+    for version in sorted(
+        step for step in expected_steps if 1 <= step <= highest and step not in recorded
+    ):
         findings.append(
             {
                 "version": version,
                 "kind": "missing_row",
-                "repairable": repairable,
+                "repairable": True,
                 "detail": (
                     f"version {version} is below the recorded head v{highest} but "
                     "has no schema_migrations row"
-                    if repairable
-                    else f"version {version} has no row and no registry step"
                 ),
                 "location": migration_location(version),
             }

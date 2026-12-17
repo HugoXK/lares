@@ -1,10 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "regions": {
-    "BR": {"min_age": 18, "required_level": "self_declared"},
-    "DE": {"min_age": 18, "required_level": "document"},
-    "GB": {"min_age": 18, "required_level": "self_declared"},
-    "KR": {"min_age": 19, "required_level": "self_declared"},
-    "US": {"min_age": 18, "required_level": "self_declared"}
+    "BR": {"min_age": 18, "required_level": "self_declared", "teen_quiet": [21, 8]},
+    "DE": {"min_age": 18, "required_level": "document", "teen_quiet": [20, 8]},
+    "GB": {"min_age": 18, "required_level": "self_declared", "teen_quiet": [21, 8]},
+    "KR": {"min_age": 19, "required_level": "self_declared", "teen_quiet": [22, 7]},
+    "US": {"min_age": 18, "required_level": "self_declared", "teen_quiet": [21, 8]}
   }
 }

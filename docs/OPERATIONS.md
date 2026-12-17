@@ -21,6 +21,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_REQUIRE_API_KEYS` | unset | `1` refuses every authenticated route while `api_keys` is empty (401); any unrecognised value is treated as `1` so a typo fails closed |
 | `LARES_TENANT_ID` | unset | required tenant binding for `lares mcp serve`; never a tool argument |
 | `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
+| `LARES_SCOPE_WEIGHTS` | unset | JSON object of retrieval scope -> weight, merged over `conversation 1.0, character 1.0, user_profile 0.8, world 0.6`. Every key must be a scope and every weight must satisfy `0 < w <= 1`; anything else raises at startup, so a typo cannot silently rank with the defaults. The ceiling is deliberate: a weight is relative emphasis between scopes, not an absolute score, so raising one scope above 1.0 would mean nothing while making the other three look de-emphasised; lower the scopes you want to demote instead. `App(scope_weights=...)` wins over the variable for that app and is fixed for its lifetime; without it the variable is re-read on each retrieval, so an operator can change the knob without a restart (an invalid value then raises on the read rather than at startup). Ties at equal fused rank, score and creation time fall back to the fixed order conversation > character > user_profile > world, and only then to the memory id. |
+| `LARES_RERANK` | `off` | `off` or `lexical`; reranks only the fused top 20 with a 0.25s budget and falls back to fusion order on any failure |
+| `LARES_MMR_LAMBDA` | unset | `off` or a number in `[0, 1]`; greedy MMR over the fused top 32, where `1` is pure relevance and `0` pure diversity |
 | `LARES_LOG_LEVEL` | `INFO` | log level |
 | `LARES_LOG_JSON` | `true` | JSON logs |
 | `LARES_RATE_LIMIT_PER_MINUTE` | `120` | per-key rate; `0` disables |
@@ -28,6 +31,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAX_BODY_BYTES` | `1000000` | request body limit |
 | `LARES_IDEMPOTENCY_TTL` | `86400` | idempotency key lifetime (seconds) |
 | `LARES_IDEMPOTENCY_LEASE` | `60` | in-flight reservation lease before a retry may take over (seconds) |
+| `LARES_MODE` | `single-writer` | writer mode; `distributed` requires a repository another process can reach |
 | `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
 | `LARES_OIDC_ISSUER` | unset | OIDC issuer; with `_AUDIENCE`, enables JWT auth |
 | `LARES_OIDC_AUDIENCE` | unset | expected `aud` |
@@ -45,6 +49,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_API_KEY` | unset | model API key |
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | model timeout in seconds |
+| `LARES_MODEL_MAX_TOKENS` | `2048` | output budget for one reply; a cut reply fails loudly |
+| `LARES_MODEL_CONTINUATIONS` | `0` | extra provider calls that finish a cut reply (`0..8`); each call costs tokens |
+| `LARES_MODEL_REQUIRED` | `false` | `1` refuses to start without a provider instead of serving the deterministic demo |
 | `LARES_MODEL_RETRIES` | `2` | retries on upstream failure (0 disables) |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
@@ -70,6 +77,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_WORLD_FACT_MAX_TOKENS` | `512` | token budget for a turn's world-knowledge section; `0` keeps the section off |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
@@ -78,11 +86,21 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
+| `LARES_TOOL_WRITES_PER_TURN` | `3` | accepted `POST /v1/tools/memory/write` calls per turn before `capped`; `0` disables tool writes |
+| `LARES_AGE_GATE` | `off` | `require` enforces the adult gate on companion chat/regeneration; `off` (default) does not enforce it |
+| `LARES_AGE_REGION` | `US` | ISO country used to pick the age matrix row; an unknown code composes the strictest row |
+| `LARES_AGE_MATRIX` | bundled | path to a versioned age matrix JSON; an invalid file fails startup |
 | `LARES_MAX_INFLIGHT` | `32` | global cap on turns running at once; the rest get `429 overloaded` |
 | `LARES_TENANT_SHARE` | `0.5` | one tenant's fraction of the cap |
 | `LARES_SHED_LATENCY` | `2.5` | turn latency (seconds) at or above which the gate sheds; `0` disables |
 | `LARES_SHED_COOLDOWN` | `60` | seconds the newest sample must stay below the threshold before the cap is restored; entry needs three consecutive at-or-above samples |
 | `LARES_SHED_FRACTION` | `0.5` | fraction of the cap admitted while shedding |
+
+`LARES_TOOL_WRITES_PER_TURN` is enforced inside one service process: the
+count-and-write lock is a `threading.Lock` on the `App`, and the count is read
+from the conversation's own `tool_call` events, so a restart keeps the budget
+but a second worker does not. With Postgres and several API workers the cap is
+advisory per process — it bounds a looping agent, not a distributed client.
 
 When neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set, authentication is
 disabled. `lares serve` then refuses to bind any non-loopback host: the DSAR
@@ -229,6 +247,56 @@ A single request never holds two connections: inside `transaction()` the thread
 pins one connection and every helper reuses it, so `LARES_PG_POOL_SIZE=1` still
 works (it is what the tests use).
 
+## Kubernetes (Helm)
+
+`deploy/helm/lares` runs the API Deployment, a worker Deployment
+(`lares worker --interval`), and a migration Job. It never renders a Secret:
+you create one and pass its name.
+
+```bash
+kubectl create secret generic lares-secrets \
+  --from-literal=database-url='postgresql://lares:...' \
+  --from-literal=auth-secret="$(openssl rand -hex 32)"
+helm upgrade --install lares deploy/helm/lares \
+  --set existingSecret=lares-secrets \
+  --set image.tag=0.1.0
+kubectl rollout status deployment/lares-api
+```
+
+Values that must be set or reviewed:
+
+| Value | Default | Meaning |
+| --- | --- | --- |
+| `existingSecret` | `lares-secrets` | Secret holding the database URL and auth key; blanking it fails the render |
+| `existingSecretKeys.databaseUrl` | `database-url` | key for `LARES_DATABASE_URL` |
+| `existingSecretKeys.authSecret` | `auth-secret` | key for `LARES_AUTH_SECRET` |
+| `existingSecretKeys.modelApiKey` | empty | set to a key name to inject `LARES_MODEL_API_KEY` |
+| `image.repository` / `image.tag` / `image.digest` | `ghcr.io/hugoxk/lares` / chart appVersion / empty | a digest wins over the tag |
+| `api.replicas` / `worker.replicas` | `2` / `1` | workload sizes |
+| `service.port` / `service.targetPort` | `80` / `8787` | Service port and container port |
+| `probes.*.path` | `/health`, `/ready` | liveness/readiness/startup paths; blanking one fails the render |
+
+The liveness probe is `/health`, readiness and startup are `/ready`; the
+startup `failureThreshold` is 60 so a slow first migration does not restart the
+pod. The PDB keeps `podDisruptionBudget.minAvailable` API pods during a drain.
+The migration Job runs before install/upgrade (`helm.sh/hook`), has
+`backoffLimit: 0` and a stable name (`<release>-migrate`), and is deleted on
+success, so a second run is not blocked by a finished job.
+
+Upgrade with the same Secret and a new tag, then roll back the release if the
+workload does not become ready:
+
+```bash
+helm upgrade lares deploy/helm/lares --reuse-values --set image.tag=0.1.1
+helm rollback lares 1
+```
+
+The chart sets `runAsNonRoot`, a read-only root filesystem, and drops all
+capabilities; a `/tmp` emptyDir is mounted for the interpreter. The CI `helm`
+job pins helm and kubeconform, runs `helm lint --strict`, renders defaults and
+an existing secret, validates the output with `kubeconform -strict`, and runs
+`tests/test_helm_chart.py`.
+
 ## Binding
 
 The bind host resolves as **`--host` > `LARES_HOST` > `127.0.0.1`**. `--host`
@@ -289,6 +357,11 @@ stored only as a scrypt digest; after the deadline auth answers `401 key_expired
 (distinct from `invalid_key` and `key_revoked`). `lares keys rotate --prefix <p>
 --overlap 3600` stores the replacement first, then keeps the predecessor valid
 for one hour (`--overlap 0` revokes immediately).
+
+`world:read` is the scope for `GET /v1/worlds/:worldId/facts` (#30): a key that
+may chat does not inherit the operator's view of a world bible, whose rows
+include `private` and `secret` fact text. A session principal needs the `admin`
+role for the same route, and a world in another tenant answers `404`.
 
 **Who may mint keys: the CLI, and that is admin by construction.** There is no
 separate admin principal in v1 — `lares keys …` runs in the operator's own shell
@@ -397,14 +470,18 @@ unlinked — the manifest is read again and the file measured again — so a blo
 concurrent snapshot re-promoted after the stat pass is kept.
 ## Chaos drills
 
-`lares chaos` injects a seeded model fault and proves the engine's invariants
-hold under it. A fault cannot be installed unless `LARES_CHAOS=1` is set, so a
-drill cannot run against a deployment by accident.
+`lares chaos` injects seeded model and repository faults and proves the engine's
+invariants hold under them. The outbox drill fails the claim or the commit, then
+asserts the event is still pending and the retry delivers it exactly once; a row
+marked published without a handler is a lost event. A fault cannot be installed
+unless `LARES_CHAOS=1` is set, so a drill cannot run against a deployment by
+accident.
 
 ```bash
 LARES_CHAOS=1 lares chaos run --seed 4
 LARES_CHAOS=1 lares chaos run --scenario model_timeout_no_duplicate_turn \
     --seed 13 --json --report chaos.json
+LARES_CHAOS=1 lares chaos run --scenario db_failure_no_lost_event --seed 1
 ```
 
 `--report PATH` also writes the JSON document to `PATH`. An existing file is
@@ -414,8 +491,9 @@ because the drill never creates directories.
 
 A drill exits `0` only when every scenario passed *and* the fault was actually
 exercised: the report carries counters (`model_calls`, `model_errors`,
-`assistant_rows`, ...) and a run that never failed a call is a violation, not a
-pass. With a fixed seed the parameters and counters, and therefore the report
+`assistant_rows`, `db_calls`, `db_errors`, `pending_after_failure`, ...) and a
+run that never failed a call is a violation, not a pass. With a fixed seed the
+parameters and counters, and therefore the report
 fingerprint, are identical between runs; wall-clock durations are the only part
 allowed to move.
 
@@ -464,12 +542,13 @@ step is pending, so a monitoring gate can alert on it. `--apply` is opt-in,
 opens writable without migrating, and never rewrites the schema — only the
 ledger rows.
 
-SQLite is at version 8 (#105 moved the outbox tables into a versioned step).
-Postgres keeps its own forward-only migration list at version 7: its outbox
-tables arrive through idempotent `CREATE TABLE IF NOT EXISTS` DDL replayed on
-connect, not through a versioned step, so `db check` on Postgres reports
-`latest_version` 7 and `pending_steps` 0. Both adapters are forward-only; there
-is no downgrade path.
+SQLite moved the outbox tables into a versioned step in v8 (#105). Postgres
+keeps its own forward-only migration list, and its v8 step now creates the same
+`outbox`, `idx_outbox_pending` and `outbox_consumers` objects with the same
+`CREATE TABLE IF NOT EXISTS` semantics. A database built by the old flat
+baseline already has those tables and no v8 row; the next open records v8 only
+after the step's post-check proves both tables exist. Both adapters are
+forward-only; there is no downgrade path.
 
 ## Doctor
 
@@ -520,6 +599,14 @@ lares schedule --interval 300 --min-idle 86400
 It scans conversations, finds ones idle longer than `--min-idle`, evaluates a
 `check_in` candidate through the normal policy, and records the decision in
 `proactive_events`. Delivery is a separate adapter.
+
+Pass `--timezone America/New_York` (or any IANA name) to evaluate quiet hours in
+the user's local time; it wins over `--tz-offset`. A host without system tzdata
+falls back to the fixed offset and the tick reports
+`timezone_source="offset-fallback"` rather than failing. In timezone mode a tick
+is idempotent per `(conversation, local window)` and jitters within the first
+five minutes of the allowed window, so a restart or a second replica does not
+double-send. An unknown zone exits `2` and names the rejected zone.
 
 ## Worker
 
@@ -599,7 +686,25 @@ docker compose --profile postgres --profile worker up
 
 ## Metrics and logs
 
-- `GET /health` is liveness; `GET /ready` checks the repository.
+- `GET /health` is liveness; `GET /ready` returns `ready`, `degraded`, or
+  `not_ready` with a per-check object: `repository`, `keyring`, `cipher`,
+  `extraction`, `outbox`, and `mode`. A configured-but-missing key directory, a
+  staged shred, dead-lettered outbox rows, outbox lag over
+  `LARES_OUTBOX_LAG_WARN_SECONDS` (default 300), an unwired `LARES_CIPHER`, or
+  `LARES_MODE=distributed` on a process-local repository marks the process
+  `degraded` rather than hiding the gap; on SQLite with a file path or on
+  Postgres the `mode` check is `ok`, because replay frames and idempotency
+  leases live where another process can reach them. Only a failing repository
+  is `not_ready`, and that 503 carries the same `checks` object with
+  `repository.status: not_ready` (the `outbox` row is `not_ready` as well,
+  because it cannot be evaluated without the repository).
+  `LARES_OUTBOX_MAX_ATTEMPTS` is the dispatcher budget `/ready` counts dead
+  letters against: set it to the same value as
+  `lares outbox --max-attempts` (default 5), or a row the worker will never
+  claim again reads as merely pending. A non-numeric
+  `LARES_OUTBOX_LAG_WARN_SECONDS` / `LARES_OUTBOX_MAX_ATTEMPTS` falls back to
+  the default and marks the `outbox` row `degraded`; it never turns `/ready`
+  into a 500.
 - `GET /metrics` returns Prometheus text. It needs no credential (it is answered
   before routing), so the queue aggregates are read through a **one-second
   snapshot** (#380): two scrapes inside that window answer from the same read,
@@ -622,9 +727,41 @@ docker compose --profile postgres --profile worker up
   - `lares_stream_ttft_seconds` — time to first streamed token, labelled by
     engine;
   - `lares_stream_errors_total` — streams that failed before completion;
+  - `lares_stream_finalize_errors_total` — a stream that failed and whose
+    settlement also failed, so the partial turn was not stored;
   - `lares_embedding_failures_total` — embedding provider errors; three
     consecutive failures open a 60s circuit and retrieval falls back to
     keywords.
+- Latency histograms (`#627`): every series below renders `_bucket`, `_sum`,
+  and `_count`, so `histogram_quantile(0.95, ...)` is a real quantile rather
+  than an average of a summary.
+  - `lares_request_latency_seconds{method,route}` — one request, labelled by
+    the bounded route template (`unmatched` for an unknown shape), so a client
+    cannot mint a series with an id;
+  - `lares_retrieval_latency_seconds` — one memory retrieval, including the
+    warm-cache path;
+  - `lares_audit_query_latency_seconds` — one `/v1/admin/audit` page;
+  - `lares_request_errors_total{route,status_class="4xx|5xx"}` — failed
+    requests by route class. The `method` label is also bounded to the known
+    HTTP verbs (`other` otherwise), so neither label is caller-mintable.
+- Stream resume series (`#625`):
+  - `lares_stream_resumes_total` — resume requests answered by the local or
+    shared replay window;
+  - `lares_stream_gaps_total` — resumes answered with `stream_gap` because the
+    frames were evicted or trimmed; the reply itself is still fetchable from
+    the conversation messages route, so this is a UX counter, not data loss.
+- Idempotency series (`#625`):
+  - `lares_idempotency_replays_total` — requests answered from a stored
+    response instead of running again;
+  - `lares_idempotency_conflicts_total` — requests refused with `409` because
+    the key was reused for a different request or its lease is still held;
+    a sustained rise means clients are not reusing one key per operation.
+- Crisis series (`#628`):
+  - `lares_crisis_escalations_total{severity="support|imminent"}` — self-harm
+    turns routed to the fixed crisis reply. A sustained rise is a product and
+    staffing signal, not an error. Page on `handoff_required` via the
+    `crisis.escalated` webhook, not on this counter: the counter has no
+    per-incident identity and is not durable across restarts.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
   - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
     `model`; `model` is bounded to the price book's keys and any unpriced
@@ -677,12 +814,169 @@ docker compose --profile postgres --profile worker up
   - `lares_trace_spans_total` — spans recorded, labelled by the bounded span
     name;
   - `lares_trace_dropped_total` — spans or rows dropped by `span_cap`,
-    `size_cap`, `usage_summary`, or `write_failed`; sustained drops mean the
-    trace is losing evidence.
-- Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
-  `lares_model_fallback_total`, TTFT p95, disk usage, a rising
-  `lares_usage_ledger_failures_total`, and any `lares_budget_rejections_total`
-  that is not explained by a known tenant cap.
+    `size_cap`, `usage_summary`, `write_failed` (the store write raised, which
+    includes a raising erase guard), `conversation_erased` (the conversation
+    was erased during the turn), `user_erased` (a conversation-less trace
+    began under a subject erased before it was written), `export_queue` (the exporter's queue was
+    full), `export_failed` (the export raised), or `finish_failed` (the
+    collector could not finish for a reason other than its store write);
+    sustained drops mean the trace is losing evidence. A broken counter is
+    swallowed and loses no row.
+- The alert rules and dashboard are checked in:
+  - `ops/prometheus/lares.rules.yml` — the SLO alerts;
+  - `ops/grafana/lares-overview.json` — request, error, retrieval, audit,
+    TTFT, queue-age, and cipher panels.
+  `tests/test_observability_assets.py` fails when a panel target or alert
+  expression references a metric the code never emits, when an alert has no
+  severity/`for`, or when an alert has no runbook section below.
+
+## SLO reports (P58, #61)
+
+`lares slo report` evaluates one `/metrics` snapshot against
+`lares/policies/slo.json`; `lares slo check --fail-on-burn` exits 1 when an SLI
+is burning or has no data, so a release job cannot pass on a blank scrape. The
+tier objectives and the PromQL are in `docs/SLO.md`.
+
+`lares probe [--base-url URL] [--json]` runs a scripted readiness, character,
+conversation, chat, memory write/read and proactive decision against the served
+deployment, timing each step. It uses `LARES_PROBE_TOKEN` (or `--token`) from a
+dedicated probe tenant and never prints the token. Every request is bounded by
+`--timeout` (default 5s), so a dead host fails at the first step and names it
+instead of hanging a release job. A 2xx whose body is missing an expected key
+fails the step that read it (`character`, `conversation`, `chat`,
+`memory-write`, `memory-read`) with the exception and the missing key in the
+detail, so a version-skewed deployment reports a name, not a traceback. Any
+userinfo in `--base-url` is stripped before the URL is echoed, in text and in
+`--json`. The probe does not clean up: every run leaves one character, one
+conversation, one memory and one proactive decision in the probe tenant, so
+that tenant is expected to grow.
+
+The burn alerts are `ops/prometheus/slo.rules.yml`: a fast 1h burn at 14.4x the
+standard budget and a slow 6h burn at 6x, the latter reported only while the
+1h rate is below the fast threshold. The enterprise objective overrides the
+expressions with its own rule file.
+
+## Alert runbook
+
+Each alert names the operator action. A missing section fails the
+observability test, so an alert cannot be added without its step.
+
+### LaresHighRequestLatency
+
+Read the `route` label. A single slow route is a code or query problem; every
+route is capacity, a slow model, or a slow database. Compare with
+`lares_retrieval_latency_seconds` before shedding traffic; if the service is
+already shedding (`lares_shed_total`), add capacity or reduce the per-tenant
+rate limit instead of raising the timeout.
+
+### LaresHighErrorRate
+
+Read `status_class`. A 5xx spike points at the service, the model gateway, or
+the store; a 4xx spike points at clients or a bad deploy of the contract. Check
+the `X-Request-Id` in the access log, then the model failure and fallback
+series. This is an error-budget burn: page the on-call.
+
+### LaresRetrievalSlow
+
+Retrieval is over the SLO while requests may still be inside theirs. Check the
+embedding provider and its circuit (`lares_embedding_failures_total`), then
+the memory store. If the provider is open, retrieval falls back to keywords;
+the turn stays correct but slower, so fix the provider rather than the timeout.
+
+### LaresAuditSlow
+
+The audit page is a read on the ledger. Check for a missing index after a
+migration, a long-running transaction holding locks, or an export sharing the
+database. Do not widen the page size to make p95 look better; the admin UI
+already pages.
+
+### LaresQueueBacklog
+
+The oldest pending job is more than five minutes old. Check
+`lares_queue_depth{state="pending"}` by priority and whether the worker is
+alive. Scale workers for a deep, moving queue; for a shallow, stuck one inspect
+the claim path and the model provider instead.
+
+### LaresDeadLetters
+
+Any dead-letter row needs a human. Run `lares jobs dead` to read the failures,
+fix the cause, then `lares jobs replay --dead`. A dead-letter row is not retried
+automatically, so silence here means the queue is lying about progress.
+
+### LaresSloFastBurn
+
+The one-hour error ratio is above 14.4x the standard budget (2% of the 30-day
+budget in one hour). Read `status_class`: a 5xx spike points at the service,
+the model gateway, or the store. Check the deploy and the request ids, then
+shed traffic only if the error is capacity-driven.
+
+### LaresSloSlowBurn
+
+The six-hour error ratio is above 6x the budget (5% in six hours) while the
+one-hour rate is quiet. This is a sustained leak rather than a spike: compare
+the failing route with `lares_request_errors_total{route=...}`, then fix the
+provider or the query before the budget is gone.
+
+### LaresInsecureCipher
+
+`DevCipher` handled traffic. It frames values but does not encrypt them; treat
+the deployment as plaintext until it is fixed. Set `LARES_CIPHER=aead` with the
+`crypto` extra and a provisioned `LARES_KEY_DIR`, then restart. Do not silence
+the alert.
+
+### LaresEmbeddingFailures
+
+The embedding call failed at least once in the window. Check credentials,
+quota, and the upstream status. Three consecutive failures open the circuit and
+retrieval falls back to keywords, so a sustained alert means recall is running
+degraded even though requests succeed.
+
+
+## PII redaction (P45)
+
+`lares.pii` is a stdlib-only, deterministic detector for five classes: `email`,
+`phone` (E.164 and CJK), `card` (Luhn-validated), `gov_id` (US SSN and CN
+resident id with checksum), and `iban`. Input is NFKC-normalised and zero-width
+characters are stripped before matching, so full-width and obfuscated variants
+are caught; every span is mapped back to the original string.
+
+The versioned policy is `lares/policies/pii.json`:
+
+| Surface | Mode | Result |
+|---|---|---|
+| `logs` | drop | `[redacted:email]` |
+| `traces` | tail | `[redacted:card:1111]` (last four characters) |
+| `exports` | keep | original value plus the detected classes for consent handling |
+
+`lares.observability.JsonFormatter` applies the `logs` policy to the message,
+every nested log field, and the formatted exception before the JSON line is
+serialised. Call sites do not change: every existing `log_event(...)` is
+covered. `lares.tracing` applies the `traces` policy to span names and
+attributes, on top of the older secret/e-mail/phone rules, so a span attribute
+keeps at most the last four characters of a card, government id, or IBAN.
+
+`lares audit pii` is a **post-hoc scanner, not a guarantee**. It runs the same
+detectors over data that was already emitted and prints residual counts per
+class; the exit status is `1` when anything remains.
+
+```sh
+# Scan a JSONL access/application log (stdin is the default).
+lares audit pii --surface logs --input /var/log/lares.jsonl --since 2026-12-01
+
+# Scan stored turn traces (span attributes and prompt previews).
+lares audit pii --surface traces --since 2026-12-01 --json
+```
+
+The scanner never prints the matched value or the field that contained it, only
+the class and a count, so an audit run does not become a new place PII is
+printed.
+
+Detection is regular-expression and checksum work only: no model call, no
+network, and no new dependency. It is layered detection, not a guarantee.
+Memory `pii_classes` tagging, proactive exclusion, per-tenant HMAC tokenisation
+with break-glass access, outbound prompt redaction, and DSAR coverage of PII
+classes are the follow-ups on the same card; this slice does not change the
+schema.
 
 ## PII redaction (P45)
 
@@ -743,11 +1037,221 @@ The deterministic gateway is used unless `LARES_MODEL_BASE_URL` and
 `LARES_MODEL_API_KEY` are set. The gateway speaks the OpenAI chat-completions
 shape, so DeepSeek, vLLM, Ollama, MiniMax-compatible endpoints, and others work.
 
+### Output budget and truncation
+
+`LARES_MODEL_MAX_TOKENS` (default `2048`) is the output budget for one reply.
+The old hard-coded 512-token cap cut long answers without a signal; the budget
+is now configurable and passed to both the primary and fallback providers.
+
+Every call is checked for a terminal `finish_reason`. A provider that stops
+with `finish_reason: "length"` is reported as `model_truncated` (HTTP 502 on the
+blocking route, `event: error` on the native stream) and is never stored as a
+finished turn. A stream that ends without `[DONE]` or a terminal
+`finish_reason` is `stream_incomplete`; a provider-side `content_filter` is
+`model_filtered`. The partial text is still streamed and billed, so a client
+can show it and offer a retry instead of pretending the answer is complete.
+
+Raise the budget for a persona that legitimately writes long answers. Do not
+suppress the code: a truncated turn is a content defect, not a transport
+hiccup, and retrying it with the same budget produces the same cut.
+
+### Finishing a cut reply: `LARES_MODEL_CONTINUATIONS`
+
+`LARES_MODEL_CONTINUATIONS` (default `0`, maximum `8`) opts into bounded
+continuation. When a provider stops with `finish_reason: "length"`, the
+gateway sends one more request with the partial reply in history and a narrow
+“continue from exactly here” instruction, and appends the new segment. The
+assembled text is returned to the service as one reply, so screening,
+attribution, persistence, and the usage ledger are unchanged. Each unit is one
+extra provider call and the total output can reach `(n + 1) ×
+LARES_MODEL_MAX_TOKENS`; the default is off so a deployment pays only when it
+asks for this.
+
+If the continuation is still cut, the turn fails as `model_truncated` with the
+whole partial answer attached and is stored as `partial` (P07d-2). An empty
+segment is never continued: a provider that ignores the instruction would
+otherwise spend the budget in a loop.
+
+The replay record describes the turn, not the helper call: `prompt_text` keeps
+the prompt the user's turn assembled and `output_text` is the assembled reply,
+so `replay run` reconstructs the question that produced the answer rather than
+the “continue” instruction. Token usage is summed across every call that
+answered, and `model` is the id of the call that answered last.
+
+Under `LARES_CONTEXT_BUDGET_TOKENS`, the partial reply is the newest history
+turn and the allocator never spends it: the re-ask always carries the text it is
+finishing, even when that turn alone exceeds the budget (`context_over_budget`
+records the overflow the way it does for the persona). Dropping it would send
+“continue from where you stopped” with nothing to continue, and the model would
+start over — `partial` followed by a whole second answer, worse than the
+truncation this feature replaces.
+
+Retry skips a cut (`ModelTruncated.retryable = False`), because the same
+provider with the same budget cuts in the same place. A configured fallback is
+still tried: a different provider may not cut at all, so the turn answers from
+the secondary with the original prompt and the primary's partial segments are
+dropped. The `model_truncated` error is only reported when no provider answers.
+
+### Preflight: `lares model check`
+
+`lares doctor` reports whether a provider is configured, not whether it answers.
+`lares model check` sends one 32-token completion and reports the result, so a
+wrong key, an unknown model id, a blocked egress path, or an exhausted quota is
+found before a user does:
+
+```bash
+lares model check          # ok  model  deepseek-chat -> deepseek-chat  312ms
+lares model check --json   # the same facts, machine-readable
+```
+
+Exit codes: `0` the provider answered, `1` it answered with an error, `2` no
+provider is configured. The result names the likely cause without printing the
+key: a `401`/`403` points at `LARES_MODEL_API_KEY`, a `404` at
+`LARES_MODEL_NAME`, a `402` at quota, and a connection failure at
+`LARES_MODEL_BASE_URL` and outbound connectivity. The same hints are attached
+to upstream errors, so the runbook and the message agree.
+
+### Production: refuse the demo
+
+The deterministic gateway is a local plaything, not a companion: it answers
+from a template with no provider. Set `LARES_MODEL_REQUIRED=1` in a production
+environment so `lares serve` exits `2` with a sentence instead of serving the
+demo when `LARES_MODEL_BASE_URL`/`LARES_MODEL_API_KEY` are missing. Fixture
+replay (`LARES_FIXTURE_MODE=replay`) counts as a provider for this check, so an
+offline drill still starts. `/ready` reports the same condition as
+`checks.model: not_ready` when an app is constructed directly with the demo
+gateway, so a health probe cannot call a demo healthy.
+
+A *partial* provider configuration always fails, required or not: setting only
+one of `LARES_MODEL_BASE_URL`/`LARES_MODEL_API_KEY`, or only one of the
+`LARES_MODEL_FALLBACK_*` pair, is treated as a typo rather than a request for
+the deterministic path.
+
+### Stream liveness
+
+A provider can think for longer than a proxy's idle timeout. While the native
+stream waits for a frame, the server writes an SSE comment
+(`: keepalive`) every 15 seconds. Comments carry no event or data, so the
+console and every SSE client ignore them, but the socket is never silent long
+enough for an intermediary to close it as dead. The comment is not replayed on
+reconnect and is not a substitute for the `done` frame: a client still needs
+`done` or `error` to know the turn ended.
+
 Semantic retrieval is independent: without `LARES_EMBEDDING_*` the deterministic
 hash embedder keeps vectors offline; with them the service calls
 `POST {base}/embeddings`. Provider failures never break chat or retrieval —
 scores fall back to keyword relevance. The maintenance pass backfills vectors
 for relics written before the provider was configured.
+
+### Embedding model lifecycle
+
+Vectors are stored per `(tenant_id, memory_id, model)`, so a model change
+occupies a new row instead of overwriting the old one. Reads — retrieval,
+topic matching, and fork copy — pass the active provider's name and only
+compare against that model's rows; a vector from an old model is never used as
+if it belonged to the new one. The maintenance backfill uses the same rule, so
+a swap is repaired on the next pass even without an explicit rebuild.
+
+`lares db reindex` builds the new model's vectors in bounded batches:
+
+```bash
+lares db reindex --dry-run          # model, current, and would-reindex counts
+lares db reindex --batch 64         # one embedding call and commit per batch
+lares db reindex --tenant t1        # one tenant only
+```
+
+Reindex is additive and idempotent: it embeds only relics with no row for the
+active model, keeps the previous model's rows for rollback, and can be re-run
+after an interruption. `--dry-run` writes nothing and exits 0. A provider
+error or a response with the wrong number of vectors fails the command; the
+relics already embedded stay, so the next run resumes where this one stopped.
+
+The SQLite and in-memory stores scan exactly. Postgres probes for the
+`vector` extension once at startup and orders by `<=>` when it is present;
+without it the adapter keeps the JSON exact scan and never raises.
+
+Index lifecycle (pgvector only). The stored vector stays JSON text, so the
+index is a partial expression index per embedding dimension:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memory_embeddings_hnsw_1536
+ON memory_embeddings USING hnsw (("vector"::vector(1536)) vector_cosine_ops)
+WITH (m = 16, ef_construction = 64) WHERE embedding_dim = 1536;
+```
+
+`lares db reindex --index` creates it after the rebuild; the read casts to the
+same `vector(<dim>)`, so the planner can use the index for that dimension and
+model. Knobs:
+
+```bash
+lares db reindex --index                      # HNSW, configured dimension
+lares db reindex --index --index-kind ivfflat --index-lists 200
+```
+
+Index creation runs outside the adapter lock, and `CONCURRENTLY` keeps reads
+available while Postgres builds. A failed or interrupted build leaves an
+invalid index; the next `--index` run drops and rebuilds it. A plain Postgres
+server (no `vector` extension), SQLite, and the in-memory store report
+`mode: json` with `created: false` — they never pretend an ANN index exists.
+
+Rollback is the index alone: `DROP INDEX CONCURRENTLY
+idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`) and stop passing `--index`.
+Vectors, reads, and the other model's rows are untouched.
+
+### Retrieval recall gate (P14b-3)
+
+A fast vector store can still be wrong. `make bench-recall` (not wired into a
+workflow yet, so run it by hand or through `make ci`) scores the retrieval path
+against `tests/fixtures/recall_labels.json`,
+a small household world whose neighbours were labelled by a person, not by the
+retriever:
+
+```bash
+make bench-recall
+lares bench recall --baseline benchmarks/recall-baseline.json --json
+```
+
+It reports `recall@k`, p50/p95 latency for one query, and the work done
+(`candidates_scored_total`, `embedding_calls_total`), then compares them with
+`benchmarks/recall-baseline.json`. The gate fails when recall drops by more than
+`0.02`, when p95 exceeds `250ms`, or when a query scans more candidates than the
+baseline; the ceilings live in the fixture. The fixture runs the deterministic
+hash embedder at one frozen instant, so a rerun is byte-identical on any
+machine: a failure is a retrieval change, not machine noise.
+
+A label edit changes the fixture digest, and an old baseline is refused instead
+of being compared against a different question. Regenerate deliberately with
+`lares bench recall --write-baseline benchmarks/recall-baseline.json`, and commit
+the fixture, baseline, and code change together so the reviewer can see what
+moved.
+
+`lares embeddings verify` proves what the index gave up. It samples stored
+vectors evenly and deterministically, asks the adapter for top-k and compares
+it with the exact scan (cosine over every row of that tenant and model), and
+reports `recall@k`, top-1 agreement and p50/p95 query latency:
+
+```bash
+lares embeddings verify                       # every tenant, sample 100, k 10
+lares embeddings verify --tenant t1 --sample 500 --k 20
+lares embeddings verify --json                # machine-readable report
+lares embeddings verify --min-recall 0.98     # exit 1 below the gate
+```
+
+On SQLite and the in-memory store both paths are the same scan by
+construction, and the report still runs and returns `recall: 1.0`, so parity is
+measured rather than assumed. Both halves read the same universe: a superseded
+or tombstoned relic keeps its vector until the store prunes it, so it is
+counted on both sides and `rows` includes it — a soft delete does not move
+this number, a prune does. A sampled vector is never its own neighbour: the
+report asks for `k + 1` rows and drops the query row, so `top1` is `1.0` only
+when the scan agrees about a different row. A tenant with no vectors is
+reported as `no_data` and does not fail the gate; run `lares db reindex` first.
+A tenant whose only vector is the sampled row itself is `no_data` for the same
+reason: there is no neighbour to recall, and reporting `1.0` would hide a
+store that can only ever return itself. A reported recall below `--min-recall`
+exits `1` and names the tenant, so this is usable as a pre-cutover or scheduled
+check. The command never writes.
+
 
 The chat path is synchronous in the reference. Production should stream tokens
 from the provider and keep memory extraction asynchronous.
@@ -779,6 +1283,16 @@ different Context`. That is a `contextvars` limitation of the suspend/resume
 machinery, not usage accounting: the attempt is still recorded, as an
 `estimated` row with `status = error`, so its spend shows up as an estimate
 rather than being silently dropped or billed to another call.
+
+SSE resume (`Last-Event-ID`) works across replicas. The writer keeps a local
+window and also writes every frame to `stream_frames`; a replica that never saw
+the turn reads it from there and returns the same frames or the same
+`stream_gap`. The shared copy applies the same TTL and per-turn cap, pruning on
+write, so a gap is a gap on every replica rather than one process disagreeing
+with another. A journal write never fails a live stream: the local window still
+serves the frame, and the next cross-replica resume reports the truth (404 for
+an unknown turn, `stream_gap` for an evicted one). Erasing a subject removes
+their frames in the same operation because a frame carries the reply text.
 
 Ledger writes are best-effort: a database error increments
 `lares_usage_ledger_failures_total` and never fails the user's turn. Reports
@@ -1077,11 +1591,84 @@ Reads are tenant-scoped and return `404` for another tenant's turn. Retention
 uses the existing `LARES_RETENTION_DAYS` maintenance pass (`traces_pruned` in
 the maintenance report). Tracing adds `lares_trace_spans_total` (labelled by
 span name), `lares_trace_dropped_total` (labelled by `span_cap`, `size_cap`,
-`usage_summary`, `write_failed`, or `export_queue`), and
-`lares_trace_export_failures_total` (labelled by `reason`); alert on
-sustained drops or export failures. DSAR erase removes the subject's traces,
+`usage_summary`, `write_failed`, `conversation_erased`, `user_erased`,
+`finish_failed`,
+`export_queue`, or `export_failed`), and `lares_trace_export_failures_total`
+(labelled by `reason`); alert on sustained drops or export failures. DSAR erase
+removes the subject's traces,
 and DSAR export includes a `traces` section with the same ownership rule as
 usage rows.
+
+A trace with no `conversation_id` — an MCP tool call — is attributable through
+its `user_id` instead. It is stored only while no `dsar.erased` marker for that
+user exists at or after the trace began; an erase that lands after the tool
+call started therefore refuses the row, and neither the trace list nor the
+export returns it. The predicate is evaluated by the INSERT that stores the
+row, not by a read taken before it, so an erase that commits between the check
+and the write is still observed; on Postgres the sink and the erase also hold
+the same transaction-scoped advisory lock on the subject id. The rule is
+enforced in the shared store sink, so every conversation-less caller is
+covered, not just the MCP route.
+
+`turn_records` (schema v34) is the replay store behind #56: one row per settled
+turn holding the exact prompt and output, hashes over the stored (possibly
+redacted) text, and the retrieval, parameter, tool-call and usage snapshots.
+Finalisation writes it from the prompt the leaf gateway actually assembled, so
+history and budget-dropped sections are captured as sent; tracing being off
+does not disable it. The prompt is stored as a compact JSON message list, the
+per-turn system canary is replaced with `[canary]` and the row is marked
+`redacted`, and `usage` sums every successful leaf call with the model that
+answered last. Safety replies call no model and write no row. A write failure
+is counted as `lares_turn_record_dropped_total{reason="write_failed"}` and never
+fails the reply. Pruning shares the same `LARES_RETENTION_DAYS` pass
+(`records_pruned` in the maintenance report). DSAR erase removes the subject's
+rows; export omits them on purpose, because they derive from the exported
+messages and a prompt can quote a shared relic the subject does not own.
+
+`lares replay show <conversation_id> <turn> [--tenant <id>] [--json]` renders
+one row — prompt messages, output, params, usage and retrieved relic ids — and
+recomputes both SHA-256 hashes over the stored text. A mismatch prints
+`MISMATCH` and exits `2`; the command never writes. `lares replay diff <a> <b>`
+compares two `CONVERSATION_ID:TURN` refs per section (persona, prompt,
+retrieval, params, usage, output); a difference exits `1`, a missing or
+tampered record exits `2`.
+
+`lares replay run <conversation_id> <turn> [--commit] [--tenant <id>] [--json]`
+reconstructs the turn from the live conversation, character card and recalled
+relic ids, verifies the reconstructed prompt hash, then runs the deterministic
+gateway. It is read-only by default (messages, relics, events and jobs are
+untouched); `--commit` appends one `replay.committed` event with the turn id
+and both hashes, never text. `--model real` additionally requires `--commit`
+and a configured provider (or fixture replay); it reports the served model and
+captured usage, and any output difference stays visible as a diff.
+
+`lares replay bundle <conversation_id> <turn> --out <dir>` writes a signed,
+redacted copy: an allowlisted `turn.json` (no user id, tenant or tool
+arguments), a manifest with the payload SHA-256 and counts, and a detached
+HMAC-SHA256 using `LARES_BUNDLE_SIGNING_KEY`. Long text is marked `truncated`;
+`lares replay verify <dir>` exits `2` on any signature, hash, count or
+field-allowlist drift.
+
+`lares audit replay [--tenant <id>] [--conversation <id>] [--limit N]
+[--verify]` summarises retained turn records: hash integrity, canary
+redaction, prompt and relic counts and serving models. `--verify` rebuilds each
+prompt from the live conversation, character card and relics, separating
+reproducible, drifted and unavailable rows. A failing integrity check exits
+`2`; `--verify` drift exits `1`.
+
+The read is one page, so the report has to say when it is not the whole table:
+with more rows than `--limit` it prints `truncated at N (more exist)`, reports
+`status partial` and exits `3`. `--limit` defaults to `1000` and is capped at
+`10000`, because `--verify` reconstructs one prompt per row. `--tenant` defaults
+to all tenants, unlike the sibling `audit` subcommands.
+
+`--verify` buys reproducibility by rebuilding each prompt under the budget and
+history cap the turn was assembled with, read from the record's own `params`.
+Today's `LARES_CONTEXT_BUDGET_TOKENS` is never substituted -- a routine budget
+change would otherwise surface as replay drift that no data change explains. A
+record written before those knobs were stored is reported as `unavailable` with
+the reason `assembly_not_recorded`, because nothing in it says how its prompt
+was built. `lares replay run` applies the same rule to a single turn.
 
 ## Retrieval inspection (P16)
 
@@ -1155,6 +1742,37 @@ lares audit turn conv_abc:3
 lares audit turn conv_abc:3 --tenant acme --json
 ```
 
+### Persona
+
+`lares audit persona --turn <id> [--tenant T] [--json]` explains the canon
+gate for one turn from its stored trace: the rules evaluated, the rules hash,
+each candidate's outcome, violations and severities, regeneration attempts,
+and whether a greeting fallback was used. Only rule ids, hashes and counts are
+printed; reply text never appears. Traces predating `canon.evaluate` spans are
+marked `[legacy trace: violated rules only]` rather than claiming full rule
+coverage. `--tenant` defaults to `LARES_TENANT_ID` then `default`; a missing
+turn and another tenant's turn both exit `2` with the same message.
+
+```bash
+lares audit persona --turn conv_abc:3
+lares audit persona --turn conv_abc:3 --tenant acme --json
+```
+
+### Cache
+
+`lares audit cache [--tenant T] [--json]` prints the embedding and retrieval
+counter table: hits, misses, evictions, current size and the configured TTL,
+followed by the tenant's retrieval epoch (`index_version`). It is read-only and
+text-free — no cached value, key digest or memory body is printed. Counters are
+process-local to the `Cache` the command builds from `LARES_CACHE_*`, so a
+fresh CLI process honestly reports zeros; use the Prometheus counters for a
+running server's live numbers. An empty cache is exit `0`.
+
+```bash
+lares audit cache
+lares audit cache --tenant acme --json
+```
+
 ### Decisions
 
 `decision.recorded` events are the audit trail the application logs are not: one
@@ -1189,6 +1807,47 @@ rows (5000) and the footer reports how many were scanned, so a capped scan is
 visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
+
+### Persona version operations
+
+`lares persona diff --from <version> --to <version> [--json]` prints the
+field-level changes between two immutable `persona_versions` rows.
+`lares persona rollback --character <id> --to <version> [--actor ACTOR]
+[--notes TEXT] [--tenant TENANT] [--json]` copies the target spec into a new
+append-only row (`notes=rollback:<source>`) and records a `persona_rollback`
+decision retrievable with `lares audit decisions --action persona_rollback`.
+`--tenant` (or `LARES_TENANT_ID`) pins the character lookup to that tenant and
+refuses a character outside it with `character_not_found`; without either the
+character's own tenant is used and recorded on the decision. Rollback never
+rewrites history; ongoing conversations keep their pins until explicitly
+upgraded.
+
+### World knowledge inspection
+
+`lares world show --world <id> [--character <id>] [--as-of EPOCH] [--tenant
+TENANT] [--json]` prints one world and its facts in timeline order, with each
+fact's `visibility` and `valid_from`/`valid_to`. With `--character` it also
+resolves that character's knowledge at `--as-of` (default: now) through the
+same `can_know` rule the prompt guard uses, and prints the `character_knowledge`
+edge — `knows` or `revoked`, with its `source` — beside the verdict. A world in
+another tenant is reported as `world_not_found` and an unknown character as
+`character_not_found` (exit `2`), so an id can neither probe across tenants nor
+read as "knows nothing".
+
+The output carries the fact text itself, including `private` and `secret` rows:
+it is an operator read of the local store, so do not pipe it into shared logs or
+tickets.
+
+### Voice profile and exemplars
+
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven-feature vector over consented exemplars (card voice fields
+when empty) and, with `--reply`, the `score_style` similarity and top
+mismatches. `lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
+exit `2` `character_not_found` otherwise, escape control characters, and read
+only.
 
 ## Evidence bundles
 
@@ -1354,16 +2013,96 @@ copies it contains. If the commit cannot be resolved, or the gate is absent
 there, the run fails closed with `FAIL R0 input:` and the check stays red; it
 never falls back to the merge ref.
 
-The **workflow file itself is not closed by this change**, and the difference
-matters: the platform supplies the workflow from the pull request's merge ref,
-so a PR that keeps the `merge-gate` job and the file name and replaces the step
-body with `run: exit 0` still reports the required context green, and the base
-checkout never runs to disagree. This PR's own first run is exactly that case:
-the base tree carries no `id: base` step, yet the run executed one. Deleting the
-job leaves the required check unreported (blocked, never green) rather than
-green. Closing the step-body variant needs a workflow the pull request cannot
-author (`pull_request_target`), tracked separately; until then a workflow body
-arriving in a PR is review-visible code, not a gate.
+The **workflow body itself is closed by a fence, not by the base checkout**:
+`.github/workflows/merge-gate-fence.yml` runs the same comparison from
+`pull_request_target`, where the platform supplies the workflow body from the
+**base** branch, so a pull request cannot edit the check that inspects it. That
+matters because the platform hands the `pull_request` job the pull request's own
+copy: a PR that keeps the `merge-gate` job and the file name and replaces the
+steps with `run: exit 0` still reports the required context green, and the base
+checkout never runs to disagree (#550, PoC #548). The fence compares the whole
+set of `.github/workflows/*.yml` bodies at the head with the set at the base -
+the directory, not one enumerated path, because the fence is itself a workflow
+and comparing a single file let a T2 head edit the fence out of existence while
+that file stayed byte-identical (#561) - and when they differ, when a workflow
+is added or removed, or when the fence cannot read the set at all, it writes a
+**failing** `merge-gate`
+status at the head: the rollup then carries a red row on the required context and
+`gh pr checks` reports it, so the merge path refuses instead of certifying a gate
+that never executed. A head that does not touch the gate gets one `FENCE OK`
+line and no status at all, which is exactly how the gate behaved before.
+`R0 workflow` applies the same rule inside the gate, so an evaluation that does
+run cannot pass such a head either, and a `Security:` clearance does not
+authorise a workflow rewrite: a clearance is a comment any account with write
+access can post, including the pull request's own author. Every path under
+`.github/workflows/` is trust root for `R2` as well, so a workflow that does not
+exist yet cannot be added in a lane PR either. Changing any workflow body is
+therefore an Owner-side act, never something a PR certifies about itself; that
+includes ordinary CI edits, which is the price of closing the class rather than
+one path.
+
+There is no direct-commit route to `main` for the Owner to take. At the commit
+this was measured, `GET /branches/main/protection` reported
+`enforce_admins: {enabled: true}`, `required_approving_review_count: 1`,
+`allow_force_pushes: false`, and `allow_deletions: false`, and ruleset
+`28843015` reported `bypass_actors: []`, `non_fast_forward`, `deletion`, and
+`required_status_checks: [chief-merge-authorization]` on `refs/heads/main`.
+Every account, the Owner included, is refused a push, a force-push, and a
+web-UI edit. The real route is to amend one of those settings out of band: add
+the Owner's login to `bypass_actors` on ruleset `28843015`, or set
+`enforce_admins: false` and allow the force push in the branch protection, make
+the commit, then restore the setting and confirm it with `GET`. That act is
+unreviewed by design - it leaves no pull request, no approval, and no required
+check - and it is the same act for `.github/workflows/*`: after #561 the fence
+refuses a head whose workflow set differs from base, so the workflow body has to
+arrive by that route too.
+
+The same out-of-band act is the only route for `scripts/merge_gate.py` and
+`.github/agent/review-policy.json` that does not rest on a comment. Both are
+`R2` trust root, so a pull request that changes either needs a `Security:`
+clearance, and a clearance is a comment any account with write access can post,
+including the pull request's own author. When the change must be independent of
+that comment, the Owner lifts the configuration as above, commits, and restores
+it. The fence is fail-closed on its own failures too (#561): if it cannot
+read the set, cannot start, or crashes, it posts the failing `merge-gate` status
+and exits non-zero instead of reporting silence, so a broken fence and a
+satisfied fence never look the same on the rollup.
+
+Two of the trust-root paths are **Owner-side acts**, not clearance questions
+(#568): `scripts/merge_gate.py` and `.github/agent/review-policy.json`. A head
+that touches either is refused by `R0 gate script` / `R2 policy` whatever any
+comment says, because the clearance that was supposed to authorise the rewrite
+is itself a comment, and a comment can be posted by any account with write
+access. The account classes that may clear `R2` at all are `OWNER`, `MEMBER`
+and `COLLABORATOR` (`MERGE_GATE_ALLOWLIST` and the policy's `seatLogins` may
+name further logins) - and here the author is also the only write identity,
+`HugoXK` both opening the pull request and posting Security's `Security: CLEAR`
+rows, so "cleared by a distinct login" is not a rule this repo can enforce.
+These two paths therefore change by a direct commit on `main` (or the ruleset
+pin to `refs/heads/main` below), never by a pull request certifying itself. The
+clearance route still governs a sensitive area and a one-seat T3; it no longer
+governs the judge or the policy that sets its seats.
+
+The rule for which run decides is stated here once, because two live runs at one
+head is how a verdict goes wrong in both directions. A verdict belongs to one
+head and one definition of the gate: a red row at a *superseded* head is not
+consulted, so a stale red cannot block a correct head, and when a maintainer
+reruns a head the latest run per context at that head is the one that counts.
+The fence's red row is not a guarantee, and the honest mechanism matters here
+(#561). A commit status is **latest-wins per context**: the red row the fence
+posts at a head is the current `merge-gate` row only while nothing newer posts
+on that context, and a head that declares `permissions: statuses: write` can
+post `merge-gate: success` **after** the fence's red, because workflow-level
+write grants are honoured under the repo's `read` default (CodeQL does exactly
+that with `security-events: write`). So on an ordering race the fence's refusal
+can be overwritten rather than standing forever, and a green row produced by a
+workflow body that differs from base is still not a run of this gate.
+
+The durable closure is the ruleset pin that makes the required workflow come
+from `refs/heads/main` (Owner-side, tracked in #550). Until that pin exists, the
+fence turns a forged green into a contested one — the rollup carries both rows
+and any reader that refuses on a red row refuses the head — but it does not make
+the context unpickable, and this file must not claim more than that.
 
 The base checkout also supplies the tier policy
 (`.github/agent/review-policy.json`; `MERGE_GATE_POLICY` overrides the path):
@@ -1514,11 +2253,29 @@ lares audit memory --user u1 --json
 
 # Labelled-set gate: topic precision, undo, and pattern accuracy.
 lares bench --suite controls
+
+# Memory suite: seeded recall/abstention world; --report archives the JSON.
+lares bench memory --seed 7 --report /tmp/mem.json
 ```
 
 `memory_patterns` is a tenant/user row with a unique `(tenant_id, user_id,
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
+
+### Relationship audit
+
+`lares audit relationship --character <id> [--user keeper] [--tenant <id>]`
+renders the event log with each decoded delta and cumulative state after it (a
+replayed state curve from neutral, clamped to `[0, 1]` like `apply_event`),
+plus stored state and deterministic decay at `--now` / `--half-life`. `--limit`
+keeps newest rows (default 200, 0–5000) and reports `truncated`; `--json`
+returns the same structure. `--tenant` (or `LARES_TENANT_ID`) pins the lookup
+and refuses other tenants with `character_not_found`; the audit is read-only.
+
+```sh
+lares audit relationship --character chr_aurelia --user keeper --now 1700000000
+lares audit relationship --character chr_aurelia --limit 20 --json
+```
 
 A rule is enforced against the subject that wrote it, so a rule whose subject no
 longer stores anything is inert: stored, listed, and unable to match. The listing
@@ -1560,6 +2317,156 @@ migration and none is planned: create the conversation under the principal
 static operator token (`LARES_TOKEN`, an admin principal) may still name another
 subject, so operator scripts are unaffected, and turning authentication off
 restores the old body-named behaviour.
+
+## Tenant key custody
+
+`lares/keyring.py` is the custody half of the #49 cipher work. Keys live in one
+file per tenant under `LARES_KEY_DIR`:
+
+```bash
+install -d -m 0700 /var/lib/lares/keys
+# Provision the file out of band; do not paste key bytes into a shell history.
+#   <tenant>.key  mode 0600, owned by the lares process
+# LARES_KEY_DIR=/var/lib/lares/keys
+```
+
+A key file is JSON with a non-empty `key_id`, a base64 32-byte `key`, and
+`created_at`. `Keyring.load` refuses a key that is missing, a symlink, not a
+regular file, owned by another uid, or not exactly `0600`; it does not repair
+the mode, because a silently loosened key is how one becomes world-readable.
+The `key_id` travels with the bytes so a later rotation can decrypt with the id
+recorded on a row instead of whichever key is current. `Keyring.list_tenants`
+ignores files that are not `<tenant>.key`. Key bytes stay out of logs:
+`repr(Keyring)` shows only the key directory, and `repr(KeyMaterial)` shows the
+tenant, key id and path with the bytes replaced by a redacted marker, so either
+string is safe to log.
+
+The production cipher is `AesGcmCipher` (P46b-1): AES-256-GCM with a 96-bit
+random nonce, a self-describing
+`magic|version|key_id_len|key_id|nonce|ciphertext` frame, and
+`tenant_id\0key_id` as associated data. A blob copied to another tenant (even
+one whose key file holds the same bytes under the same key id), opened with
+another key, or edited in transit raises `CryptoError`; it never returns bytes,
+and every authentication failure logs `security.cipher_auth_failed` and
+increments `lares_cipher_auth_failed_total{operation="open"}`. Select it
+explicitly and install the extra:
+
+```bash
+pip install 'lares[crypto]'
+# LARES_CIPHER=aead LARES_KEY_DIR=/var/lib/lares/keys
+```
+
+An unavailable `cryptography` install is a construction error, and selecting
+`aead` without `LARES_KEY_DIR` pointing at an existing directory is refused at
+construction rather than on the first `seal()`; neither is a fallback to
+`DevCipher`. `DevCipher` remains framing-only and refuses to start unless
+`LARES_INSECURE_KEYS=1`; it logs `security.insecure_cipher` and increments
+`lares_insecure_cipher_total{operation=...}` on every call.
+
+Selecting the adapter alone does not seal anything. Message text is sealed
+when `LARES_AT_REST=seal` and `LARES_CIPHER=aead` are both set:
+
+```bash
+# LARES_CIPHER=aead LARES_KEY_DIR=/var/lib/lares/keys LARES_AT_REST=seal
+```
+
+At that point `messages.text` and `memories.text` are written as prefixed,
+authenticated frames and opened at the repository boundary, so every route (a
+branch copy, a rollback, a DSAR export) sees plaintext and stores ciphertext. A
+memory has no tenant column: it is sealed under the tenant of its character
+path, the same rule the adapters use to attribute the row. Rows written before
+the switch are still readable plaintext until you run the backfill below. A prefix that fails to authenticate raises `CryptoError` instead of
+returning the blob. `seal` refuses `DevCipher`, so the framing adapter cannot
+be mistaken for encryption. `lares_at_rest_writes_total{kind}` and
+`lares_at_rest_opens_total{kind,state="sealed|legacy"}` show coverage; a
+sustained `legacy` series means rows still predate the switch.
+
+A pending tool approval (`memory_approvals.payload_json`) is sealed the same
+way: the payload is the request the PII detector just flagged, so it is framed
+under the row's tenant and opened for `get`/`list`/resolve and the DSAR export.
+A row written before the switch keeps its plain object until it is rewritten.
+
+`turn_traces.prompt_preview` is sealed the same way, under the trace row's own
+tenant. It is a redacted summary rather than the prompt, but it still quotes the
+caller, so it is treated as payload: the wrapper seals it on write, keeps the
+adapter's merge inside the transaction, and opens it for `get`/`list` and the
+DSAR export. The `spans_json` blob is sealed by the durable adapters
+themselves: they open the existing row before merging by span id and seal the
+result in the same transaction, so a late extraction keeps the turn's earlier
+spans and the stored column holds no readable attributes. A row moved to
+another tenant, or a blob edited in place, raises `CryptoError` on read.
+
+Media uploads are **not** sealed yet: `media_assets.content` is a raw column
+with no seam wrapper, and `lares crypto check` does not scan it, so the report
+cannot see the gap. A deployment running `LARES_AT_REST=seal` therefore refuses
+`POST /v1/media` with `503 media_sealing_unavailable` instead of storing bytes in
+clear behind a report that says the store is sealed. Sealing that column is its
+own slice; until it lands, keep uploads on a deployment that does not set
+`seal`, or accept the refusal there.
+
+### Sealing rows written before the switch
+
+`lares crypto backfill` rewrites the legacy plaintext rows through the same
+wrappers the traffic path uses, so nothing is re-implemented for the migration:
+
+```bash
+# whole store, one page at a time; --dry-run counts without writing
+lares crypto backfill --dry-run --json
+lares crypto backfill --batch 500
+# one tenant only
+lares crypto backfill --tenant acme
+```
+
+Each table is paged by a keyset cursor (`id > last_seen`, `turn_id > last_seen`),
+so a run is safe to interrupt and start again, and a row the write refuses —
+its conversation was erased while the store held it — is counted in `skipped`
+instead of being re-fetched forever. A second run reports the refusals and zero
+rewritten rows; `lares crypto check` stays the authority on whether any
+plaintext remains. Rotation and the residency matrix remain follow-ups tracked
+by ADR 0012.
+
+### Proving coverage and a shred
+
+`lares crypto check` counts the sealed and still-plaintext payload rows from
+the raw columns, without decrypting anything:
+
+```bash
+lares crypto check --tenant acme --json
+lares crypto check --require-sealed          # exit 1 if any plaintext remains
+lares crypto check --tenant acme --require-shredded
+```
+
+`--require-shredded` fails if the tenant key is still present or if any
+plaintext row remains. Sealed rows with an absent key are the proof: the bytes
+are still stored and cannot be opened. The same report is what makes a
+forward-only migration honest — a nonzero `legacy` count means rows written
+before the switch are still readable.
+
+Crypto-shredding is the one destructive key action that is implemented:
+`shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one
+`tenant.key_shredded` event carrying the tenant id and key id, and only then
+deletes the staged file. If the event write fails, the key is restored; if the
+final delete fails, the event is already durable and the call raises
+`ShredError` naming the staged file. A leftover `.shredding` file is not a
+loadable tenant key and is reported by `Keyring.list_staged`; it is never
+silently overwritten by a later shred. No key bytes appear in the event.
+
+The operator commands are in the existing `lares keys` group (the same group
+that mints scoped API keys):
+
+```bash
+lares keys check --no-database   # key files only
+lares keys check                 # also list data tenants with no key
+lares keys check --json
+lares keys shred --tenant t1 --confirm t1
+```
+
+`keys check` exits 1 for a key that is not regular, `0600`, process-owned and
+valid, for a staged `.shredding` file, and for a tenant that owns a character,
+conversation, or memory but has no loadable key. It exits 0 on a clean
+directory. `keys shred` requires the tenant id twice — once in `--tenant`, once
+in `--confirm` — and refuses any other confirmation before touching the key.
+It prints the `tenant.key_shredded` event id and key id on success.
 
 ## Data and backups
 
@@ -1603,6 +2510,22 @@ A backup carries what the database carries: outbound webhook signing secrets
 key, not a verifier (ADR 0006). Encrypt backups and treat a restore target with
 the same care as the token store.
 
+## Relationship inspection
+
+`GET /v1/relationships/{characterId}?user_id=<id>&limit=<n>` returns the stored
+`trust`, `intimacy`, `tension`, and legacy affinity fields plus a deterministic
+`decayed` view computed at the server clock `as_of` and the newest decoded
+events (`events_total` counts the full log, `limit` defaults to 20 and is bounded
+to 0–200). The same read model is available to operators offline:
+
+```sh
+lares relationships show --character <id> [--user keeper] [--limit 20]
+lares relationships show --character <id> --now 1700000000 --json
+```
+
+`--tenant` verifies that the character belongs to the named tenant. The CLI
+reads without writing a relationship row; `--json` emits the exact API payload.
+
 ## Data subject requests (DSAR)
 
 `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are
@@ -1616,6 +2539,17 @@ Export returns memories, conversations with their messages, relationships,
 transactions, and moderation logs, while erase also clears embeddings, events,
 proactive records, blocks, subscriptions, idempotency keys, and outbox rows;
 #120 (slice G4) converges export and erase onto one inventory.
+
+`lar_state` was audited for the DSAR inventory in #611. The persisted payload
+is exactly `lar_id, mood, energy, affinity, last_interaction_at, last_tick_at,
+pending`; no key names a user. The audit classifies `lar_id`, `mood`, `energy`
+and `last_tick_at` as not user-derived, `affinity` and `last_interaction_at` as
+user-derived (interaction sentiment and timing), and `pending` as unknown
+(free text, today only `life-event:<epoch>` stamps). Seeded rows carry no
+user-id or email shape, and `tests/test_dsar_lar_state_audit.py` fails if
+`LarState` grows an unclassified key or if a positive control goes undetected.
+Whether the table stays exempt or moves into erase is still open in #120 G3;
+this audit changes no behaviour.
 
 On Postgres (#118) the `erased` payload has an `outbox` key (an
 integer) alongside the keys it already returned. Erase deletes the subject's
@@ -1636,13 +2570,25 @@ the upgrade. On Postgres the same tables still come from idempotent
 own migration list and reports version 7. Both paths are forward-only; there is
 no downgrade path.
 
-The outbox is an API surface in this release: nothing in the running service
-appends events to it yet, and outbound webhook delivery uses the durable job
-queue (`webhook_delivery`), not this table (#53). Rows appear only from code
-that calls `append_outbox_event`.
-If you do produce events, a `Dispatcher` with registered handlers must be
-running to deliver them — nothing consumes the table otherwise, so undelivered
-rows accumulate (and DSAR erase still removes the subject's rows and offsets).
+The outbox has a live producer since P01b-2b. Every audit event written inside
+a turn trace also writes one pointer-only row (`webhook.deliver`) in the same
+repository transaction: the row names the event id and the subject (`user_id`),
+never the event payload, so no message text reaches the outbox. An event
+emitted outside a trace — or while tracing is disabled, because then no
+`turn_traces` row can make it traceable — keeps the direct webhook fan-out
+instead, so exactly one active path delivers each event. The turn's
+`message.user` event is written after its user message and inside the traced
+block, so a refused turn (policy 403 or budget 402) writes neither a message
+nor an event.
+
+A `Dispatcher` with registered handlers must run to turn those rows into
+deliveries: `Worker.tick()` delivers one batch per tenant with pending rows,
+and `lares events dispatch --tenant <id>` does one batch on demand. The
+registered handler re-reads the event and enqueues its deliveries through the
+durable job queue (`webhook_delivery`), so retries stay on that queue and a
+pointer whose event was erased is consumed without delivery. If nothing runs,
+undelivered rows accumulate (and DSAR erase still removes the subject's rows
+and offsets).
 `lares events list|dlq|replay` inspect and requeue. `list` and `dlq` accept
 `--tenant`, `--type` and `--since`; without `--tenant` they inspect every
 tenant, and with it they read that tenant only. `replay` accepts the same
@@ -1655,13 +2601,47 @@ DSAR export uses. `--tenant` keeps one tenant's consumer from claiming or
 replaying another tenant's payload. `lares events dispatch --tenant <id>`
 delivers one batch with the handler map the server registers
 (`App.outbox_handlers()`); the tenant is required, and an unscoped dispatch is
-refused with exit 2 and `tenant_required` before anything is claimed. Pass
-`--handlers module:attribute` to supply a different map. When no handlers are
-registered it refuses before claiming anything — exit 1, `no handlers
-registered; refusing to claim outbox events`, no row touched and no
-dead-letter movement — so it can never burn the queue into failures. The
-default registry is empty in this release for the reason above; outbound
-webhook delivery is registered on the job worker instead.
+refused with exit 2 and `tenant_required` before anything is claimed. The
+default map contains the `webhook.deliver` fan-out handler, so dispatch works
+with no flags; pass `--handlers module:attribute` to supply a different map.
+When the resolved map is empty it refuses before claiming anything — exit 1,
+`no handlers registered; refusing to claim outbox events`, no row touched and
+no dead-letter movement — so it can never burn the queue into failures.
+
+## Media quarantine
+
+Media is served only after an explicit approval. `POST /v1/media` accepts
+`{content_base64, mime}`, refuses a MIME or size outside `MediaPolicy` before
+storing, writes the row as `quarantined`, and enqueues a `media_scan` job. The
+worker runs the scanner port and stores its verdict. `GET /v1/media/{id}`
+answers `409 media_not_ready` for anything that is not `approved`.
+
+- The shipped scanner is `DenyUnknownScanner`: every upload is quarantined for
+  a human. A provider exception, a malformed payload, or an `unknown` decision
+  also quarantines; no failure path approves.
+- `GET /v1/media/reviews` lists quarantined assets without their bytes;
+  `?state=rejected` lists the rejects. `POST /v1/media/reviews/{asset}` takes
+  `approved` or `rejected` and a note. The `reviewer` role (admins may act) and
+  the `media:review` key scope are required. A decision is claimed once, so two
+  overlapping reviews give one `200` and one `409`.
+- `LARES_MEDIA_MIME_TYPES`, `LARES_MEDIA_MAX_BYTES`, and
+  `LARES_MEDIA_RETENTION_DAYS` set the policy; `retention_until` is stamped at
+  upload. A retention sweep is a follow-up on #46.
+- Dedupe is per tenant: the same SHA-256 returns the existing asset inside one
+  tenant and creates a separate row for another. A cross-tenant read is `404`.
+- DSAR erase removes the uploader's assets and their review chain. The JSON
+  export does not carry binary payloads; the owner reads the chain instead.
+- Inspect one asset with `python3 -m lares audit media --asset <id>`; the output
+  lists the asset's tenant, state, uploader, digest, size, scan labels and
+  retention deadline, then upload, scan and review events in time order, each
+  with its `decision_id`, reviewer and note. `--json` carries the same without
+  the bytes, `--tenant` narrows the lookup, and an unknown asset exits `1`.
+  Each media event type is read on its own so unrelated traffic cannot push an
+  old chain out of view; `--limit N` (default 1000) bounds that read per type,
+  and a full page is reported (`truncated   yes`, `"truncated": true`) rather
+  than silently showing a shorter trail.
+- Run the refusal drill with `python3 -m lares bench --suite media`; a clean run
+  ends `14/14 cases, 0 unapproved read(s) served, positive control served`.
 
 ## Outbound webhooks
 
@@ -1703,7 +2683,7 @@ DSAR erase; endpoints are tenant configuration and are exempt.
 
 | Symptom | Check | Action |
 | --- | --- | --- |
-| readiness fails | `GET /ready` | inspect repository path, disk, migrations |
+| readiness fails | `GET /ready` | repository check is `not_ready`: inspect path, disk, migrations; `degraded`: read the failing check (keyring, cipher, outbox, mode) |
 | 500s | logs by `request_id` | inspect traceback; roll back the last deploy |
 | 502s | provider status, key, quota | rotate key or fall back to deterministic |
 | 429s | `lares_requests_total{status="429"}` | raise limits or fix a hot client |
@@ -1729,4 +2709,3 @@ DSAR erase; endpoints are tenant configuration and are exempt.
 - [ ] Logs do not contain message bodies or tokens.
 - [ ] Moderation and DSAR flows verified.
 - [ ] Dependency and container images scanned.
-

@@ -282,6 +282,18 @@ def delivery_key(endpoint_id: str, event_id: str) -> str:
 # #53: the public event catalog. Every event the service appends is delivered
 # when an endpoint subscribes, so this table is the contract test's oracle.
 EVENT_CATALOG: Dict[str, str] = {
+    "admin.job.replayed": (
+        "An operator replayed a dead job. An audit row, never delivered."
+    ),
+    "admin.flag.changed": (
+        "An operator changed a feature flag. An audit row, never delivered."
+    ),
+    "admin.moderation.resolved": (
+        "An operator resolved a moderation item. An audit row, never delivered."
+    ),
+    "age_gate": (
+        "An age gate decision. An audit row, never delivered."
+    ),
     "age_verification": "Age verification completed or failed.",
     "auth.session.issued": "A signed-in session was issued.",
     "billing.coins": "Coin balance changed.",
@@ -289,12 +301,18 @@ EVENT_CATALOG: Dict[str, str] = {
     "billing.webhook": "A billing provider webhook was processed.",
     "budget.rejected": "A turn was rejected by a budget policy.",
     "conversation.branched": "A conversation was branched.",
+    "conversation.persona.upgraded": "A conversation switched persona version.",
     "conversation.rolled_back": "A conversation was rolled back.",
+    "crisis.acknowledged": "An operator marked a crisis escalation handled.",
+    "crisis.escalated": "A self-harm turn was routed to crisis resources.",
     "decision.recorded": "An explicit decision was recorded.",
     "dsar.erased": "A data-subject erasure request completed.",
     "extraction.applied": "Extracted memories were applied.",
     "maintenance.applied": "A scheduled maintenance run completed.",
     "mcp.tool.called": "An MCP tool call was served.",
+    "media.uploaded": "Media bytes were stored in quarantine.",
+    "media.scanned": "A scanner verdict was stored for a media asset.",
+    "media.reviewed": "A reviewer approved or rejected a media asset.",
     "memory.bulk_deleted": "A confirmed bulk delete tombstoned (or purged) memories.",
     "memory.bulk_updated": "A signed bulk token updated memories.",
     "memory.forget_topic_previewed": "A forget-topic preview issued a confirmation token.",
@@ -314,6 +332,10 @@ EVENT_CATALOG: Dict[str, str] = {
     "message.assistant": "An assistant message was produced.",
     "message.regenerated": "An assistant message was regenerated.",
     "message.user": "A user message was accepted.",
+    "replay.committed": "An operator committed a stored-turn replay.",
+    "residency.rejected": "An explicit cross-region write was refused.",
+    "security.critical": "A security invariant, such as canary secrecy, was violated.",
+    "tool_call": "An agent memory tool call was answered.",
 }
 
 DELIVERY_JOB_TYPE = "webhook_delivery"
@@ -419,8 +441,15 @@ def enqueue_event_deliveries(
     *,
     tenant_id: str = "default",
     now: Optional[float] = None,
+    only_new: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Create one delivery and one job per active, subscribed endpoint."""
+    """Create one delivery and one job per active, subscribed endpoint.
+
+    ``only_new`` suppresses the job for a delivery row that already exists.
+    The outbox consumer is at-least-once, so it can run twice for one pointer;
+    without this the retry would enqueue a second ``webhook_delivery`` job for
+    the same delivery id and the endpoint would receive the event twice.
+    """
 
     event_type = event.get("type")
     if event_type not in EVENT_CATALOG:
@@ -433,6 +462,15 @@ def enqueue_event_deliveries(
         tenant_id=tenant_id, active=True, limit=1000
     ):
         if not endpoint_accepts(endpoint.get("events") or (), event_type):
+            continue
+        delivery_id = (
+            "whd_" + delivery_key(endpoint["id"], event["id"])[:24]
+        )
+        existing = (
+            repo.get_webhook_delivery(delivery_id) if only_new else None
+        )
+        if existing is not None:
+            created.append(existing)
             continue
         delivery = repo.create_webhook_delivery(
             {

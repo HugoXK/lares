@@ -135,3 +135,42 @@ class TooManyRequests(LaresError):
 class UpstreamError(LaresError):
     default_status = 502
     default_code = "upstream_error"
+    #: A retry is only useful for a transport/provider failure. A deterministic
+    #: refusal (a truncated reply at the output limit) must not spend a second
+    #: call, so the retry wrapper checks this before backing off.
+    retryable = True
+
+
+class ModelTruncated(UpstreamError):
+    """The provider stopped at ``max_tokens`` instead of finishing the reply.
+
+    The partial text is still valid and has already been streamed; the error
+    exists so the turn is not stored and shown as if it were complete. Raising
+    it is deliberately *not* retryable: the same budget produces the same cut.
+    """
+
+    default_code = "model_truncated"
+    retryable = False
+
+
+class StreamIncomplete(UpstreamError):
+    """A stream ended without ``[DONE]`` or a terminal ``finish_reason``.
+
+    A proxy that closes early and a provider that dies mid-answer both look
+    like EOF. Without this check the partial text is accepted as a complete
+    reply, which is the silent-truncation bug behind the production report.
+    """
+
+    default_code = "stream_incomplete"
+
+
+class ModelFiltered(UpstreamError):
+    """The provider stopped the completion with its own content filter.
+
+    The local output screen is still authoritative, but a provider-side cut
+    means the text the user is about to see is not the answer the persona
+    produced. Treat it as a failure instead of a finished turn.
+    """
+
+    default_code = "model_filtered"
+    retryable = False

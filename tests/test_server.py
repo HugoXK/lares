@@ -304,6 +304,10 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         self.assertEqual(response_headers.get("Idempotent-Replayed"), "true")
+        # #625 P07c-3: a replay is measured separately from a conflict.
+        self.assertIn(
+            "lares_idempotency_replays_total 1", self.server.metrics.render()
+        )
 
     def test_idempotency_conflict(self):
         headers = {"Idempotency-Key": "conflict-key"}
@@ -323,6 +327,30 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 409)
         self.assertEqual(payload["error"]["code"], "idempotency_conflict")
+        self.assertIn(
+            "lares_idempotency_conflicts_total 1", self.server.metrics.render()
+        )
+
+    def test_idempotency_in_progress_is_a_conflict_not_a_replay(self):
+        body = {"user_id": "u1", "amount": 4.99, "sku": "coins.small"}
+        raw = json.dumps(body).encode("utf-8")
+        self.server.app.repo.begin_idempotency(
+            "busy-key",
+            "POST",
+            "/v1/billing/coins",
+            hashlib.sha256(raw).hexdigest(),
+            ttl=60,
+            lease=60,
+            owner="other-replica",
+        )
+        status, payload, _ = self._request_full(
+            "POST", "/v1/billing/coins", body, {"Idempotency-Key": "busy-key"}
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "idempotency_in_progress")
+        metrics = self.server.metrics.render()
+        self.assertIn("lares_idempotency_conflicts_total 1", metrics)
+        self.assertNotIn("lares_idempotency_replays_total", metrics)
 
     def test_ready_endpoint(self):
         status, payload, _ = self._request_full("GET", "/ready")
@@ -697,7 +725,7 @@ class MetricsLabelTests(unittest.TestCase):
     def _duration_path_labels(self, body):
         values = []
         for line in body.splitlines():
-            if not line.startswith("lares_request_duration_seconds{"):
+            if not line.startswith("lares_request_duration_seconds_sum{"):
                 continue
             match = re.search(r'path="([^"]*)"', line)
             self.assertIsNotNone(match, line)
@@ -736,8 +764,8 @@ class MetricsLabelTests(unittest.TestCase):
         self.assertIn("/v1/dsar/{user_id}/export", labels)
         self.assertRegex(
             body,
-            r'lares_request_duration_seconds\{[^}]*'
-            r'path="/v1/dsar/\{user_id\}/export"[^}]*\}_count 1\b',
+            r'lares_request_duration_seconds_count\{[^}]*'
+            r'path="/v1/dsar/\{user_id\}/export"[^}]*\} 1\b',
         )
         self.assertIn("/v1/relationships/{user_id}", labels)
         self.assertIn("/v1/characters/{character_id}", labels)
@@ -807,6 +835,47 @@ class MetricsLabelTests(unittest.TestCase):
                 self.assertIn("unmatched", self._duration_path_labels(body))
         finally:
             release.set()
+
+    def test_latency_slis_are_histograms_with_bounded_labels(self):
+        character = self._request(
+            "POST",
+            "/v1/characters",
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "personality": "Warm.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            },
+        )[1]
+        conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": character["id"]}
+        )[1]
+        self.assertEqual(
+            self._request(
+                "POST",
+                f"/v1/conversations/{conversation['id']}/messages",
+                {"text": "hello"},
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self._request(
+                "GET", "/v1/admin/audit?since=0&until=9999999999"
+            )[0],
+            200,
+        )
+
+        body = self._metrics()
+        self._request("GET", "/nope")
+        body = self._metrics()
+        self.assertIn("# TYPE lares_request_latency_seconds histogram", body)
+        self.assertIn("# TYPE lares_retrieval_latency_seconds histogram", body)
+        self.assertIn("# TYPE lares_audit_query_latency_seconds histogram", body)
+        self.assertIn('route="unmatched"', body)
+        self.assertIn(
+            'route="/v1/conversations/{conversation_id}/messages"', body
+        )
 
     def test_anonymous_probes_and_metrics_stay_available(self):
         for path in ("/health", "/ready"):
@@ -1012,6 +1081,32 @@ class StaticConsoleTests(unittest.TestCase):
         module = module.decode("utf-8")
         self.assertIn("LaresI18nData", module)
         self.assertNotIn('"motto":', module)
+
+    def test_console_discloses_that_the_companion_is_ai(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        self.assertIn('id="ai-notice"', page)
+        self.assertIn('data-i18n="ai.notice"', page)
+        self.assertIn('id="ai-notice-ack"', page)
+        self.assertIn('data-i18n="ai.badge"', page)
+        _, body, _ = self._get("/assets/app.js")
+        script = body.decode("utf-8")
+        self.assertIn("lares.aiNotice", script)
+        # #628: the stored acknowledgement has to actually hide the notice, so
+        # the JS keeps toggling the attribute and the served stylesheet must
+        # carry a rule that beats its own author `display: flex`. The comment
+        # on the rule is not enough - a UA `[hidden]` loses to any author
+        # declaration, which is what the review caught.
+        self.assertIn("aiNotice.hidden = aiNoticeAcknowledged()", script)
+        self.assertIn("aiNotice.hidden = true", script)
+        _, body, _ = self._get("/assets/style.css")
+        sheet = body.decode("utf-8")
+        start = sheet.index(".ai-notice[hidden]")
+        self.assertIn("display: none", sheet[start:start + 60])
+        # The guard must be a later rule than the base one, so a reader sees
+        # the fix at the place the bug was introduced.
+        self.assertLess(sheet.index(".ai-notice {"), start)
 
     @unittest.skipUnless(shutil.which("node"), "node is needed to run the boot")
     def test_locale_boot_honours_the_stored_locale(self):
@@ -1259,8 +1354,10 @@ main().catch((error) => {
         self.assertIn("status=all", script)
         self.assertIn('!== "superseded"', script)
         # A first click only opens a confirmation; DELETE is sent from the
-        # confirmation button.
-        self.assertIn("Forget this relic?", script)
+        # confirmation button. The copy lives in the dictionary because the
+        # receipt uses the same two-click row now (#626).
+        self.assertIn('t("relic.forget.confirm")', script)
+        self.assertIn("function confirmRow(", script)
         self.assertIn('method: "DELETE"', script)
         # The tombstone shows when and why it was forgotten and can be undone
         # until the service's window closes.

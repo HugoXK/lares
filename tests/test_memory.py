@@ -1,7 +1,12 @@
+import os
 import unittest
+from unittest import mock
 
 from lares.embeddings import DeterministicEmbedder
 from lares.memory import (
+    SCOPE_ORDER,
+    SCOPE_WEIGHTS,
+    SCOPE_WEIGHTS_ENV,
     Memory,
     admit_write,
     decay,
@@ -11,6 +16,7 @@ from lares.memory import (
     rank_candidates,
     recency,
     relevance,
+    resolve_scope_weights,
     retrieve,
     retrieve_with_candidates,
     rollback,
@@ -99,25 +105,110 @@ class MemoryTests(unittest.TestCase):
 
     def test_fork_copies_active_memories_only(self):
         source = [
-            new_memory("fact", "active", branch_id="main"),
-            new_memory("fact", "gone", branch_id="main", status="tombstoned"),
+            new_memory(
+                "fact", "active", branch_id="main", meta={"user_id": "u1"}
+            ),
+            new_memory(
+                "fact",
+                "gone",
+                branch_id="main",
+                status="tombstoned",
+                meta={"user_id": "u1"},
+            ),
         ]
-        child = fork(source, "main", "alt")
+        child = fork(source, "main", "alt", user_id="u1")
         self.assertEqual(len(child), 1)
         self.assertEqual(child[0].branch_id, "alt")
         self.assertEqual(child[0].parent_id, source[0].id)
         self.assertNotEqual(child[0].id, source[0].id)
 
+    def test_fork_never_copies_another_owner_from_a_shared_branch(self):
+        # #621: ``main`` is shared by every conversation on the character, so
+        # a branch filter alone would hand u2's private text to u1's fork.
+        source = [
+            new_memory("fact", "u1", branch_id="main", meta={"user_id": "u1"}),
+            new_memory("fact", "u2", branch_id="main", meta={"user_id": "u2"}),
+            new_memory("fact", "unowned", branch_id="main"),
+        ]
+        child = fork(source, "main", "alt", user_id="u1")
+        self.assertEqual([memory.text for memory in child], ["u1"])
+
+    def test_fork_requires_an_owner(self):
+        with self.assertRaises(ValueError):
+            fork([], "main", "alt", user_id="")
+
     def test_rollback_tombstones_memories_after_turn(self):
         branch = [
-            new_memory("fact", "early", branch_id="alt", source_turn=2),
-            new_memory("fact", "late", branch_id="alt", source_turn=8),
+            new_memory(
+                "fact",
+                "early",
+                branch_id="alt",
+                source_turn=2,
+                meta={"user_id": "u1"},
+            ),
+            new_memory(
+                "fact",
+                "late",
+                branch_id="alt",
+                source_turn=8,
+                meta={"user_id": "u1"},
+            ),
         ]
-        changed = rollback(branch, "alt", to_turn=4)
+        changed = rollback(branch, "alt", to_turn=4, user_id="u1")
         self.assertEqual(len(changed), 1)
         self.assertEqual(branch[0].status, "active")
         self.assertEqual(branch[1].status, "tombstoned")
         self.assertIn("tombstone_reason", branch[1].meta)
+
+    def test_rollback_leaves_another_owner_on_the_shared_branch_alone(self):
+        branch = [
+            new_memory(
+                "fact",
+                "u1",
+                branch_id="main",
+                source_turn=8,
+                meta={"user_id": "u1"},
+            ),
+            new_memory(
+                "fact",
+                "u2",
+                branch_id="main",
+                source_turn=8,
+                meta={"user_id": "u2"},
+            ),
+        ]
+        changed = rollback(branch, "main", to_turn=4, user_id="u1")
+        self.assertEqual([memory.text for memory in changed], ["u1"])
+        self.assertEqual(branch[1].status, "active")
+
+    def test_rollback_can_be_scoped_to_the_removed_messages(self):
+        branch = [
+            new_memory(
+                "fact",
+                "conversation a",
+                branch_id="main",
+                source_turn=8,
+                source_id="msg_a",
+                meta={"user_id": "u1"},
+            ),
+            new_memory(
+                "fact",
+                "conversation b",
+                branch_id="main",
+                source_turn=8,
+                source_id="msg_b",
+                meta={"user_id": "u1"},
+            ),
+        ]
+        changed = rollback(
+            branch, "main", to_turn=4, user_id="u1", source_ids={"msg_a"}
+        )
+        self.assertEqual([memory.text for memory in changed], ["conversation a"])
+        self.assertEqual(branch[1].status, "active")
+
+    def test_rollback_requires_an_owner(self):
+        with self.assertRaises(ValueError):
+            rollback([], "alt", to_turn=0, user_id="")
 
     def test_from_dict_roundtrip(self):
         memory = new_memory("promise", "I will remember this.", created_at=NOW)
@@ -785,3 +876,67 @@ class RetrievalConflictWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScopeWeightConfigTests(unittest.TestCase):
+    """#618: the resolution order is a product default an operator may tune."""
+
+    def test_the_defaults_are_the_ones_the_card_pins(self):
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: ""}):
+            self.assertEqual(resolve_scope_weights(), dict(SCOPE_WEIGHTS))
+        self.assertEqual(
+            [SCOPE_WEIGHTS[scope] for scope in SCOPE_ORDER],
+            [1.0, 1.0, 0.8, 0.6],
+        )
+
+    def test_the_environment_merges_over_the_defaults_and_an_explicit_map_wins(self):
+        with mock.patch.dict(
+            os.environ, {SCOPE_WEIGHTS_ENV: '{"world": 1.0, "character": 0.1}'}
+        ):
+            weights = resolve_scope_weights()
+            self.assertEqual((weights["world"], weights["character"]), (1.0, 0.1))
+            self.assertEqual(weights["user_profile"], SCOPE_WEIGHTS["user_profile"])
+            self.assertEqual(resolve_scope_weights({"world": 0.2})["world"], 0.2)
+
+    def test_a_bad_key_or_weight_refuses_to_start(self):
+        cases = (
+            ('{"worldwide": 0.5}', "unknown scope"),
+            ('{"world": 0}', "0 < w <= 1"),
+            ('{"world": 1.5}', "0 < w <= 1"),
+            ('{"world": -0.1}', "0 < w <= 1"),
+            ('{"world": true}', "must be a number"),
+            ('{"world": "high"}', "must be a number"),
+            ("{", "not valid JSON"),
+            ("[0.5]", "JSON object"),
+        )
+        for text, message in cases:
+            with self.subTest(text=text):
+                with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: text}):
+                    with self.assertRaises(ValueError) as caught:
+                        resolve_scope_weights()
+                self.assertIn(message, str(caught.exception))
+
+    def test_the_tuned_weight_is_reported_and_the_one_ranking_uses(self):
+        relics = [
+            Memory(
+                id=memory_id,
+                kind="fact",
+                text="Lives in Paris",
+                created_at=NOW,
+                meta={"scope": scope, "scope_id": scope},
+            )
+            for memory_id, scope in (("m_char", "character"), ("m_world", "world"))
+        ]
+        default = rank_candidates(relics, "Lives in Paris", NOW, k=5)
+        self.assertEqual([row["memory_id"] for row in default], ["m_char", "m_world"])
+        tuned = rank_candidates(
+            relics,
+            "Lives in Paris",
+            NOW,
+            k=5,
+            scope_weights={"character": 0.1, "world": 1.0},
+        )
+        self.assertEqual([row["memory_id"] for row in tuned], ["m_world", "m_char"])
+        self.assertEqual(
+            [row["scope_weight"] for row in tuned], [1.0, 0.1]
+        )
