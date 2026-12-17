@@ -1372,6 +1372,13 @@ def _persona_version_record(
     created_by: str,
     notes: str,
 ) -> Dict[str, Any]:
+    rule_policy = spec.get("canon_policy")
+    rule_inputs: Dict[str, Any] = {
+        "canon": spec.get("canon", []),
+        "canon_rules": spec.get("canon_rules", {}),
+    }
+    if rule_policy:
+        rule_inputs["canon_policy"] = rule_policy
     return {
         "id": "pv_" + uuid.uuid4().hex[:16],
         "character_id": character_id,
@@ -1379,9 +1386,7 @@ def _persona_version_record(
         "spec_hash": canonical_spec_hash(spec),
         "spec": copy.deepcopy(spec),
         "spec_json": canonical_spec_json(spec),
-        "rules_hash": canonical_spec_hash(
-            {"canon": spec.get("canon", []), "canon_rules": spec.get("canon_rules", {})}
-        ),
+        "rules_hash": canonical_spec_hash(rule_inputs),
         "created_at": time.time(),
         "created_by": created_by,
         "notes": notes,

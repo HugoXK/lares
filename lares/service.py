@@ -5797,6 +5797,13 @@ class App:
             trace.finish()
             return handle
 
+        try:
+            rules = self._canon_rules(context["spec"])
+        except LaresError:
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise
+
         with capture_trace(trace):
             extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
@@ -5843,6 +5850,7 @@ class App:
                     used,
                     streamer,
                     engine,
+                    rules=rules,
                     extraction=extraction,
                     trace=trace,
                     candidates=candidates,
@@ -5932,6 +5940,7 @@ class App:
         streamer: Callable[..., Iterator[str]],
         engine: str,
         *,
+        rules: Any,
         extraction: Optional[Dict[str, Any]] = None,
         trace: Optional[Any] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
@@ -5942,6 +5951,7 @@ class App:
                 used,
                 streamer,
                 engine,
+                rules=rules,
                 extraction=extraction,
                 candidates=candidates,
             )
@@ -5953,6 +5963,7 @@ class App:
                     used,
                     streamer,
                     engine,
+                    rules=rules,
                     extraction=extraction,
                     candidates=candidates,
                 )
@@ -5999,6 +6010,7 @@ class App:
         streamer: Callable[..., Iterator[str]],
         engine: str,
         *,
+        rules: Any,
         extraction: Optional[Dict[str, Any]] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[Dict[str, Any]]:
@@ -6023,7 +6035,6 @@ class App:
             canary = str(context.get("canary") or "")
             pending = ""
             leaked = False
-            rules = compile_canon(context["spec"])
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
             canon_evaluated: Optional[Sequence[Any]] = None
@@ -6696,7 +6707,12 @@ class App:
                 extra={"labels": verdict["labels"]},
             )
 
-        rules = compile_canon(context["spec"])
+        try:
+            rules = self._canon_rules(context["spec"])
+        except LaresError as error:
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(error, remap_policy=True) from None
         hard = (
             [
                 item
