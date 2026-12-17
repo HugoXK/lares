@@ -118,6 +118,12 @@ def world_fact_cost(text: str) -> int:
     return estimate_context_tokens(world_fact_content(text))
 
 
+def world_fact_header_cost() -> int:
+    """Context-budget tokens the shared world-knowledge header charges once."""
+
+    return estimate_context_tokens("## World knowledge\n" + _untrusted_section([]))
+
+
 def fit_history(
     history: Sequence[Mapping[str, Any]],
     max_chars: int = DEFAULT_MAX_HISTORY_CHARS,

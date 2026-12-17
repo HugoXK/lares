@@ -4,17 +4,37 @@ The repository shipped ``can_know`` / ``world_facts_for`` and nothing consumed
 them; a gateway that repeats everything it was told makes a leak observable.
 """
 
+import contextlib
 import unittest
 
+from lares.auth import principal_var
+from lares.budget import BudgetGuard
 from lares.context_budget import estimate_tokens
 from lares.decision import DECISION_EVENT_TYPE
-from lares.llm import as_messages, world_fact_content, world_fact_cost
+from lares.errors import LaresError, QuotaExceeded
+from lares.llm import (
+    as_messages,
+    world_fact_content,
+    world_fact_cost,
+    world_fact_header_cost,
+)
 from lares.persona import PersonaSpec
+from lares.safety import Policy
 from lares.service import App
 from lares.turn_replay import reconstruct_turn
+from lares.usage import PriceBook
 
 OPEN = "The river is frozen."
 SECRET = "The duke is dead."
+
+
+@contextlib.contextmanager
+def _speaking_as(user_id):
+    token = principal_var.set({"sub": user_id, "mode": "session", "roles": []})
+    try:
+        yield
+    finally:
+        principal_var.reset(token)
 
 
 class _BlabberGateway:
@@ -122,6 +142,107 @@ class WorldKnowledgeGuardTests(unittest.TestCase):
         self.assertNotIn("## World knowledge", "".join(app.gateway.prompts))
 
 
+class WorldKnowledgeRefusalTests(unittest.TestCase):
+    def _app_with_fact(self, gateway=None, **kwargs):
+        gateway = gateway or _BlabberGateway()
+        app, character, conversation = _app(gateway, **kwargs)
+        self.addCleanup(app.repo.close)
+        world = _world(app)
+        _fact(app, world, OPEN)
+        return app, gateway, character, conversation
+
+    def test_invalid_payload_writes_no_world_knowledge_decision(self):
+        app, gateway, _character, conversation = self._app_with_fact()
+        with self.assertRaises(LaresError) as caught:
+            app.post_message(conversation["id"], {"not_text": 1})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(_decisions(app, conversation["id"]), [])
+        self.assertEqual(gateway.prompts, [])
+
+    def test_foreign_subject_writes_no_world_knowledge_decision(self):
+        app, gateway, _character, conversation = self._app_with_fact()
+        with _speaking_as("bob"):
+            with self.assertRaises(LaresError) as caught:
+                app.post_message(conversation["id"], {"text": "hello"})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (403, "subject_mismatch"))
+        self.assertEqual(_decisions(app, conversation["id"]), [])
+        self.assertEqual(gateway.prompts, [])
+
+    def test_policy_blocked_writes_no_world_knowledge_decision(self):
+        gateway = _BlabberGateway()
+        app, _character, conversation = _app(
+            gateway, policy=Policy(blocked_topics=("gambling",))
+        )
+        self.addCleanup(app.repo.close)
+        _fact(app, _world(app), OPEN)
+        with self.assertRaises(LaresError) as caught:
+            app.post_message(
+                conversation["id"], {"text": "let us talk about gambling"}
+            )
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (403, "policy_blocked"))
+        self.assertEqual(_decisions(app, conversation["id"]), [])
+        self.assertEqual(gateway.prompts, [])
+
+    def test_budget_rejection_writes_no_world_knowledge_decision(self):
+        now = 1_800_000_000.0
+        from lares.repository import InMemoryRepository
+
+        repo = InMemoryRepository()
+        guard = BudgetGuard(
+            repo,
+            mode="reject",
+            period="total",
+            tenant_limit_micros=1000,
+            cache_seconds=60.0,
+            clock=lambda: now,
+        )
+        gateway = _BlabberGateway()
+        app = App(repository=repo, gateway=gateway, budget=guard, clock=lambda: now)
+        self.addCleanup(app.repo.close)
+        character = app.create_character(
+            {"name": "Aurelia", "system_prompt": "You are Aurelia.", "greeting": "Hi."}
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        _fact(app, _world(app), OPEN)
+        repo.append_usage_record(
+            {
+                "tenant_id": "default",
+                "user_id": "alice",
+                "character_id": None,
+                "provider": "test",
+                "model": "deepseek-chat",
+                "cost_micros": 1000,
+                "price_version": PriceBook().version,
+                "currency": "usd",
+                "created_at": now,
+            }
+        )
+        with self.assertRaises(QuotaExceeded) as caught:
+            app.post_message(conversation["id"], {"text": "hello"})
+        self.assertEqual(caught.exception.status, 402)
+        self.assertEqual(_decisions(app, conversation["id"]), [])
+        self.assertEqual(gateway.prompts, [])
+
+    def test_regenerate_without_assistant_writes_no_world_knowledge_decision(self):
+        app, gateway, _character, conversation = self._app_with_fact()
+        with self.assertRaises(LaresError) as caught:
+            app.regenerate(conversation["id"], {})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(_decisions(app, conversation["id"]), [])
+        self.assertEqual(gateway.prompts, [])
+
+    def test_regenerate_attaches_world_facts_after_validation(self):
+        app, gateway, _character, conversation = self._app_with_fact()
+        app.post_message(conversation["id"], {"text": "News?"})
+        self.assertEqual(len(_decisions(app, conversation["id"])), 1)
+        result = app.regenerate(conversation["id"], {})
+        self.assertIn(OPEN, result["reply"])
+        self.assertIn(OPEN, gateway.prompts[-1])
+        self.assertEqual(len(_decisions(app, conversation["id"])), 2)
+
+
 class WorldKnowledgeBudgetTests(unittest.TestCase):
     def setUp(self):
         self.gateway = _BlabberGateway()
@@ -145,6 +266,29 @@ class WorldKnowledgeBudgetTests(unittest.TestCase):
         scores = _decisions(self.app, self.conversation["id"])[0]["scores"]
         self.assertEqual((scores["selected_count"], scores["dropped_count"]), (0.0, 12.0))
 
+    def test_the_shared_block_header_counts_once_against_the_budget(self):
+        fact_cost = world_fact_cost(OPEN)
+        header_cost = world_fact_header_cost()
+        gateway = _BlabberGateway()
+        app, _character, conversation = _app(
+            gateway, world_fact_max_tokens=fact_cost
+        )
+        self.addCleanup(app.repo.close)
+        _fact(app, _world(app), OPEN)
+        app.post_message(conversation["id"], {"text": "The river?"})
+        scores = _decisions(app, conversation["id"])[0]["scores"]
+        self.assertEqual((scores["selected_count"], scores["dropped_count"]), (0.0, 1.0))
+        self.assertEqual(scores["selected_tokens"], 0.0)
+        self.assertNotIn("## World knowledge", gateway.prompts[-1])
+
+        app.world_fact_max_tokens = fact_cost + header_cost
+        app.post_message(conversation["id"], {"text": "The river?"})
+        scores = _decisions(app, conversation["id"])[0]["scores"]
+        self.assertEqual(scores["selected_count"], 1.0)
+        self.assertEqual(scores["header_tokens"], float(header_cost))
+        self.assertLessEqual(scores["selected_tokens"], scores["token_budget"])
+        self.assertIn("## World knowledge", gateway.prompts[-1])
+
 
 class WorldKnowledgeAuditTests(unittest.TestCase):
     def setUp(self):
@@ -160,6 +304,20 @@ class WorldKnowledgeAuditTests(unittest.TestCase):
         self.assertTrue(decision["inputs_hash"])
         self.assertEqual(decision["scores"]["selected_count"], 1.0)
         self.assertNotIn(OPEN, str(decision))
+
+    def test_the_decision_input_hash_binds_the_candidate_set_without_text(self):
+        self.app.post_message(self.conversation["id"], {"text": "The river?"}, now=1000.0)
+        _fact(self.app, self.world, "The bridge is open.")
+        self.app.post_message(self.conversation["id"], {"text": "And now?"}, now=1000.0)
+        decisions = _decisions(self.app, self.conversation["id"])
+        self.assertEqual(len(decisions), 2)
+        self.assertEqual(
+            sorted(d["scores"]["candidate_count"] for d in decisions),
+            [1.0, 2.0],
+        )
+        self.assertNotEqual(decisions[0]["inputs_hash"], decisions[1]["inputs_hash"])
+        self.assertNotIn(OPEN, str(decisions))
+        self.assertNotIn("bridge", str(decisions))
 
     def test_replay_restores_the_snapshot_rather_than_todays_world(self):
         self.app.post_message(self.conversation["id"], {"text": "The river?"})
