@@ -62,6 +62,8 @@ PINNED_DIGESTS = {
     36: "fc5f8ff8db0e49e9c853467e9a99dfa07941acea49e4a210b8b52012b24b5040",
     37: "e164dacf38d93617bd853bef783d1d836fe86ec918b64ce60c9368ef2442bc1a",
     38: "4308ede79826c53ded9ac3c28241eb0a72a01736885e3a5dc08f06d0f01e2265",
+    39: "71518b957d1e2697b948c600c9978ef625ad4150fdad84ac69c13534751b73ab",
+    40: "367c87ba8624a40bf889a4d2d61ab926a0518fe22bd34aa6b64fdad468d1ef9a",
 }
 
 # The Postgres ladder is not a textual clone: v1 has no counterpart, so a step
@@ -105,6 +107,8 @@ PINNED_POSTGRES_DIGESTS = {
     36: "79a9f9b4226008f7a856adf1d1f5a0dfed6313dfa461ec48d38382d204705eb3",
     37: "a1bfb8704176e4d1910826545c865ff7010d46eacaf8fee64b98b3995c6425b7",
     38: "51ec98bc4c5d37c9d314865a4e3c7b0659c21aa674f0fe8c3bdabc501fb67d70",
+    39: "78b791a4e43b858d7f1effe67dbf212a5f8e120ae87c8059d04de14414bdd762",
+    40: "12b904b7bb233fcd27eca2dbbbfe4256cbc8b67bb4f18b41325cd5972e7ba452",
 }
 
 
@@ -161,6 +165,7 @@ class RegistryShapeTests(unittest.TestCase):
             [
                 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
                 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+                39, 40,
             ],
             "v1 (core schema) has no Postgres step",
         )
@@ -199,6 +204,8 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 36, "name": "voice exemplars"},
                 {"version": 37, "name": "media quarantine store"},
                 {"version": 38, "name": "media review chain"},
+                {"version": 39, "name": "persona experiments and exposure ledger"},
+                {"version": 40, "name": "scene cast"},
             ],
         )
         self.assertEqual(pending_migrations(()), [

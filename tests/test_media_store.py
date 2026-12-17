@@ -332,9 +332,7 @@ class SqliteMediaStoreTests(MediaStoreContract, unittest.TestCase):
         )
 
     def test_the_previous_schema_gains_the_media_tables_in_place(self):
-        # Both media steps are the newest two on main (v37 store, v38 review
-        # chain), so replaying them onto a database that has the rest of the
-        # ladder must bring both tables back.
+        # Replay from before the v37/v38 media steps to recreate both tables.
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "lares.db")
             SqliteRepository(path).close()
@@ -343,7 +341,7 @@ class SqliteMediaStoreTests(MediaStoreContract, unittest.TestCase):
             connection.execute("DROP TABLE media_assets")
             connection.execute(
                 "DELETE FROM schema_migrations WHERE version >= ?",
-                (SCHEMA_VERSION - 1,),
+                (37,),
             )
             connection.commit()
             connection.close()

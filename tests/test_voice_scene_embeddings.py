@@ -105,7 +105,26 @@ class VoiceSceneEmbeddingTests(unittest.TestCase):
             def embed(self, texts):
                 return [[0.0, 1.0]]
 
-        for provider in (Boom(), Short()):
+        class EmptyVectors:
+            name = "empty-vectors"
+
+            def embed(self, texts):
+                return [[], [], []]
+
+        class MixedDimensions:
+            name = "mixed-dimensions"
+
+            def embed(self, texts):
+                return [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0, 0.0]]
+
+        class NonFinite:
+            name = "non-finite"
+
+            def embed(self, texts):
+                return [[0.0, 1.0], [float("nan"), 0.0], [0.0, 1.0]]
+
+        for provider in (Boom(), Short(), EmptyVectors(), MixedDimensions(),
+                         NonFinite()):
             with patch("lares.embeddings.build_provider", return_value=provider):
                 code, out, err = self.run_cli("--embeddings", "--json")
             self.assertEqual(code, 2)

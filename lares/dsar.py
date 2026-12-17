@@ -22,9 +22,10 @@ ERASE_COVERED: Dict[str, str] = {
     "memory_embeddings": "embeddings",
     "conversations": "conversations",
     "messages": "messages",
-    # #33 P30a: a scene belongs to its conversation; erase selects it through
-    # the conversation ids it removes.
+    # #33 P30a: a scene belongs to its conversation and a membership to its
+    # scene; erase selects both through the conversation ids it removes.
     "scenes": "scenes",
+    "scene_members": "scene_members",
     "relationships": "relationships",
     # #29: one erase counter covers the state row and its deltas.
     "relationship_events": "relationships",
@@ -82,6 +83,8 @@ ERASE_COVERED: Dict[str, str] = {
     # #46: a decision is about the uploader's asset. Erase removes the chain
     # before the asset it points at; the reviewer is staff, not the subject.
     "media_reviews": "media_reviews",
+    # #28: experiment exposure rows name a conversation and go with it.
+    "persona_exposures": "conversations",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -129,6 +132,10 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
     "persona_versions": (
         "character-owned immutable spec history; no user_id column and a "
         "subject erase has no row to select (#28)"
+    ),
+    "persona_experiments": (
+        "character-owned immutable experiment definitions; no user_id column "
+        "and a subject erase has no row to select (#28)"
     ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
     # #27 P24a: exemplar text is keyed by character_id and carries no user_id,
@@ -218,6 +225,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "scenes": (
         "scene bookkeeping (conversation, world, turn policy); its transcript is "
         "already exported under conversations (#33 P30a)"
+    ),
+    "scene_members": (
+        "cast join rows (scene, character, role); both sides are ids the "
+        "envelope already carries and the row holds no subject content "
+        "(#33 P30a)"
     ),
     # P53a: the replay record derives from the messages and retrieval snapshot
     # already exported, and its prompt can quote a shared relic, so a second
@@ -316,6 +328,14 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "immutable character-owned spec history; it has no user linkage, so "
         "there is nothing to return for one subject (#28)"
     ),
+    "persona_experiments": (
+        "immutable character-owned experiment definitions; no user linkage, "
+        "so there is nothing to return for one subject (#28)"
+    ),
+    "persona_exposures": (
+        "per-conversation arm assignment erased with the conversation; it "
+        "carries ids and hashes, not subject content (#28)"
+    ),
     # #30: world data is shared scene material, not one subject's record. No
     # world export API exists yet; `lares world show` is the follow-up.
     "worlds": "tenant-owned world name; belongs to no single subject (#30)",
@@ -410,6 +430,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "scenes": (
         "scenes: erase clears them with the conversation they belong to; the "
         "transcript is already in the conversations section (#33 P30a)"
+    ),
+    "scene_members": (
+        "scene_members: erase clears them with their scenes; the pair is turn "
+        "routing, not part of the subject record (#33 P30a)"
     ),
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
     "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",

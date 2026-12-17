@@ -3,12 +3,29 @@
 import io
 import json
 import logging
+import os
+import tempfile
 import unittest
+from unittest import mock
 
+from lares.cli import main
+from lares.errors import BadRequest
 from lares.observability import JsonFormatter, PlainFormatter, log_event
-from lares.pii import _valid_cn_id, detect, redact
-from lares.repository import InMemoryRepository
+from lares.pii import (
+    _valid_cn_id,
+    detect,
+    evaluate_corpora,
+    redact,
+    scan_lines,
+    scan_records,
+)
+from lares.repository import InMemoryRepository, SqliteRepository
 from lares.tracing import TraceCollector
+from lares.usage_report import parse_window
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+POSITIVE = os.path.join(HERE, "fixtures", "pii_positive.jsonl")
+BENIGN = os.path.join(HERE, "fixtures", "pii_benign.jsonl")
 
 CANARIES = {
     "email": "canary@example.com",
@@ -95,6 +112,15 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(exports, text)
         with self.assertRaises(ValueError):
             redact(text, "no-such-surface")
+
+    def test_committed_corpora_meet_recall_and_false_positive_floors(self):
+        report = evaluate_corpora(POSITIVE, BENIGN)
+        self.assertTrue(report["recall_ok"], report["recall"])
+        self.assertTrue(report["fpr_ok"], report)
+        for pii_class, value in report["recall"].items():
+            self.assertGreaterEqual(value, 0.95, pii_class)
+        self.assertLess(report["fpr"], 0.02)
+        self.assertGreater(report["benign"], 0)
 
 
 class LogRedactionTests(unittest.TestCase):
@@ -225,6 +251,217 @@ class TraceRedactionTests(unittest.TestCase):
         for value in CANARIES.values():
             self.assertNotIn(value, raw)
         self.assertIn("[redacted:iban:5432]", raw)
+
+
+class AuditCliTests(unittest.TestCase):
+    def _run(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            code = main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_scanner_returns_counts_never_the_match(self):
+        report = scan_lines([json.dumps({"message": CANARIES["email"]})])
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["residual"], {"email": 1})
+        self.assertNotIn(CANARIES["email"], json.dumps(report))
+        self.assertEqual(scan_records([{"clean": "nothing here"}])["total"], 0)
+
+    def test_logs_scan_reports_zero_for_redacted_canaries(self):
+        stream = io.StringIO()
+        logger = logging.getLogger("lares.test.pii.cli")
+        logger.handlers[:] = []
+        logger.propagate = False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(JsonFormatter())
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        for value in CANARIES.values():
+            log_event(logger, "value %s", contact=value)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.log")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(stream.getvalue())
+            code, out, err = self._run(
+                ["audit", "pii", "--surface", "logs", "--input", path, "--json"]
+            )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["surface"], "logs")
+        self.assertEqual(report["total"], 0)
+        self.assertEqual(report["residual"], {})
+        self.assertGreater(report["records"], 0)
+
+    def test_scan_records_applies_since_to_iso_and_created_at(self):
+        rows = [
+            {"ts": "2026-12-01T00:00:00Z", "message": CANARIES["email"]},
+            {"ts": "2026-12-02T00:00:00Z", "message": "clean"},
+            {"created_at": "2026-12-03T00:00:00+00:00", "message": CANARIES["email"]},
+            {"created_at": "2026-12-01T12:00:00", "message": CANARIES["email"]},
+        ]
+        report = scan_records(rows, since=parse_window("2026-12-02"))
+        self.assertEqual(report["records"], 2)
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["residual"], {"email": 1})
+
+    def test_scan_records_skips_undated_plain_lines_with_since(self):
+        report = scan_lines(
+            [
+                "2026-12-01 00:00:00 INFO raw " + CANARIES["email"],
+                json.dumps({"message": CANARIES["email"]}),
+            ],
+            since=parse_window("2026-12-02"),
+        )
+        self.assertEqual(report, {"records": 0, "total": 0, "residual": {}})
+
+    def test_scan_records_rejects_a_malformed_timestamp_with_since(self):
+        with self.assertRaises(BadRequest):
+            scan_records(
+                [{"ts": "not-a-time", "message": CANARIES["email"]}],
+                since=parse_window("2026-12-02"),
+            )
+
+    def test_logs_scan_applies_since_to_iso_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "iso.log")
+            rows = [
+                {"ts": "2026-12-01T00:00:00Z", "message": CANARIES["email"]},
+                {"ts": "2026-12-02T00:00:00Z", "message": "clean"},
+                {"created_at": "2026-12-03T00:00:00Z", "message": CANARIES["email"]},
+            ]
+            with open(path, "w", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row) + "\n")
+            code, out, err = self._run(
+                [
+                    "audit", "pii", "--surface", "logs", "--input", path,
+                    "--since", "2026-12-02", "--json",
+                ]
+            )
+        self.assertEqual(code, 1, err)
+        report = json.loads(out)
+        self.assertEqual(report["records"], 2)
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["residual"], {"email": 1})
+
+    def test_logs_scan_rejects_trace_only_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "logs.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"message": "clean"}) + "\n")
+            code, out, err = self._run(
+                [
+                    "audit", "pii", "--surface", "logs", "--input", path,
+                    "--limit", "1",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--limit is only valid with --surface traces", err)
+
+    def test_traces_scan_rejects_logs_only_input(self):
+        code, out, err = self._run(
+            ["audit", "pii", "--surface", "traces", "--input", "x.jsonl"]
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--input is only valid with --surface logs", err)
+
+    def test_logs_scan_is_nonzero_when_a_raw_value_remains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.log")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps({"message": "raw " + CANARIES["email"]}) + "\n"
+                )
+            code, out, err = self._run(
+                ["audit", "pii", "--surface", "logs", "--input", path]
+            )
+        self.assertEqual(code, 1, err)
+        self.assertIn("1 residual", out)
+        self.assertIn("email 1", out)
+
+    def test_corpus_scan_prints_recall_and_fpr(self):
+        code, out, err = self._run(
+            [
+                "audit",
+                "pii",
+                "--corpus",
+                "--positive",
+                POSITIVE,
+                "--benign",
+                BENIGN,
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["recall_ok"])
+        self.assertTrue(report["fpr_ok"])
+        self.assertEqual(report["false_positives"], 0)
+        self.assertEqual(
+            set(report["recall"]),
+            {"email", "phone", "card", "gov_id", "iban"},
+        )
+
+        code, out, _ = self._run(
+            ["audit", "pii", "--corpus", "--positive", POSITIVE, "--benign", BENIGN]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("recall email", out)
+        self.assertIn("fpr", out)
+
+    def test_traces_scan_reads_stored_turn_traces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repository = SqliteRepository(path)
+            collector = TraceCollector(
+                repository,
+                turn_id="conv_1:0",
+                trace_id="b" * 32,
+                tenant_id="default",
+                user_id="u1",
+                conversation_id="conv_1",
+            )
+            with collector.span("chat.turn", {"note": CANARIES["email"]}):
+                pass
+            collector.finish()
+            repository.close()
+
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            with mock.patch.dict(os.environ, env):
+                code, out, err = self._run(
+                    ["audit", "pii", "--surface", "traces", "--json"]
+                )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["surface"], "traces")
+        self.assertEqual(report["total"], 0)
+        self.assertEqual(report["residual"], {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repository = SqliteRepository(path)
+            collector = TraceCollector(
+                repository,
+                turn_id="conv_1:0",
+                trace_id="c" * 32,
+                tenant_id="default",
+                user_id="u1",
+                conversation_id="conv_1",
+            )
+            with collector.span("chat.turn", {"note": "clean"}):
+                pass
+            collector.finish()
+            repository.close()
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            with mock.patch.dict(os.environ, env):
+                code, out, err = self._run(
+                    ["audit", "pii", "--surface", "traces", "--limit", "0",
+                     "--json"]
+                )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["records"], 0)
 
 
 if __name__ == "__main__":

@@ -97,7 +97,7 @@ class GeneratedSurfaceTests(unittest.TestCase):
             sys.path.remove(str(SDK))
         operations = self.gen.build_operations(self.spec)
         operations_md = (SDK / "OPERATIONS.md").read_text(encoding="utf-8")
-        self.assertEqual(len(operations), 72)  # + four media routes on 68
+        self.assertEqual(len(operations), 80)  # + scene turn route on 79
         for operation in operations:
             with self.subTest(operation=operation.name):
                 self.assertTrue(callable(getattr(LaresClient, operation.name, None)))
@@ -222,6 +222,24 @@ class BidirectionalRouteTests(unittest.TestCase):
         for path in ("/v1/auth/me", "/v1/admin/stats"):
             with self.subTest(path=path):
                 self.assertIn(path, self.spec["paths"])
+
+    def test_the_scene_turn_route_is_dispatched_and_specified(self):
+        # #717: the served scene-turn route and its OpenAPI operation must
+        # land in the same slice (positive dispatch-vs-spec check).
+        self.assertIn("/v1/scenes/{scene_id}/turns", dispatch_paths())
+        operation = self.spec["paths"]["/v1/scenes/{sceneId}/turns"]["post"]
+        undocumented, unserved = self.gen.route_gaps(
+            self.spec["paths"],
+            dispatch_paths(),
+            server_only=SERVER_ONLY_PATHS,
+        )
+        self.assertNotIn("/v1/scenes/{}/turns", undocumented)
+        self.assertNotIn("/v1/scenes/{}/turns", unserved)
+        self.assertEqual(operation["summary"], "Run a scene turn")
+        schema = operation["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]
+        self.assertEqual(schema["$ref"], "#/components/schemas/SceneTurnReply")
 
 
 class BulkScopeSpecTests(unittest.TestCase):

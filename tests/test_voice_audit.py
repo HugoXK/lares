@@ -115,6 +115,56 @@ class VoiceAuditTests(unittest.TestCase):
         self.assertNotIn("\x1b[2J", out)
         self.assertIn("\\x1b", out)
 
+    def test_the_scan_is_bounded_to_the_character_before_the_limit(self):
+        repo = SqliteRepository(self.path)
+        try:
+            for _ in range(10):
+                self.decide(repo, "voice_exemplars", "chr_other", "t1", "newer")
+            # Same-character decisions of another action must not crowd out
+            # the voice actions either.
+            for _ in range(10):
+                self.decide(repo, "retrieval", "chr_voice", "t1", "retrieved")
+        finally:
+            repo.close()
+        with patch.object(cli, "DECISION_SCAN_LIMIT", 5):
+            code, out, err = self.run_cli(
+                "audit", "--character", "chr_voice", "--limit", "1", "--json"
+            )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(len(payload["decisions"]), 1)
+        self.assertEqual(payload["decisions"][0]["subject"], "chr_voice")
+        self.assertEqual(payload["scanned"], 3)
+        self.assertFalse(payload["truncated"])
+
+    def test_a_zero_or_negative_limit_returns_no_decisions(self):
+        for limit in ("0", "-3"):
+            code, out, err = self.run_cli(
+                "audit", "--character", "chr_voice", "--limit", limit, "--json"
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["decisions"], [])
+        code, out, _ = self.run_cli(
+            "audit", "--character", "chr_voice", "--limit", "0"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("decisions: 0", out)
+
+    def test_a_reached_scan_cap_is_reported_as_truncated(self):
+        with patch.object(cli, "DECISION_SCAN_LIMIT", 3):
+            code, out, err = self.run_cli(
+                "audit", "--character", "chr_voice", "--limit", "1", "--json"
+            )
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(len(payload["decisions"]), 1)
+            self.assertTrue(payload["truncated"])
+            code, out, err = self.run_cli(
+                "audit", "--character", "chr_voice", "--limit", "1"
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("scan cap reached", err)
+
     def test_a_missing_character_or_tenant_is_refused(self):
         code, out, _ = self.run_cli("audit", "--character", "chr_missing", "--json")
         self.assertEqual(code, 2)
