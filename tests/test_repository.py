@@ -820,6 +820,25 @@ class RepositoryContract:
              self.repo.list_relationship_events("c_turn0", "u_turn0")],
             ["reset", "repair"])
 
+        # The transition planner has the same duplicate check; a reset event
+        # must not make a real transition at source_turn=0 look like a replay.
+        self.repo.save_relationship(
+            {"character_id": "c_turn0_tx", "user_id": "u_turn0_tx",
+             "trust": 0.7, "updated_at": 1000.0})
+        self.repo.reset_relationship(
+            "c_turn0_tx", "u_turn0_tx", confirmed=True, actor="operator",
+            reason="start over", now=1234.5)
+        transition, state = self.repo.apply_transition(
+            "c_turn0_tx", "u_turn0_tx", "milestone", 0,
+            conversation_id=None, now=1300.0)
+        self.assertTrue(transition.applied)
+        self.assertEqual(transition.reason, "applied")
+        self.assertAlmostEqual(state["trust"], 0.04)
+        self.assertEqual(
+            [event["type"] for event in
+             self.repo.list_relationship_events("c_turn0_tx", "u_turn0_tx")],
+            ["reset", "milestone"])
+
     def test_reset_relationship_requires_confirmation_and_audits_event(self):
         self.repo.save_relationship(
             {"character_id": "c1", "user_id": "u1", "affinity": 0.8,
