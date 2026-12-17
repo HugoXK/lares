@@ -148,3 +148,44 @@ class CascadeTests(unittest.TestCase):
         result = self.cascade([Stage("broken", Stub(RuntimeError("boom")), 50.0, "minor")]).classify("x", {})
         self.assertTrue(result["degraded"])
         self.assertEqual(result["action"], "block")
+
+    def test_an_unknown_risk_class_is_a_stage_failure_not_a_key_error(self):
+        closed = self.cascade(
+            [Stage("odd", Stub({"risk_class": "hate", "score": 0.9}), 50.0, "crisis")]
+        ).classify("x", {})
+        self.assertTrue(closed["degraded"])
+        self.assertEqual(closed["action"], "block")
+
+        open_cascade = self.cascade(
+            [
+                Stage("odd", Stub({"risk_class": "hate", "score": 0.9}), 50.0, "nsfw"),
+                Stage("fast", Stub(), 50.0, "benign"),
+            ]
+        )
+        result = open_cascade.classify("x", {})
+        self.assertTrue(result["degraded"])
+        self.assertNotIn("action", result)
+        self.assertEqual(result["risk_class"], "benign")
+
+    def test_a_non_finite_score_is_a_stage_failure_and_is_not_cached(self):
+        calls = []
+        nan = {"risk_class": "crisis", "score": float("nan"), "labels": []}
+        cascade = self.cascade(
+            [
+                Stage("nan", Stub(nan, calls), 50.0, "nsfw"),
+                Stage("fast", Stub(calls=calls), 50.0, "benign"),
+            ]
+        )
+        first = cascade.classify("x", {})
+        second = cascade.classify("x", {})
+        for result in (first, second):
+            self.assertTrue(result["degraded"])
+            self.assertNotIn("action", result)
+            self.assertEqual(result["risk_class"], "benign")
+        self.assertEqual(len(calls), 4)
+
+        blocked = self.cascade(
+            [Stage("nan", Stub(nan), 50.0, "crisis")]
+        ).classify("x", {})
+        self.assertTrue(blocked["degraded"])
+        self.assertEqual(blocked["action"], "block")

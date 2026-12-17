@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
@@ -159,7 +160,11 @@ class Stage:
 def _result(raw: Optional[Mapping[str, Any]], version: str) -> Dict[str, Any]:
     raw = raw or {}
     score = raw.get("score")
-    valid = isinstance(score, (int, float)) and not isinstance(score, bool)
+    valid = (
+        isinstance(score, (int, float))
+        and not isinstance(score, bool)
+        and math.isfinite(score)
+    )
     return {
         "risk_class": str(raw.get("risk_class") or "benign"),
         "score": float(score) if valid else 0.0,
@@ -215,6 +220,18 @@ class Cascade:
             elapsed_ms = (time.monotonic() - started) * 1000.0
             if failure is None and not isinstance(raw, Mapping):
                 failure = "malformed"
+            if failure is None:
+                raw_class = str(raw.get("risk_class") or "benign")
+                if raw_class not in self.calibration.classes:
+                    failure = "unknown_class"
+            if failure is None:
+                score = raw.get("score")
+                if (
+                    isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and not math.isfinite(score)
+                ):
+                    failure = "non_finite"
             if failure is None and budget is not None and budget > 0 and elapsed_ms > budget:
                 failure = "timeout"
             if failure is not None:
