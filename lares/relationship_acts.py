@@ -70,10 +70,26 @@ _QUOTE_PAIRS = (
     ("\u300e", "\u300f"),
     ("\u00ab", "\u00bb"),
 )
+#: A reporting verb at the end of a clause introduces its quotation as an
+#: object. Only then does a comma/colon between a negation and the quote fail
+#: to split the negation's scope: ``I never said, "..."`` is one clause, while
+#: ``I'm not angry, "you're wrong."`` is two and must still yield ``conflict``.
+_REPORTING_END = re.compile(
+    r"\b(?:said|says?|told(?:\s+(?:you|me|him|her|them|us))?|claimed?|"
+    r"stated?|mentioned?|admitted?|implied|meant?|wrote|writes?)\s*$|"
+    r"(?:说(?:过)?|讲(?:过)?|提到(?:过)?|表示(?:过)?|写道?)\s*$",
+    re.IGNORECASE,
+)
+_QUOTE_TRAIL = " \t\r\n,;:，；：、"
 
 
 def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
-    """Return paired quotation spans as ``(open, close_exclusive)`` tuples."""
+    """Return quotation spans as ``(open, close_exclusive)`` tuples.
+
+    An unclosed quotation runs to the end of the text rather than disappearing:
+    ``I never said, "I'm sorry`` is still a negated reporting clause with a
+    quoted object, not a bare clause break that lets the cue through.
+    """
     spans = []
     for opening, closing in _QUOTE_PAIRS:
         start = 0
@@ -96,6 +112,7 @@ def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
                 # Skip apostrophes inside contractions (I'm, don't, it's).
                 right = text.find(closing, right + 1)
             if right < 0:
+                spans.append((left, len(text)))
                 break
             spans.append((left, right + 1))
             start = right + 1
@@ -109,32 +126,81 @@ def _negated_in_clause(prefix: str) -> bool:
     return bool(_LEADING_NEGATION.search(prefix[cut:]))
 
 
+def _list_tail_stripped(text: str) -> str:
+    """Strip list punctuation/connectors after an already-consumed quote.
+
+    In ``I never said, "a", "b"`` the prefix before the second quote still
+    contains the first quoted object; removing it leaves ``I never said, ,``.
+    Only the clause that introduces the quotation matters for the negation.
+    """
+    trimmed = text.rstrip()
+    while True:
+        updated = trimmed.rstrip(_QUOTE_TRAIL)
+        updated = re.sub(
+            r"(?:^|[\s,;:，；：、])(?:and|or|和|以及|与|还有)\s*$",
+            "",
+            updated,
+            flags=re.IGNORECASE,
+        ).rstrip()
+        if updated == trimmed:
+            return trimmed
+        trimmed = updated
+
+
+def _layer_negated(
+    normalized: str,
+    start: int,
+    end: int,
+    spans: Tuple[Tuple[int, int], ...],
+) -> bool:
+    """Evaluate the clause prefix ``normalized[start:end]`` for negation.
+
+    Quoted material wholly inside the prefix is removed first so a previous
+    quoted object's punctuation cannot split the outer clause. A trailing
+    comma/colon only carries the negation into the quote when the clause is a
+    reporting verb's negated object; any other clause break remains a break.
+    """
+    pieces = []
+    cursor = start
+    for left, right in sorted(spans):
+        if left < start or right > end:
+            continue
+        if left >= cursor:
+            pieces.append(normalized[cursor:left])
+            cursor = right
+    pieces.append(normalized[cursor:end])
+    cleaned = "".join(pieces)
+    if not cleaned.strip():
+        return False
+    stripped = cleaned.rstrip()
+    before = _list_tail_stripped(cleaned)
+    if before != stripped and _REPORTING_END.search(before):
+        return _negated_in_clause(before)
+    return _negated_in_clause(cleaned)
+
+
 def _negated_before(normalized: str, start: int) -> bool:
     """Return whether a leading clause negates the cue starting at ``start``.
 
-    A quotation is a single object of its reporting verb: comma/colon
-    separators inside the quote do not split the negation scope of an outer
-    ``I never said: "..."``, while negations and clause breaks inside a quoted
-    sentence still apply normally to other clauses inside that quote.
+    Every enclosing quotation layer is checked, outermost first, so a nested
+    quote cannot drop an outer ``I never said, 'He said "..."'`` / ``我没说：
+    “他说「...」。”`` negation. Negations and clause breaks inside a quoted
+    sentence still apply normally to clauses inside that quote.
     """
-    prefix = normalized[:start]
-    enclosing = [
-        (left, right)
-        for left, right in _quoted_spans(normalized)
-        if left <= start < right
-    ]
+    spans = _quoted_spans(normalized)
+    enclosing = sorted(
+        [(left, right) for left, right in spans if left <= start < right],
+        key=lambda span: (span[0], -span[1]),
+    )
     if not enclosing:
-        return _negated_in_clause(prefix)
+        return _negated_in_clause(normalized[:start])
 
-    quote_open, _ = max(enclosing, key=lambda span: span[0])
-    outside = prefix[:quote_open].rstrip()
-    # A comma/colon introducing the quotation is the reporting verb's object,
-    # not a clause break between the negation and the quoted cue.
-    while outside.endswith((",", ":")):
-        outside = outside[:-1].rstrip()
-    if _negated_in_clause(outside):
-        return True
-    return _negated_in_clause(prefix[quote_open + 1:])
+    segment_start = 0
+    for left, _ in enclosing:
+        if _layer_negated(normalized, segment_start, left, spans):
+            return True
+        segment_start = left + 1
+    return _layer_negated(normalized, segment_start, start, spans)
 
 
 def _unnegated_search(pattern: Pattern[str], normalized: str) -> Optional[Any]:

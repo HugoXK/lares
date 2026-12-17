@@ -104,6 +104,19 @@ class DialogueActTests(unittest.TestCase):
             "我没说：‘对不起，我错了。’",
             "我们做到了。",
             "我们做到了！",
+            # Nested quotations keep the outer negation at every depth.
+            'I never said, \'He said "I\'m sorry."\'',
+            "I never said: \"He said, 'I'm sorry.'\"",
+            "我没说：\"他说「我恨你」。\"",
+            "我没说：“他说「我恨你」。”",
+            # Parallel quoted objects share the negated reporting clause.
+            'I never said, "I\'m sorry", "I hate you."',
+            "我没说：“对不起”，“我恨你。”",
+            # An unclosed quotation still is the negated reporting object and
+            # must not leak a repair cue or consume the repair window.
+            'I never said, "I\'m sorry',
+            'I never said: "I\'m sorry, I was wrong',
+            "我没说：“对不起，我错了",
         ):
             with self.subTest(text=neutral):
                 self.assertIsNone(classify_dialogue_act(neutral))
@@ -124,6 +137,25 @@ class DialogueActTests(unittest.TestCase):
         )
         self.assertEqual(classify_dialogue_act("我说：‘对不起，我错了。’").name, "apology")
         self.assertEqual(classify_dialogue_act("纪念日快乐！").name, "milestone")
+        self.assertEqual(
+            classify_dialogue_act('I said, \'He said "I\'m sorry."\'').name,
+            "apology",
+        )
+        self.assertEqual(
+            classify_dialogue_act("我说：“他说「对不起」。”").name, "apology",
+        )
+        self.assertEqual(
+            classify_dialogue_act('I said, "I\'m sorry').name, "apology",
+        )
+        # Over-suppression regression: the comma after a non-reporting clause
+        # is a clause break, so the quoted conflict cue still classifies.
+        self.assertEqual(
+            classify_dialogue_act('I\'m not angry, "you\'re wrong."').name,
+            "conflict",
+        )
+        self.assertEqual(
+            classify_dialogue_act("我没生气，“你错了。”").name, "conflict",
+        )
 
     def test_invalid_input_is_rejected_and_length_is_bounded(self):
         for bad in (None, 7, ["sorry"]):
@@ -223,6 +255,10 @@ class DialogueActServiceTests(unittest.TestCase):
             'I never said, "I hate you, you\'re stupid."',
             "我没说：\"对不起，我错了。\"",
             "我没说：“我恨你，你真没用。”",
+            'I never said, \'He said "I\'m sorry."\'',
+            "我没说：“他说「我恨你」。”",
+            'I never said, "I\'m sorry',
+            "我没说：“对不起，我错了",
         )
         for turn, text in enumerate(probes, start=2):
             with self.subTest(text=text):
