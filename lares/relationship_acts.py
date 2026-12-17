@@ -51,6 +51,36 @@ def _compile(*patterns: str) -> Tuple[Pattern[str], ...]:
     return tuple(re.compile(pattern, re.IGNORECASE) for pattern in patterns)
 
 
+#: A negation marker only governs cues in the same clause, so a cue after a
+#: clause break or contrastive conjunction is still classified.
+_CLAUSE_SEPARATORS = re.compile(
+    r"[,.;:!?;\n]|\b(?:but|however|though|although|yet)\b|(?:但是|可是|不过|然而|但)"
+)
+_LEADING_NEGATION = re.compile(
+    r"\b(?:not|never|no|none|nobody|nothing|nowhere|neither|nor|cannot|"
+    r"can't|won't|wouldn't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|"
+    r"haven't|hasn't|hadn't|shouldn't|couldn't|mustn't|mightn't|ain't)\b|"
+    r"(?:不|没|未|别|莫|勿|无|非)"
+)
+
+
+def _negated_before(normalized: str, start: int) -> bool:
+    """Return whether a leading clause negates the cue starting at ``start``."""
+    prefix = normalized[:start]
+    cut = 0
+    for separator in _CLAUSE_SEPARATORS.finditer(prefix):
+        cut = separator.end()
+    return bool(_LEADING_NEGATION.search(prefix[cut:]))
+
+
+def _unnegated_search(pattern: Pattern[str], normalized: str) -> Optional[Any]:
+    """Find the first occurrence of ``pattern`` not preceded by a negation."""
+    for matched in pattern.finditer(normalized):
+        if not _negated_before(normalized, matched.start()):
+            return matched
+    return None
+
+
 DIALOGUE_ACT_RULES: Tuple[DialogueActRule, ...] = (
     DialogueActRule(
         "promise_broken", "promise_broken", 70,
@@ -84,21 +114,21 @@ DIALOGUE_ACT_RULES: Tuple[DialogueActRule, ...] = (
     DialogueActRule(
         "milestone", "milestone", 30,
         _compile(
-            r"\b(?:happy anniversary|our anniversary|our first (?:date|meeting|kiss)|thank you for (?:everything|being there|staying|always being there)|i(?:'ll| will) never forget (?:this|tonight|today)|we made it|i love you)\b",
+            r"\b(?:happy anniversary|our anniversary|our first (?:date|meeting|kiss)|thank you for (?:everything|being there|staying|always being there)|i(?:'ll| will) never forget (?:this|tonight|today)|i love you)\b",
             r"(?:纪念日快乐|我们的纪念日|谢谢你(?:一直)?(?:陪着我|为我做的一切|在我身边)|我不会忘记(?:今天|今晚|这一刻)|我们做到了|我爱你|认识你真好)",
         ),
     ),
     DialogueActRule(
         "vulnerability", "vulnerability", 20,
         _compile(
-            r"\b(?:i(?:'m| am) (?:so |really |a little )?(?:scared|afraid|anxious|worried|lonely|hurt|sad|vulnerable|exhausted|overwhelmed)|i feel (?:scared|afraid|anxious|lonely|hurt|sad|overwhelmed)|i need (?:you|a friend|someone to talk to)|i trust you|i want to tell you something)\b",
-            r"(?:我(?:很|好|有点|真的)?(?:害怕|难过|伤心|焦虑|孤独|寂寞|委屈|脆弱)|我(?:有点|很|好)?累|我信任你|我需要你|我想跟你说个心事|我想告诉你一件事)",
+            r"\b(?:i(?:'m| am) (?:so |really |a little )?(?:scared|afraid|anxious|worried|lonely|hurt|sad|vulnerable|exhausted|overwhelmed)|i feel (?:scared|afraid|anxious|lonely|hurt|sad|overwhelmed)|i need (?:you|a friend|someone)(?: to talk to)?(?=\s*(?:[.,!?;:]|$))|i trust you|i want to tell you something)\b",
+            r"(?:我(?:很|好|有点|真的)?(?:害怕|难过|伤心|焦虑|孤独|寂寞|委屈|脆弱)|我(?:有点|很|好)?累|我信任你|我需要你(?=\s*(?:[.,!?;:，。！？；：]|$))|我想跟你说个心事|我想告诉你一件事)",
         ),
     ),
     DialogueActRule(
         "apology", "repair", 10,
         _compile(
-            r"\b(?:i(?:'m| am) (?:so |really |truly )?sorry|i apologi[sz]e|my apologies|forgive me|let'?s make (?:up|peace)|i want to (?:repair|fix) (?:this|us|things)|i was wrong|i didn'?t mean (?:it|to hurt you))\b",
+            r"\b(?:i(?:'m| am) (?:so |really |truly )?sorry|i apologi[sz]e|my apologies|forgive me|let'?s make (?:up|peace)|i want to (?:repair|fix) (?:us|things|(?:this|our) (?:relationship|marriage|friendship))|i was wrong|i didn'?t mean (?:it|to hurt you))\b",
             r"(?:对不起|抱歉|我错了|原谅我|我们和好吧|我来道歉|向你道歉|我不该那样说|我不是故意的)",
         ),
     ),
@@ -123,7 +153,7 @@ def classify_dialogue_act(text: Any) -> Optional[DialogueAct]:
         return None
     for rule in DIALOGUE_ACT_RULES:
         for pattern in rule.patterns:
-            matched = pattern.search(normalized)
+            matched = _unnegated_search(pattern, normalized)
             if matched:
                 return DialogueAct(rule.act, rule.event_type, matched.group(0),
                                    rule.priority)

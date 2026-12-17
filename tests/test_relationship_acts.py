@@ -65,6 +65,29 @@ class DialogueActTests(unittest.TestCase):
         self.assertEqual(classify_dialogue_act("I'm sorry, but you're wrong.").name, "conflict")
         self.assertEqual(classify_dialogue_act("对不起，我恨你。").name, "boundary_violation")
 
+    def test_leading_negation_and_ambiguous_cues_yield_no_act(self):
+        for neutral in (
+            "I'm not saying you're wrong.",
+            "I never said I hate you.",
+            "I don't think you're stupid.",
+            "我没说你错了。",
+            "We made it to the airport.",
+            "I need you to send me the file.",
+            "I want to fix this bug in the build.",
+            "I never said I'm sorry.",
+            "我没说对不起。",
+        ):
+            with self.subTest(text=neutral):
+                self.assertIsNone(classify_dialogue_act(neutral))
+        self.assertEqual(classify_dialogue_act("I want to fix us.").name, "apology")
+        self.assertEqual(classify_dialogue_act("I want to repair our relationship.").name, "apology")
+        self.assertEqual(classify_dialogue_act("I need someone to talk to.").name, "vulnerability")
+        self.assertEqual(classify_dialogue_act("I need you.").name, "vulnerability")
+        self.assertEqual(classify_dialogue_act("我需要你。").name, "vulnerability")
+        self.assertIsNone(classify_dialogue_act("我需要你帮我发文件。"))
+        self.assertEqual(classify_dialogue_act("I don't hate you, but I'm sorry.").name, "apology")
+        self.assertEqual(classify_dialogue_act("I'm not angry, you're wrong.").name, "conflict")
+
     def test_invalid_input_is_rejected_and_length_is_bounded(self):
         for bad in (None, 7, ["sorry"]):
             with self.subTest(bad=bad):
@@ -145,6 +168,41 @@ class DialogueActServiceTests(unittest.TestCase):
         self.assertEqual(self.app.repo.list_relationship_events(self.cid, "stranger"), [])
         record = self.decisions("relationship_dialogue_act")[result["classification_decision_id"]]
         self.assertEqual((record["outcome"], record["scores"], record["policy_version"]), ("no_dialogue_act", {}, DIALOGUE_ACT_POLICY_VERSION))
+
+    def test_negated_and_ambiguous_text_does_not_apply_or_consume_repair_window(self):
+        harm = self.app.apply_dialogue_act(
+            self.cid, "keeper", "Shut up!", 1,
+            conversation_id=self.conv, now=1000.0)
+        self.assertTrue(harm["applied"])
+        probes = (
+            "I'm not saying you're wrong.",
+            "I never said I hate you.",
+            "I don't think you're stupid.",
+            "我没说你错了。",
+            "We made it to the airport.",
+            "I need you to send me the file.",
+            "I want to fix this bug in the build.",
+        )
+        for turn, text in enumerate(probes, start=2):
+            with self.subTest(text=text):
+                result = self.app.apply_dialogue_act(
+                    self.cid, "keeper", text, turn,
+                    conversation_id=self.conv, now=1060.0)
+                self.assertEqual(
+                    (result["act"], result["applied"], result["reason"],
+                     result["decision_id"]),
+                    (None, False, "no_dialogue_act", None))
+                self.assertEqual(
+                    (result["state"]["trust"], result["state"]["tension"]),
+                    (harm["state"]["trust"], harm["state"]["tension"]))
+        events = self.app.repo.list_relationship_events(self.cid, "keeper")
+        self.assertEqual([event["type"] for event in events], ["boundary_violation"])
+        repair = self.app.apply_dialogue_act(
+            self.cid, "keeper", "I'm sorry.", 20,
+            conversation_id=self.conv, now=1060.0)
+        self.assertEqual((repair["act"], repair["type"], repair["applied"]),
+                         ("apology", "repair", True))
+        self.assertAlmostEqual(repair["state"]["trust"], 0.45)
 
     def test_replay_and_invalid_inputs_are_rejected(self):
         first = self.app.apply_dialogue_act(
