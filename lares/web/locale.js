@@ -47,6 +47,7 @@
   "edit.save": ["Save changes", "保存更改"],
   "edit.saving": ["Saving changes…", "正在保存更改…"],
   "edit.saved": ["Changes saved.", "更改已保存。"],
+  "edit.structured": ["Structured canon is managed through the API; this editor is read-only.", "结构化 canon 通过 API 管理；此编辑器为只读。"],
   "edit.threshold": ["Drift alarm threshold (0.1–20)", "漂移告警阈值（0.1–20）"],
   "drift.status": ["EWMA {ewma} · samples {samples} · baseline {baseline} · {state}", "EWMA {ewma} · 样本 {samples} · 基线 {baseline} · {state}"],
   "drift.alarm": ["alarm", "告警"],

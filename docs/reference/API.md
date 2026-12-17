@@ -173,6 +173,18 @@ Write one relic with turn provenance
 
 **Responses**: `201`, `400`, `404`
 
+## POST /v1/characters/{characterId}/persona/upgrade
+
+Preview or apply a bulk persona upgrade
+
+Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`
+
 ## GET /v1/conversations
 
 List conversations
@@ -720,4 +732,14 @@ Forget a relic as an agent tool
 Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.
 
 **Responses**: `200`, `400`, `403`
+
+## GET /v1/worlds/{worldId}/facts
+
+One world's facts for the caller's tenant (operator read)
+
+**Parameters**
+
+- `worldId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
 

@@ -37,7 +37,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
 | GET | `/v1/characters/:id` | character summary + persona detail |
-| PATCH | `/v1/characters/:id` | edit canon or `drift_threshold`; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
+| PATCH | `/v1/characters/:id` | edit a Lar or its `drift_threshold`; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
@@ -57,6 +57,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
 | POST | `/v1/conversations/:id/persona` | switch persona version (compare-and-set, audited) |
+| POST | `/v1/characters/:id/persona/upgrade` | preview or apply a bulk persona upgrade with a signed token |
 | PATCH | `/v1/memories/:id` | correct a relic (supersede) |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |
@@ -71,6 +72,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/memories/do-not-remember` | add an admission rule |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove an admission rule |
 | GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
+| GET | `/v1/worlds/:worldId/facts` | operator read: one world's facts in timeline order with visibility and validity window |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
 | GET | `/v1/events` | life-log events; `session_id=`, `limit=` |
@@ -426,6 +428,10 @@ session. The endpoint is not an anonymous login form.
 - Characters and conversations are tenant-scoped. A cross-tenant read returns
   `404`, not `403`, so existence is not leaked.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.
+- `GET /v1/worlds/:worldId/facts` is an operator read: a session needs the
+  `admin` role and an API key needs the `world:read` scope (or `admin`). It
+  returns `private` and `secret` fact text, and a world in another tenant is
+  `404`, not `403`, so existence is not leaked.
 - `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role;
   the `auth.session.issued` class is operator-only.
 

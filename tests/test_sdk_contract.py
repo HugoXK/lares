@@ -143,6 +143,20 @@ class InProcessContractTests(unittest.TestCase):
                 },
             }
         )
+        world = self.app.repo.save_world(
+            {"id": "wld_sdk", "tenant_id": "default", "name": "Ashfall"}
+        )
+        self.app.repo.save_world_fact(
+            {
+                "id": "wfact_sdk",
+                "world_id": world["id"],
+                "fact": "The river is frozen.",
+                "visibility": "public",
+                "valid_from": 0.0,
+                "valid_to": None,
+            },
+            tenant_id="default",
+        )
         return {
             "get_health": lambda: c.get_health(),
             "get_ready": lambda: c.get_ready(),
@@ -192,6 +206,12 @@ class InProcessContractTests(unittest.TestCase):
                     conversation_id=conversation_id
                 )
             ),
+            "post_characters_by_character_id_persona_upgrade": (
+                lambda: c.post_characters_by_character_id_persona_upgrade(
+                    character_id=character_id,
+                    body={"persona_version_id": persona_version_id},
+                )
+            ),
             "post_conversations_by_conversation_id_persona": (
                 lambda: c.post_conversations_by_conversation_id_persona(
                     conversation_id=conversation_id,
@@ -228,6 +248,9 @@ class InProcessContractTests(unittest.TestCase):
             ),
             "get_proactive": lambda: c.get_proactive(character_id=character_id),
             "get_events": lambda: c.get_events(),
+            "get_worlds_by_world_id_facts": lambda: c.get_worlds_by_world_id_facts(
+                world_id=world["id"]
+            ),
             "post_billing_subscribe": lambda: c.post_billing_subscribe(
                 body={"user_id": "keeper", "plan": "plus"}
             ),
