@@ -155,7 +155,7 @@ class ChecksumMigrationTests(unittest.TestCase):
             "fc5f8ff8db0e49e9c853467e9a99dfa07941acea49e4a210b8b52012b24b5040",
         )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 39)
+        self.assertEqual(SCHEMA_VERSION, 40)
         # v37 (#46): the media quarantine store, pinned by its own literal so
         # appending it cannot hide behind the registry digest map.
         self.assertEqual(
@@ -169,6 +169,8 @@ class ChecksumMigrationTests(unittest.TestCase):
         )
         # v39 (#28): persona experiment definitions and exposure ledger.
         self.assertEqual(rows[38]["checksum"], "71518b957d1e2697b948c600c9978ef625ad4150fdad84ac69c13534751b73ab")
+        # v40 (#33): the scene cast join table.
+        self.assertEqual(rows[39]["checksum"], "367c87ba8624a40bf889a4d2d61ab926a0518fe22bd34aa6b64fdad468d1ef9a")
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

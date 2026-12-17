@@ -443,6 +443,15 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_scenes_conversation "
     "ON scenes(conversation_id)",
     """
+    CREATE TABLE IF NOT EXISTS scene_members (
+        scene_id TEXT NOT NULL, character_id TEXT NOT NULL,
+        role TEXT NOT NULL, joined_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (scene_id, character_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_scene_members_character "
+    "ON scene_members(character_id)",
+    """
     CREATE TABLE IF NOT EXISTS inbox_items (
         id TEXT PRIMARY KEY,
         decision_id TEXT NOT NULL,
@@ -536,7 +545,7 @@ TRUNCATE_TABLES = (
     "memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, proactive_deliveries, scenes, "
-    "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
+    "scene_members, inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
     "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
     "world_facts, character_knowledge, relationship_events, "
     "audit_ledger, voice_exemplars, media_assets, media_reviews, "
@@ -3450,6 +3459,13 @@ class PostgresRepository(SqliteRepository):
                 "DELETE FROM stream_frames WHERE EXISTS ("
                 "SELECT 1 FROM conversations c WHERE c.user_id = %s AND "
                 "left(stream_frames.turn_id, length(c.id) + 1) = c.id || ':')",
+                (user_id,),
+            ),
+            (
+                "scene_members",
+                "DELETE FROM scene_members WHERE scene_id IN "
+                "(SELECT id FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s))",
                 (user_id,),
             ),
             (

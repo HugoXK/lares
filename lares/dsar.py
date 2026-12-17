@@ -22,9 +22,10 @@ ERASE_COVERED: Dict[str, str] = {
     "memory_embeddings": "embeddings",
     "conversations": "conversations",
     "messages": "messages",
-    # #33 P30a: a scene belongs to its conversation; erase selects it through
-    # the conversation ids it removes.
+    # #33 P30a: a scene belongs to its conversation and a membership to its
+    # scene; erase selects both through the conversation ids it removes.
     "scenes": "scenes",
+    "scene_members": "scene_members",
     "relationships": "relationships",
     # #29: one erase counter covers the state row and its deltas.
     "relationship_events": "relationships",
@@ -225,6 +226,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "scene bookkeeping (conversation, world, turn policy); its transcript is "
         "already exported under conversations (#33 P30a)"
     ),
+    "scene_members": (
+        "cast join rows (scene, character, role); both sides are ids the "
+        "envelope already carries and the row holds no subject content "
+        "(#33 P30a)"
+    ),
     # P53a: the replay record derives from the messages and retrieval snapshot
     # already exported, and its prompt can quote a shared relic, so a second
     # copy would leak another person's memory (#56).
@@ -424,6 +430,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "scenes": (
         "scenes: erase clears them with the conversation they belong to; the "
         "transcript is already in the conversations section (#33 P30a)"
+    ),
+    "scene_members": (
+        "scene_members: erase clears them with their scenes; the pair is turn "
+        "routing, not part of the subject record (#33 P30a)"
     ),
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
     "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",

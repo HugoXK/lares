@@ -1229,6 +1229,19 @@ _V39_PERSONA_EXPERIMENTS_STATEMENTS = (
     "ON persona_exposures(conversation_id, created_at)",
 )
 POSTGRES_V39_PERSONA_EXPERIMENTS = _V39_PERSONA_EXPERIMENTS_STATEMENTS
+
+# P30a (#33): the cast is a join row; ``role`` is free text the turn picker
+# reads, and the primary key makes re-joining a character idempotent.
+_V40_SCENE_MEMBER_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS scene_members ("
+    "scene_id TEXT NOT NULL, character_id TEXT NOT NULL, role TEXT NOT NULL, "
+    "joined_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (scene_id, character_id))",
+    "CREATE INDEX IF NOT EXISTS idx_scene_members_character "
+    "ON scene_members(character_id)",
+)
+MIGRATION_V40_SCENE_MEMBERS = ";\n".join(_V40_SCENE_MEMBER_STATEMENTS) + ";"
+POSTGRES_V40_SCENE_MEMBERS = _V40_SCENE_MEMBER_STATEMENTS
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -2324,6 +2337,21 @@ def _scenes_exist(conn: Any) -> None:
         raise RuntimeError("v27 did not build scenes")
 
 
+def _scene_members_exist(conn: Any) -> None:
+    """v40 post-check: the step recorded last really built ``scene_members``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "scene_members" not in names:
+        raise RuntimeError("v40 did not build scene_members")
+
+
 def _inbox_items_exist(conn: Any) -> None:
     """v28 post-check: the step recorded last really built ``inbox_items``."""
 
@@ -2383,7 +2411,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2627,6 +2655,13 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V39_PERSONA_EXPERIMENTS,),
         POSTGRES_V39_PERSONA_EXPERIMENTS,
         check_fn=_persona_experiments_exist,
+    ),
+    Migration(
+        40,
+        "scene cast",
+        (MIGRATION_V40_SCENE_MEMBERS,),
+        POSTGRES_V40_SCENE_MEMBERS,
+        check_fn=_scene_members_exist,
     ),
 )
 
