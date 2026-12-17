@@ -301,6 +301,7 @@ from .validation import (
     validate_card,
 )
 from .webhooks import enqueue_event_deliveries
+from .worldguard import scan_reply
 
 # #67: how long a resolved flag value is trusted. One second is short enough that
 # a flip is visible to the next request and long enough that a hot path does not
@@ -361,6 +362,11 @@ POLICY_FALLBACK_REPLY = (
 )
 
 STREAM_ERROR_REPLY = "I lost my thread for a moment. Say that again?"
+
+# #30: the output-side knowledge guard. ``off`` never reads the hidden set,
+# ``audit`` records the decision and delivers, ``block`` withholds a reply that
+# states a fact the character may not know.
+WORLD_SPOILER_MODES = ("off", "audit", "block")
 
 # A chat response never carries the internal ranking row verbatim (#255).
 PUBLIC_CITATION_FIELDS = (
@@ -984,6 +990,8 @@ class App:
         media_scanner: Optional[Any] = None,
         media_policy: Optional[MediaPolicy] = None,
         at_rest_mode: Optional[str] = None,
+        world_spoiler_guard: str = "block",
+        world_spoiler_max_facts: int = 500,
         world_fact_max_tokens: int = 512,
     ) -> None:
         self.token = token
@@ -1036,6 +1044,18 @@ class App:
         self._scope_weights_raw = (
             None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
         )
+        # #30: an unknown mode is a configuration bug that must stop startup; a
+        # typo that silently fell back to ``off`` would turn the guard into a
+        # comment. The cap bounds the per-reply scan, and a truncation is
+        # visible in the decision record rather than silent.
+        if world_spoiler_guard not in WORLD_SPOILER_MODES:
+            raise ValueError(
+                "world_spoiler_guard must be one of %s" % (WORLD_SPOILER_MODES,)
+            )
+        if int(world_spoiler_max_facts) < 1:
+            raise ValueError("world_spoiler_max_facts must be at least 1")
+        self.world_spoiler_guard = world_spoiler_guard
+        self.world_spoiler_max_facts = int(world_spoiler_max_facts)
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -5114,6 +5134,70 @@ class App:
         self._record_canary_leak(context, surface)
         return True
 
+    def _world_spoiler_hits(
+        self,
+        *,
+        character_id: str,
+        conversation_id: str,
+        turn: int,
+        reply: str,
+        surface: str,
+        record: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Facts in ``reply`` this character may not know (#30).
+
+        The read and the scan are both skipped when the guard is ``off`` or the
+        tenant has no hidden facts, so a deployment without a world bible pays
+        nothing and records nothing. One decision is written per scanned reply,
+        including a clean one, so an operator can answer "did the guard run on
+        this turn" and not only "did it fire".
+        """
+
+        if self.world_spoiler_guard == "off":
+            return []
+        hidden = self.repo.world_facts_hidden_for(
+            character_id, self.now(), tenant_id=current_tenant()
+        )
+        if not hidden:
+            return []
+        scanned = hidden[: self.world_spoiler_max_facts]
+        hits = scan_reply(reply, scanned)
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(),
+            actor="api",
+            action="world_spoiler",
+            subject=conversation_id,
+            inputs={
+                "script": "world_spoiler",
+                "conversation_id": conversation_id,
+                "character_id": character_id,
+                "surface": surface,
+                "turn": int(turn),
+                "mode": self.world_spoiler_guard,
+            },
+            # The mode *is* the policy that was applied, and the stored document
+            # keeps only the inputs hash -- so the mode is carried here or an
+            # operator could not tell a blocked turn from an audited one.
+            policy_version="p27-worldguard-v1/%s" % self.world_spoiler_guard,
+            model_version="deterministic-v1",
+            scores={
+                "hidden_count": float(len(hidden)),
+                "scanned_count": float(len(scanned)),
+                "hit_count": float(len(hits)),
+                "max_score": float(max([hit["score"] for hit in hits], default=0.0)),
+            },
+            outcome=(
+                "blocked"
+                if hits and self.world_spoiler_guard == "block"
+                else "allowed"
+            ),
+            trace_id=current_trace_id() or new_request_id(),
+            created_at=self.now(),
+        )
+        if record:
+            record_decision(self.repo, decision, session_id=conversation_id)
+        return hits
+
     def _scan_stored_trace(self, context: Dict[str, Any]) -> None:
         """Belt-and-braces: the persisted trace must not carry the marker."""
 
@@ -5676,6 +5760,36 @@ class App:
         if self._canary_in_reply(context, reply, "reply"):
             reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
+        spoiler_hits = self._world_spoiler_hits(
+            character_id=context["character"]["id"],
+            conversation_id=context["conversation"]["id"],
+            turn=turn,
+            reply=delivered,
+            surface="reply",
+        )
+        if spoiler_hits and self.world_spoiler_guard == "block":
+            # The text never reaches storage and never reaches a later prompt.
+            # The streaming shape cannot un-send what is already on the wire, so
+            # it reports the hits and leaves the turn unstored, exactly as a
+            # streamed canon violation does.
+            if canon_raise:
+                raise ApiError(
+                    422,
+                    "world_spoiler",
+                    "reply states a world fact this character may not know",
+                    extra={"violations": spoiler_hits},
+                )
+            return {
+                "reply": delivered,
+                "engine": resolved_engine,
+                "stored": False,
+                "extraction": {"status": "skipped"},
+                "memories_used": [],
+                "memory_written": [],
+                "relationship": None,
+                "turn": turn,
+                "world_spoiler": spoiler_hits,
+            }
         canon_violations: List[Dict[str, Any]] = []
         if enforce_canon and screen_verdict["action"] == "allow":
             try:
@@ -6935,6 +7049,7 @@ class App:
         used: Sequence[Any],
         *,
         partial: bool = False,
+        canon_raise: bool = True,
     ) -> Dict[str, Any]:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
@@ -6945,6 +7060,7 @@ class App:
             engine=engine,
             extraction=extraction,
             partial=partial,
+            canon_raise=canon_raise,
             used=used,
         )
         payload.update(
@@ -7239,6 +7355,7 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7256,6 +7373,7 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7309,6 +7427,36 @@ class App:
                 "canon_violation",
                 "reply violates a hard canon rule",
                 extra={"violations": hard, "rules_hash": rules.rules_hash},
+            )
+
+        # The compat route buffers the whole reply before the first frame, so
+        # the world guard can run before any delta is written. A blocked reply
+        # is refused here; the decision is recorded once, by the pre-check.
+        spoiler_hits = self._world_spoiler_hits(
+            character_id=context["character"]["id"],
+            conversation_id=conversation_id,
+            turn=turn,
+            reply=delivered,
+            surface="reply",
+            record=False,
+        )
+        if spoiler_hits and self.world_spoiler_guard == "block":
+            self._world_spoiler_hits(
+                character_id=context["character"]["id"],
+                conversation_id=conversation_id,
+                turn=turn,
+                reply=delivered,
+                surface="reply",
+            )
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(
+                ApiError(
+                    422,
+                    "world_spoiler",
+                    "reply states a world fact this character may not know",
+                    extra={"violations": spoiler_hits},
+                )
             )
 
         deltas = openai_compat.delta_parts(delivered)
@@ -7520,6 +7668,20 @@ class App:
                     canary=spec.canary,
                 )
                 delivered, screen_verdict = self._screen_reply(reply)
+                spoiler_hits = self._world_spoiler_hits(
+                    character_id=character["id"],
+                    conversation_id=conversation_id,
+                    turn=turn,
+                    reply=delivered,
+                    surface="regenerate",
+                )
+                if spoiler_hits and self.world_spoiler_guard == "block":
+                    raise ApiError(
+                        422,
+                        "world_spoiler",
+                        "reply states a world fact this character may not know",
+                        extra={"violations": spoiler_hits},
+                    )
                 canon_violations: List[Dict[str, Any]] = []
                 if screen_verdict["action"] == "allow":
                     canon_violations = self._enforce_canon(
