@@ -331,6 +331,11 @@ function canonLines(text) {
   return text.split("\n").map((line) => line.trim()).filter(Boolean);
 }
 
+function hasStructuredCanon() {
+  const rules = state.character && state.character.persona ? state.character.persona.canon_rules : null;
+  return !!rules && typeof rules === "object" && Object.keys(rules).length > 0;
+}
+
 function ruleIdForLine(line) {
   const index = line.indexOf(":");
   const kind = index < 0 ? "" : line.slice(0, index).trim();
@@ -377,14 +382,21 @@ const editCanon = $("#edit-canon-input"), editConflicts = $("#edit-conflicts"), 
 
 function loadCanonEditor() {
   const canon = state.character && state.character.persona ? state.character.persona.canon : [];
-  editCanon.value = (canon || []).join("\n");
+  const structured = hasStructuredCanon();
+  editCanon.value = structured ? "" : (canon || []).join("\n");
+  editCanon.readOnly = structured;
+  $("#save-canon").disabled = structured;
+  say(editNote, structured ? t("edit.structured") : "");
   clearConflict(editConflicts);
-  say(editNote, "");
 }
 
 $("#edit-lar-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!state.characterId) return;
+  if (hasStructuredCanon()) {
+    say(editNote, t("edit.structured"));
+    return;
+  }
   const button = $("#save-canon");
   button.disabled = true;
   say(editNote, t("edit.saving"));

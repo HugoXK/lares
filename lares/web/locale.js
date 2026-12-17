@@ -47,6 +47,7 @@
   "edit.save": ["Save canon", "保存 canon"],
   "edit.saving": ["Saving canon…", "正在保存 canon…"],
   "edit.saved": ["Canon saved.", "canon 已保存。"],
+  "edit.structured": ["Structured canon is managed through the API; this editor is read-only.", "结构化 canon 通过 API 管理；此编辑器为只读。"],
   "canon.conflict.title": ["Canon conflict", "Canon 冲突"],
   "canon.conflict.detail": ["Two rules contradict each other. Keep one and remove the other.", "两条规则互相矛盾。保留一条，移除另一条。"],
   "canon.conflict.remove": ["Remove line", "移除此行"],

@@ -56,6 +56,19 @@ sentence), so it is tracked as follow-up rather than retuned here.
 A reply passes at `score >= 70`. The production critic adds a model judge with the
 same rubric plus repetition, voice, and emotional appropriateness.
 
+### Voice profile and exemplars
+
+P24b exposes the P24a vector and bank to operators without a model call:
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven features over consented exemplars (or the card's voice fields
+when the bank is empty); `--reply` adds `score_style(reply, profile)`, the
+`1 / (1 + distance)` similarity and three largest non-zero mismatches.
+`lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+similarity, token cost and text. Both resolve the character in
+`--tenant`/`LARES_TENANT_ID`, exit `2` `character_not_found` otherwise, escape
+control characters in human output, and never write.
+
 ## 4. Persona lock
 
 "Persona lock" means the character survives a model swap. The mechanism:
@@ -138,7 +151,11 @@ replaces is not judged against canon on either path.
 
 Each repair attempt emits a `canon.repair` span with the rule ids, `rules_hash`,
 and a reply hash; the fallback emits `canon.fallback` with the rule ids and
-`rules_hash`. Neither carries reply text, and
+`rules_hash`. A `canon.evaluate` span's `rules` lists only the rules actually
+evaluated for its outcome: none for a screened or canary-replaced candidate,
+the prefix rules for a streamed feed hit, the stream-guard rules for a finish
+hit, and the full compiled set for whole-reply validation. Neither carries
+reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
@@ -152,8 +169,36 @@ outcome.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
 
-Operators can inspect the stored state, its decayed view, and the decoded recent
-event log with `GET /v1/relationships/{characterId}`.
+## 9. Persona A/B experiments
+
+`lares/experiments.py` defines deterministic assignment for persona-version
+experiments: a named, optionally salted set of 2-20 weighted arms, each naming
+a distinct immutable version. Arms normalise by name, so order never changes
+`definition_hash`. Assignment hashes the version, salt, name and conversation
+id into weighted spans without clocks or process state, so a conversation
+keeps its arm across restarts. `assignment_record` returns the exposure fields
+(`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
+`verify_assignment` re-checks a stored exposure. Invalid definitions raise
+`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation).
+
+Operators can inspect the stored state, its decayed view, and the decoded
+recent event log with `GET /v1/relationships/{characterId}` or
+`lares relationships show --character <id> --user <id>`.
+
+## Relationship transitions
+
+`App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
+
+## Relationship reset
+
+User correction requires explicit confirmation: `App.reset_relationship(...)`
+demands `confirm="RESET"`, a reason, and actor, scoped to the caller's tenant.
+All adapters lock the row, clear the dimensions and legacy affinity fields in
+one transaction, and append a `reset` event negating the prior state so replay
+returns to neutral. The reset state, reset event and `relationship_reset`
+decision (visible via `lares audit decisions`) share that locked transaction:
+if the audit append fails the whole reset is rolled back and the request fails
+`503 audit_unavailable`.
 
 ## 8. Pinned persona versions
 
@@ -163,3 +208,21 @@ regenerate compile that spec and record `persona_version_id`, `spec_hash` and
 the pin explicitly (optional `expected_persona_version_id` compare-and-set),
 emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
 current version as a no-op.
+
+## 9. Relationship posture
+
+Each chat turn reads the relationship state at the turn's clock through the
+deterministic decay view, without writing a row. The state maps to a short,
+non-numeric posture (`new`, `familiar`, `steady`, `close`, `guarded`, `tense`)
+and a behavioural instruction rendered at the `relationship` prompt section.
+Stored floats are never shown to the model. The same posture and rounded
+dimension values are attached to the `chat.turn` trace
+(`relationship_mode`, `relationship_trust`, `relationship_intimacy`,
+`relationship_tension`), and the replay record carries the rendered
+instruction so replay reproduces the prompt after live state changes.
+Regeneration refreshes the posture before the model call. Refused turns write
+no relationship state.
+
+## Persona spec schema upcasters
+
+Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
