@@ -115,6 +115,22 @@ class VoiceAuditTests(unittest.TestCase):
         self.assertNotIn("\x1b[2J", out)
         self.assertIn("\\x1b", out)
 
+    def test_the_scan_is_bounded_to_the_character_before_the_limit(self):
+        repo = SqliteRepository(self.path)
+        try:
+            for _ in range(10):
+                self.decide(repo, "voice_exemplars", "chr_other", "t1", "newer")
+        finally:
+            repo.close()
+        with patch.object(cli, "DECISION_SCAN_LIMIT", 5):
+            code, out, err = self.run_cli(
+                "audit", "--character", "chr_voice", "--limit", "1", "--json"
+            )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(len(payload["decisions"]), 1)
+        self.assertEqual(payload["decisions"][0]["subject"], "chr_voice")
+
     def test_a_missing_character_or_tenant_is_refused(self):
         code, out, _ = self.run_cli("audit", "--character", "chr_missing", "--json")
         self.assertEqual(code, 2)

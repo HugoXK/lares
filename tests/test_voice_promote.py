@@ -185,6 +185,39 @@ class VoicePromoteTests(unittest.TestCase):
         )
         self.assertEqual(self.bank(), [])
 
+    def test_a_racing_writer_cannot_claim_a_colliding_id(self):
+        # Interleave the other character's write immediately before this
+        # command's save: the repository already holds B's row when A's call
+        # lands. The atomic conditional upsert must refuse A, not overwrite B.
+        original_save = SqliteRepository.save_exemplar
+        injected = []
+
+        def racing_save(repo, exemplar):
+            if not injected:
+                injected.append(True)
+                other = SqliteRepository(self.path)
+                try:
+                    original_save(other, {
+                        "id": "ex_shared", "character_id": self.other["id"],
+                        "scene_tags": ["market"], "text": "Bram's voice.",
+                        "source": "approved", "consent": True,
+                        "style_json": compute_style_vector("Bram's voice."),
+                        "created_at": 1.0,
+                    })
+                finally:
+                    other.close()
+            return original_save(repo, exemplar)
+
+        with patch.object(SqliteRepository, "save_exemplar", racing_save):
+            code, out, _ = self.promote(
+                "--consent", "--scene", "market", "--id", "ex_shared", "--json"
+            )
+        self.assertEqual((code, self.error(out)), (2, "exemplar_id_conflict"))
+        self.assertEqual(
+            [row["text"] for row in self.bank(self.other["id"])], ["Bram's voice."]
+        )
+        self.assertEqual(self.bank(), [])
+
     def test_repromoting_the_same_turn_is_idempotent(self):
         for _ in range(2):
             code, _, err = self.promote("--consent", "--scene", "market")
