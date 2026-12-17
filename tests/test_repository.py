@@ -22,11 +22,14 @@ from lares.repository import (
     STYLE_FEATURES,
     DeliveryConflict,
     InMemoryRepository,
+    PersonaExperimentConflict,
+    PersonaExperimentNotFound,
     PersonaVersionNotFound,
     SqliteRepository,
     _style_centroid,
     aging_sql_params,
     compute_style_vector,
+    score_style,
     style_similarity,
 )
 from lares.runtime import LarState
@@ -165,6 +168,22 @@ class VoiceStyleTests(unittest.TestCase):
             style_similarity(left, right), style_similarity(right, left)
         )
         self.assertLess(style_similarity(left, right), 1.0)
+
+    def test_score_style_lists_top_mismatches_and_accepts_a_vector(self):
+        target = "Keep your voice down. Speak lower."
+        vector = compute_style_vector(target)
+        same = score_style(target, vector)
+        self.assertEqual((same["similarity"], same["mismatches"]), (1.0, []))
+        self.assertEqual(same["target_style"], vector)
+        reply = "However, therefore, regarding the matter, I sincerely agree."
+        report = score_style(reply, target)
+        self.assertLess(report["similarity"], 1.0)
+        distances = [item["distance"] for item in report["mismatches"]]
+        self.assertEqual(distances, sorted(distances, reverse=True))
+        self.assertTrue(report["mismatches"])
+        self.assertTrue(all(item["feature"] in STYLE_FEATURES
+                            for item in report["mismatches"]))
+        self.assertEqual(report["reply_style"], compute_style_vector(reply))
 
 
 _VOICE_BASE_STYLE = {
@@ -691,6 +710,12 @@ class RepositoryContract:
         state = self.repo.apply_event("c1", "u1", "milestone",
                                       {"trust": 9.0, "tension": -9.0}, source_turn=1)
         self.assertEqual((state["trust"], state["tension"]), (1.0, 0.0))
+
+    def test_skipped_transition_does_not_create_relationship_row(self):
+        step, state = self.repo.apply_transition("c_missing", "u_missing", "repair", 1, now=1000.0)
+        self.assertEqual((step.applied, step.reason, state["trust"]), (False, "repair_not_applicable", 0.0))
+        self.assertIsNone(self.repo.get_relationship("c_missing", "u_missing"))
+        self.assertEqual(self.repo.list_relationship_events("c_missing", "u_missing"), [])
 
     def test_apply_event_writes_state_and_event_together(self):
         self.repo.save_relationship(
@@ -2582,6 +2607,52 @@ class PersonaVersionContract:
         with self.assertRaises(PersonaVersionNotFound):
             self.repo.rollback_persona_version("chr_pv", "pv_missing")
 
+    def test_persona_experiment_store_is_immutable_across_adapters(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        payload = {"name": "onboarding", "arms": [
+            {"name": "treatment", "persona_version_id": treatment["id"],
+             "weight": 2},
+            {"name": "control", "persona_version_id": control["id"]}]}
+        first = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload=payload)
+        again = self.repo.save_persona_experiment(
+            character_id="chr_exp",
+            payload={**payload, "arms": list(reversed(payload["arms"]))})
+        self.assertEqual((first["id"], first["definition_hash"]),
+                         (again["id"], again["definition_hash"]))
+        self.assertEqual(
+            [a["name"] for a in first["definition"]["arms"]],
+            ["control", "treatment"])
+        self.assertEqual(self.repo.get_persona_experiment(
+            "chr_exp", "onboarding")["id"], first["id"])
+        self.assertEqual(self.repo.list_persona_experiments("chr_exp"),
+                         [first])
+        foreign = self.repo.save_persona_version(
+            character_id="chr_foreign", spec={"voice": "cold"})
+        with self.assertRaises(PersonaExperimentConflict):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={**payload, "salt": "v2"})
+        with self.assertRaises(PersonaExperimentNotFound):
+            self.repo.get_persona_experiment("chr_exp", "missing")
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={
+                    "name": "foreign", "arms": [
+                        {"name": "a", "persona_version_id": control["id"]},
+                        {"name": "b", "persona_version_id": foreign["id"]}]})
+        for character_id, bad in (
+            ("chr_exp", {**payload, "arms": payload["arms"][:1]}),
+            ("", payload),
+        ):
+            with self.assertRaises(ValueError):
+                self.repo.save_persona_experiment(
+                    character_id=character_id, payload=bad)
+        self.assertEqual(
+            [r["name"] for r in self.repo.list_persona_experiments("chr_exp")],
+            ["onboarding"])
 
     # --------------------------------------------------------- voice exemplars
     def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
@@ -4380,7 +4451,8 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "media review chain"),
+            (migrations.SCHEMA_VERSION,
+             "persona experiments and exposure ledger"),
         )
         self.assertEqual(
             len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
@@ -4412,7 +4484,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[26]), 2)
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 3)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 4)
         self.assertIn(
             "proactive_deliveries",
             migrations.POSTGRES_MIGRATION_STEPS[26][0],

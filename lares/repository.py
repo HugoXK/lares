@@ -45,6 +45,7 @@ from .audit import (
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
+from .experiments import parse_experiment
 from .extractor import evidence_error
 from .memory import (
     Memory,
@@ -72,6 +73,7 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .relationship_policy import plan_transition
 from .runtime import LarState
 from .store import _is_unique_violation
 from .tracing import merge_trace_records
@@ -307,6 +309,25 @@ class PersonaVersionNotFound(LookupError):
     def __init__(self, version_id: str) -> None:
         super().__init__(f"persona version not found: {version_id}")
         self.version_id = version_id
+
+
+class PersonaExperimentNotFound(LookupError):
+    """No persona experiment has the requested character and name (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"persona experiment not found: {name}")
+        self.name = name
+
+
+class PersonaExperimentConflict(ValueError):
+    """An experiment name is already bound to a different definition (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"persona experiment {name!r} already exists with a different "
+            "definition"
+        )
+        self.name = name
 
 
 def migration_lock_wait(default: float = 30.0) -> float:
@@ -1467,6 +1488,90 @@ class _PersonaVersionStore:
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(self._persona_rows(character_id),
                       key=lambda row: (row["created_at"], row["id"]))
+
+
+_PERSONA_EXPERIMENT_FIELDS = (
+    "id", "character_id", "name", "definition_hash", "definition_json",
+    "created_at", "created_by",
+)
+
+
+def _persona_experiment_record(
+    character_id: str, experiment: Any, created_by: str
+) -> Dict[str, Any]:
+    definition = {
+        "name": experiment.name,
+        "salt": experiment.salt,
+        "arms": [
+            {"name": a.name, "persona_version_id": a.persona_version_id,
+             "weight": a.weight}
+            for a in experiment.arms
+        ],
+    }
+    return {
+        "id": "pex_" + uuid.uuid4().hex[:16],
+        "character_id": character_id, "name": experiment.name,
+        "definition_hash": experiment.definition_hash,
+        "definition": definition,
+        "definition_json": json.dumps(
+            definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ),
+        "created_at": time.time(), "created_by": str(created_by or "system"),
+    }
+
+
+class _PersonaExperimentStore:
+    """Immutable experiment definitions shared by both adapters (#28)."""
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+    def save_persona_experiment(
+        self, *, character_id: str, payload: Mapping[str, Any],
+        created_by: str = "system",
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        experiment = parse_experiment(payload)
+        for arm in experiment.arms:
+            version = self.get_persona_version(arm.persona_version_id)
+            if version["character_id"] != character_id:
+                raise PersonaVersionNotFound(arm.persona_version_id)
+        existing = self._experiment_find(character_id, experiment.name)
+        if existing is not None:
+            if existing["definition_hash"] != experiment.definition_hash:
+                raise PersonaExperimentConflict(experiment.name)
+            return existing
+        record = _persona_experiment_record(
+            character_id, experiment, created_by
+        )
+        self._experiment_insert(record)
+        stored = self._experiment_find(character_id, experiment.name)
+        if stored is None:
+            raise RuntimeError("persona experiment insert was ignored without a row")
+        if stored["definition_hash"] != experiment.definition_hash:
+            raise PersonaExperimentConflict(experiment.name)
+        return stored
+    def get_persona_experiment(
+        self, character_id: str, name: str
+    ) -> Dict[str, Any]:
+        row = self._experiment_find(str(character_id or ""), str(name or ""))
+        if row is None:
+            raise PersonaExperimentNotFound(str(name))
+        return row
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
+        return sorted(
+            self._experiment_rows(str(character_id or "")),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+
+
 # P27a (#30): the four visibility levels a world fact may carry. Only
 # ``public`` is free: ``faction``, ``private`` and ``secret`` all need an
 # explicit knowledge edge, because there is no faction-membership table yet
@@ -1644,6 +1749,41 @@ class _RelationshipStore:
                 }
             )
         return copy.deepcopy(state)
+
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Plan and apply one transition under the same relationship lock."""
+        turn = int(source_turn)
+        stamp = time.time() if now is None else float(now)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id})
+            transition = plan_transition(
+                event_type, state,
+                self.list_relationship_events(character_id, user_id),
+                now=stamp, source_turn=turn, conversation_id=conversation_id,
+            )
+            if not transition.applied:
+                return transition, copy.deepcopy(state)
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(transition.delta.get(dimension) or 0.0)
+                )
+            state["updated_at"] = stamp
+            self.save_relationship(state)
+            self._insert_relationship_event({
+                "id": "rev_" + uuid.uuid4().hex[:16],
+                "character_id": character_id, "user_id": user_id,
+                "type": event_type,
+                "delta_json": json.dumps(transition.delta, sort_keys=True, separators=(",", ":")),
+                "source_turn": turn, "conversation_id": conversation_id,
+                "created_at": stamp,
+            })
+        return transition, copy.deepcopy(state)
 
     def list_relationship_events(
         self, character_id: str, user_id: str
@@ -2322,6 +2462,49 @@ def style_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float
     return round(1.0 / (1.0 + distance), 4)
 
 
+def score_style(reply: str, target: Any) -> Dict[str, Any]:
+    """Score one reply against a target style (P24b, #27).
+
+    ``target`` is either the text to compare against or a style vector already
+    computed by :func:`compute_style_vector`. ``similarity`` uses the same
+    ``1 / (1 + distance)`` as exemplar ranking; ``mismatches`` lists at most
+    three features with a non-zero scaled distance, so an operator can see
+    what to fix without reading all six scalars. Deterministic for one pair.
+    """
+
+    reply_style = compute_style_vector(reply)
+    target_style = (
+        dict(target)
+        if isinstance(target, Mapping)
+        else compute_style_vector(str(target or ""))
+    )
+    left = _style_numbers(reply_style)
+    right = _style_numbers(target_style)
+    mismatches = []
+    for index, key in enumerate(_STYLE_SCALARS):
+        scale = _STYLE_SCALES.get(key, 1.0)
+        distance = abs(right[index] - left[index])
+        if distance:
+            mismatches.append(
+                {
+                    "feature": key,
+                    "reply": round(left[index] * scale, 6),
+                    "target": round(right[index] * scale, 6),
+                    "delta": round(
+                        (right[index] - left[index]) * scale, 6
+                    ),
+                    "distance": round(distance, 6),
+                }
+            )
+    mismatches.sort(key=lambda item: (-item["distance"], item["feature"]))
+    return {
+        "similarity": style_similarity(reply_style, target_style),
+        "mismatches": mismatches[:3],
+        "reply_style": reply_style,
+        "target_style": target_style,
+    }
+
+
 def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
     """Average the six scalars and return them in vector units.
 
@@ -2568,6 +2751,14 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
     def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def save_persona_experiment(
+        self, *, character_id: str, payload: Mapping[str, Any],
+        created_by: str = "system",
+    ) -> Dict[str, Any]: ...
+    def get_persona_experiment(
+        self, character_id: str, name: str
+    ) -> Dict[str, Any]: ...
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]: ...
     def diff_persona_versions(
         self, old_id: str, new_id: str
     ) -> List[Tuple[str, Any, Any]]: ...
@@ -2823,6 +3014,11 @@ class Repository(Protocol):
         delta: Dict[str, Any], source_turn: int,
         conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]: ...
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]: ...
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...
@@ -3326,7 +3522,9 @@ _MEDIA_DIGEST_TAKEN = "media digest already stored for this tenant"
 _MEDIA_ID_TAKEN = "media asset id already stored for another tenant"
 
 
-class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
+class InMemoryRepository(
+    _PersonaVersionStore, _PersonaExperimentStore, _RelationshipStore
+):
     """Thread-unsafe in-memory adapter for tests and single-process demos."""
 
     # Its transaction journal covers the outbox only, not domain collections,
@@ -3340,6 +3538,8 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.scenes: Dict[str, Dict[str, Any]] = {}
         self.persona_versions: Dict[str, Dict[str, Any]] = {}
+        self.persona_experiments: Dict[str, Dict[str, Any]] = {}
+        self.persona_exposures: Dict[str, Dict[str, Any]] = {}
         self.messages: Dict[str, List[Dict[str, Any]]] = {}
         self.memories: Dict[str, Memory] = {}
         # (tenant, memory, kind, grantee) -> share row; a revoked row stays
@@ -3544,6 +3744,28 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
 
     def _persona_insert(self, record: Dict[str, Any]) -> None:
         self.persona_versions[record["id"]] = copy.deepcopy(record)
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            copy.deepcopy(row)
+            for row in self.persona_experiments.values()
+            if row["character_id"] == character_id
+        ]
+
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_experiments.values():
+            if row["character_id"] == character_id and row["name"] == name:
+                return copy.deepcopy(row)
+        return None
+
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        if self._experiment_find(
+            record["character_id"], record["name"]
+        ) is not None:
+            return
+        self.persona_experiments[record["id"]] = copy.deepcopy(record)
 
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
@@ -6260,6 +6482,12 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
             )
             for conversation_id in conversation_ids:
                 self.conversations.pop(conversation_id, None)
+            gone = set(conversation_ids)
+            for exposure_id in [
+                key for key, row in self.persona_exposures.items()
+                if row["conversation_id"] in gone
+            ]:
+                del self.persona_exposures[exposure_id]
         erased["conversations"] = len(conversation_ids)
         # #625: replay frames are addressable by ``<conversation>:<turn>``, so
         # they are selected through the same conversation ids the erase just
@@ -6719,19 +6947,23 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         block raises. The event list joined the journal with P01b-2b: a traced
         turn writes its audit row and outbox pointer in one transaction, and an
         adapter cannot claim that pair is atomic while only half of it rolls
-        back. Other InMemoryRepository writes (characters, conversations,
-        memories, ...) are still outside this journal.
+        back. Relationship rows and transition events share the journal too;
+        other InMemoryRepository writes remain outside it.
         """
 
         with self._outbox_lock:
             events = copy.deepcopy(self.events)
             outbox = copy.deepcopy(self.outbox)
             offsets = copy.deepcopy(self.outbox_consumers)
+            relationships = copy.deepcopy(self.relationships)
+            relationship_events = copy.deepcopy(self.relationship_events)
             try:
                 yield self
             except BaseException:
                 self.events = events
                 self.outbox, self.outbox_consumers = outbox, offsets
+                self.relationships, self.relationship_events = (
+                    relationships, relationship_events)
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -6938,7 +7170,9 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
                 }
             )
 
-class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
+class SqliteRepository(
+    _PersonaVersionStore, _PersonaExperimentStore, _RelationshipStore
+):
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
     # BEGIN IMMEDIATE covers domain writes and outbox writes together, which is
@@ -7307,6 +7541,11 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         "(id, character_id, semver, spec_hash, spec_json, rules_hash, "
         "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
+    _PERSONA_EXPERIMENT_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_experiments "
+        "(id, character_id, name, definition_hash, definition_json, "
+        "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
 
     def save_character(self, character: Dict[str, Any]) -> None:
         self._execute(
@@ -7561,6 +7800,45 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         self._execute(
             self._PERSONA_INSERT_IGNORE,
             tuple(record[field] for field in _PERSONA_FIELDS),
+        )
+
+    @staticmethod
+    def _experiment_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "name": row["name"],
+            "definition_hash": row["definition_hash"],
+            "definition": json.loads(row["definition_json"]),
+            "definition_json": row["definition_json"],
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+        }
+
+    def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._experiment_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_experiments WHERE character_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (character_id,),
+            )
+        ]
+
+    def _experiment_find(
+        self, character_id: str, name: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_experiments "
+            "WHERE character_id = ? AND name = ?",
+            (character_id, name),
+        )
+        return self._experiment_from_row(row) if row else None
+
+    def _experiment_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_EXPERIMENT_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_EXPERIMENT_FIELDS),
         )
 
     def append_message(self, message: Dict[str, Any]) -> None:
@@ -11774,6 +12052,12 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             (
                 "scenes",
                 "DELETE FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "conversations",
+                "DELETE FROM persona_exposures WHERE conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id,),
             ),

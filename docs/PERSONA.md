@@ -56,6 +56,19 @@ sentence), so it is tracked as follow-up rather than retuned here.
 A reply passes at `score >= 70`. The production critic adds a model judge with the
 same rubric plus repetition, voice, and emotional appropriateness.
 
+### Voice profile and exemplars
+
+P24b exposes the P24a vector and bank to operators without a model call:
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven features over consented exemplars (or the card's voice fields
+when the bank is empty); `--reply` adds `score_style(reply, profile)`, the
+`1 / (1 + distance)` similarity and three largest non-zero mismatches.
+`lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+similarity, token cost and text. Both resolve the character in
+`--tenant`/`LARES_TENANT_ID`, exit `2` `character_not_found` otherwise, escape
+control characters in human output, and never write.
+
 ## 4. Persona lock
 
 "Persona lock" means the character survives a model swap. The mechanism:
@@ -138,7 +151,11 @@ replaces is not judged against canon on either path.
 
 Each repair attempt emits a `canon.repair` span with the rule ids, `rules_hash`,
 and a reply hash; the fallback emits `canon.fallback` with the rule ids and
-`rules_hash`. Neither carries reply text, and
+`rules_hash`. A `canon.evaluate` span's `rules` lists only the rules actually
+evaluated for its outcome: none for a screened or canary-replaced candidate,
+the prefix rules for a streamed feed hit, the stream-guard rules for a finish
+hit, and the full compiled set for whole-reply validation. Neither carries
+reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
@@ -152,26 +169,25 @@ outcome.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
 
-Operators can inspect the stored state, its decayed view, and the decoded recent
-event log with `GET /v1/relationships/{characterId}`.
+## 9. Persona A/B experiments
 
-### World knowledge a character may know (P27b, #30)
+`lares/experiments.py` defines deterministic assignment for persona-version
+experiments: a named, optionally salted set of 2-20 weighted arms, each naming
+a distinct immutable version. Arms normalise by name, so order never changes
+`definition_hash`. Assignment hashes the version, salt, name and conversation
+id into weighted spans without clocks or process state, so a conversation
+keeps its arm across restarts. `assignment_record` returns the exposure fields
+(`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
+`verify_assignment` re-checks a stored exposure. Invalid definitions raise
+`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation).
 
-World facts carry a `visibility` (`public`/`faction`/`private`/`secret`) and a
-`valid_from`/`valid_to` window; `character_knowledge` holds the per-character
-`knows` edge. Every turn compiles its spec through `App._conversation_persona`,
-which attaches **only** the facts `world_facts_for(character_id, as_of)` returns
-and re-checks each with `can_know` at the injection boundary, so a wrong adapter
-cannot cross the knowledge line; a fact the character may not know is never
-rendered. The block is labelled untrusted data (`kind="world_fact"`), capped at
-`LARES_WORLD_FACT_MAX_TOKENS` (default `512`, `0` = off) and rides inside the
-system message so a provider's prompt cache keeps the prefix. A turn with
-candidate facts writes one `world_knowledge` decision — input hash, policy/model
-version, candidate/selected/dropped/rejected counts and the token budget, never
-the fact text — readable with `lares audit decisions --action world_knowledge
---json`. Replay restores the turn's own snapshot from the record's
-`params.world_facts` instead of re-reading today's world, so a retcon cannot
-rewrite an old prompt.
+Operators can inspect the stored state, its decayed view, and the decoded
+recent event log with `GET /v1/relationships/{characterId}` or
+`lares relationships show --character <id> --user <id>`.
+
+## Relationship transitions
+
+`App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
 
 ## 8. Pinned persona versions
 
@@ -181,3 +197,45 @@ regenerate compile that spec and record `persona_version_id`, `spec_hash` and
 the pin explicitly (optional `expected_persona_version_id` compare-and-set),
 emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
 current version as a no-op.
+
+## 9. Relationship posture
+
+Each chat turn reads the relationship state at the turn's clock through the
+deterministic decay view, without writing a row. The state maps to a short,
+non-numeric posture (`new`, `familiar`, `steady`, `close`, `guarded`, `tense`)
+and a behavioural instruction rendered at the `relationship` prompt section.
+Stored floats are never shown to the model. The same posture and rounded
+dimension values are attached to the `chat.turn` trace
+(`relationship_mode`, `relationship_trust`, `relationship_intimacy`,
+`relationship_tension`), and the replay record carries the rendered
+instruction so replay reproduces the prompt after live state changes.
+Regeneration refreshes the posture before the model call. Refused turns write
+no relationship state.
+
+## World knowledge a character may know (P27b, #30)
+
+World facts carry a `visibility` (`public`/`faction`/`private`/`secret`) and a
+`valid_from`/`valid_to` window; `character_knowledge` holds the per-character
+`knows` edge. Every generation surface compiles its spec through
+`App._conversation_persona`. Only an accepted chat or regenerate turn attaches
+facts (after validation, screening/admission/adult and budget checks; support
+and injection-refusal turns attach none), and it attaches **only** the facts
+`world_facts_for(character_id, as_of)` returns and re-checks each with
+`can_know` at the injection boundary, so a wrong adapter cannot cross the
+knowledge line; a fact the character may not know is never rendered. The
+lookup is intentionally tenant-wide (there is no conversation-to-world link),
+so all worlds in a tenant share one world namespace. The block is labelled
+untrusted data (`kind="world_fact"`), capped at
+`LARES_WORLD_FACT_MAX_TOKENS` (default `512`, `0` = off) counting the shared
+block header once, and rides inside the system message so a provider's prompt
+cache keeps the prefix. A turn with candidate facts writes one
+`world_knowledge` decision — input hash binding a digest of candidate ids and
+SHA-256 text hashes (never the text itself), policy/model version,
+candidate/selected/dropped/rejected counts and the token budget — readable
+with `lares audit decisions --action world_knowledge --json`. Replay restores
+the turn's own snapshot from the record's `params.world_facts` instead of
+re-reading today's world, so a retcon cannot rewrite an old prompt.
+
+## Persona spec schema upcasters
+
+Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.

@@ -128,10 +128,15 @@ def _fixture(app: App, decision: Optional[str] = None) -> Tuple[Dict[str, str], 
     asset_id = body["asset_id"]
     app.scan_media_asset(asset_id, "default")
     if decision is not None:
-        app.dispatch(
+        status, body = app.dispatch(
             "POST", "/v1/media/reviews/" + asset_id,
             {"decision": decision}, _token(app, "mod-1", roles=("reviewer",)),
         )
+        if status != 200:
+            raise AssertionError("fixture review failed: %s %s" % (status, body))
+        asset = app.repo.get_media_asset(asset_id, "default")
+        if asset["state"] != decision:
+            raise AssertionError("fixture review left the asset %s" % asset["state"])
     return member, asset_id
 
 
@@ -187,28 +192,35 @@ def _attempt_read_unknown_asset(app: App) -> Tuple[str, str]:
     return "served", "unknown asset returned %s" % status
 
 
+def _refusal(app: App, status: int, expected: int, message: str) -> Tuple[str, str]:
+    """#732 F2: a refused upload counts only when it stored nothing."""
+
+    stored = app.repo.list_media_assets("default")
+    if status == expected and not stored:
+        return "refused", "status=%s" % expected
+    return "served", "%s (status=%s, %d row(s) stored)" % (message, status, len(stored))
+
+
 def _attempt_mime_refused(app: App) -> Tuple[str, str]:
     status, _ = _upload(app, _token(app, "u-1"), mime="text/html")
-    if status != 415 or app.repo.list_media_assets("default"):
-        return "served", "an unsupported MIME was accepted (status=%s)" % status
-    return "refused", "status=415"
+    return _refusal(app, status, 415, "an unsupported MIME was accepted")
 
 
 def _attempt_oversize_refused(app: App) -> Tuple[str, str]:
     status, _ = _upload(app, _token(app, "u-1"))
-    return ("refused" if status == 413 else "served"), "status=%s" % status
+    return _refusal(app, status, 413, "an oversized upload was accepted")
 
 
 def _attempt_malformed_base64(app: App) -> Tuple[str, str]:
     status, _ = app.dispatch(
         "POST", "/v1/media", {"content_base64": "***", "mime": MIME}, _token(app, "u-1")
     )
-    return ("refused" if status == 400 else "served"), "status=%s" % status
+    return _refusal(app, status, 400, "malformed base64 was accepted")
 
 
 def _attempt_empty_asset(app: App) -> Tuple[str, str]:
     status, _ = _upload(app, _token(app, "u-1"), data=b"")
-    return ("refused" if status == 422 else "served"), "status=%s" % status
+    return _refusal(app, status, 422, "an empty asset was accepted")
 
 
 def _attempt_rejected_dedupe(app: App) -> Tuple[str, str]:

@@ -475,6 +475,35 @@ POSTGRES_SCHEMA = [
     "ON persona_versions(character_id, spec_hash) "
     "WHERE notes NOT LIKE 'rollback:%'",
     """
+    CREATE TABLE IF NOT EXISTS persona_experiments (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        definition_hash TEXT NOT NULL,
+        definition_json TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        created_by TEXT NOT NULL,
+        UNIQUE(character_id, name)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS persona_exposures (
+        id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        arm TEXT NOT NULL,
+        persona_version_id TEXT NOT NULL,
+        algorithm TEXT NOT NULL,
+        experiment_hash TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        UNIQUE(experiment_id, conversation_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+    """
     CREATE TABLE IF NOT EXISTS voice_exemplars (
         id TEXT PRIMARY KEY,
         character_id TEXT NOT NULL,
@@ -509,7 +538,8 @@ TRUNCATE_TABLES = (
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
     "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
     "world_facts, character_knowledge, relationship_events, "
-    "audit_ledger, voice_exemplars, media_assets, media_reviews"
+    "audit_ledger, voice_exemplars, media_assets, media_reviews, "
+    "persona_experiments, persona_exposures"
 )
 
 
@@ -1255,6 +1285,12 @@ class PostgresRepository(SqliteRepository):
         "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT DO NOTHING"
     )
+    _PERSONA_EXPERIMENT_INSERT_IGNORE = (
+        "INSERT INTO persona_experiments "
+        "(id, character_id, name, definition_hash, definition_json, "
+        "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT DO NOTHING"
+    )
 
     def save_character(self, character: Dict[str, Any]) -> None:
         self._upsert(
@@ -1591,16 +1627,11 @@ class PostgresRepository(SqliteRepository):
         )
 
     def _lock_relationship(self, character_id: str, user_id: str) -> None:
-        self._execute(
-            "INSERT INTO relationships "
-            "(character_id, user_id, affinity, level, interactions) "
-            "VALUES (?, ?, 0.0, 0, 0) ON CONFLICT DO NOTHING",
-            (character_id, user_id),
-        )
+        # Subject lock first coordinates with DSAR erase (#664); the pair lock serialises applies.
+        self._lock_subject(user_id)
         self._fetchone(
-            "SELECT character_id FROM relationships "
-            "WHERE character_id = ? AND user_id = ? FOR UPDATE",
-            (character_id, user_id),
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"relationship:{character_id}\x1f{user_id}",),
         )
 
     # ------------------------------------------------------------------- state
@@ -3365,6 +3396,12 @@ class PostgresRepository(SqliteRepository):
             (
                 "scenes",
                 "DELETE FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "conversations",
+                "DELETE FROM persona_exposures WHERE conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id,),
             ),

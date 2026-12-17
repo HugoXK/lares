@@ -118,6 +118,12 @@ def world_fact_cost(text: str) -> int:
     return estimate_context_tokens(world_fact_content(text))
 
 
+def world_fact_header_cost() -> int:
+    """Context-budget tokens the shared world-knowledge header charges once."""
+
+    return estimate_context_tokens("## World knowledge\n" + _untrusted_section([]))
+
+
 def fit_history(
     history: Sequence[Mapping[str, Any]],
     max_chars: int = DEFAULT_MAX_HISTORY_CHARS,
@@ -350,6 +356,10 @@ def _record_prompt(
         "budget_tokens", int(allocation.budget) if allocation is not None else None
     )
     knobs.setdefault("max_history_chars", int(max_history_chars))
+    if spec.relationship_state:
+        # #29: family posture is rendered into the prompt, so the replay
+        # record carries the exact instruction that shaped it.
+        knobs.setdefault("relationship_state", str(spec.relationship_state))
     if collector is None:
         return messages
     attributes: Dict[str, Any] = {
