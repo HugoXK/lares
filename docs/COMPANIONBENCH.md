@@ -303,9 +303,9 @@ paths are checked here.
 ## Media quarantine suite (P43, #46)
 
 `bench --suite media` is a standalone security fixture for the media approval
-path; it is not in `bench all` and has no gated score. It boots the real
-`App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and runs
-the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
+path; it is not in the default/gated run and has no gated score. It boots the
+real `App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and
+runs the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
 
 | attempt | expected outcome |
 |---|---|
@@ -626,6 +626,18 @@ not in `holdout.PARTICIPATING`), so the gate always measures the whole world.
 `make ci` continues to run the suite through the full test suite as well.
 Exit codes follow the other v2 suites: `0` green, `1` at least one case red
 (the human report names the question and the reason), `2` on a usage error.
+
+The card's own command form is `lares bench memory` — the same path as
+`--suite memory` — and `--report PATH` writes the JSON that `--json` prints
+(sorted keys, trailing newline), so two seeded runs can be `cmp`ed instead of
+eyeballed. The file is written even when the run is red, so a CI job keeps the
+artifact that explains the failure, and a missing parent directory is refused
+with exit `2` before the world is built. `LARES_BENCH_MIN` sets the single-hop
+`recall@5` floor when `--min-recall` is absent and takes the same values, so
+`LARES_BENCH_MIN=1.01` is a red run (exit `1`) while `0.99` passes on the
+shipped world, which scores `1.000`. The card's acceptance block also passes
+`--turns 20`: the shipped world is fixed at 4 sessions and 46 turns (the gate
+pins both), so it has no turn parameter and the command runs without it.
 
 ## Eval registry (P00c, #318)
 
