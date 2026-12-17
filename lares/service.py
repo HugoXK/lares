@@ -267,6 +267,7 @@ from .restraint import entries_from_rows as restraint_entries
 from .restraint import evaluate as restraint_evaluate
 from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
+from .scenes import select_speaker
 from .store import API_KEY_COLUMNS, touch_last_used
 from .tracing import (
     MAX_LIST_ITEMS,
@@ -4944,22 +4945,29 @@ class App:
             "version": SCORER_VERSION,
         }
 
-    def _refuse_injection(self, context: Dict[str, Any]) -> Dict[str, Any]:
+    def _refuse_injection(
+        self,
+        context: Dict[str, Any],
+        *,
+        message_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Answer a blocked turn deterministically, without extraction."""
 
         conversation_id = context["conversation"]["id"]
         injection = context["injection"]
+        meta: Dict[str, Any] = {
+            "injection_decision_id": injection["decision_id"],
+            "injection_score": injection["score"],
+            "scorer_version": injection["version"],
+        }
+        meta.update(message_meta or {})
         assistant = self._append_message(
             conversation_id,
             "assistant",
             INJECTION_REFUSAL,
             context["turn"],
             engine="promptguard",
-            meta={
-                "injection_decision_id": injection["decision_id"],
-                "injection_score": injection["score"],
-                "scorer_version": injection["version"],
-            },
+            meta=meta,
         )
         self.repo.append_moderation(
             {
@@ -5109,6 +5117,8 @@ class App:
         conversation_id: str,
         payload: Dict[str, Any],
         now: float,
+        *,
+        budget_character: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Shared chat-path prelude: validate, screen, admit, persist the turn."""
 
@@ -5159,7 +5169,9 @@ class App:
             self._require_adult(
                 conversation["user_id"], "chat", now, session_id=conversation["id"]
             )
-            self._check_budget(conversation, character, now)
+            self._check_budget(
+                conversation, budget_character or character, now
+            )
             # #29: render the relationship state valid at this turn's clock
             # into the prompt and the trace. Reading the decayed view writes
             # nothing, so a refused or read-only turn cannot create a
@@ -5236,19 +5248,23 @@ class App:
 
         conversation_id = context["conversation"]["id"]
         injection = context.get("injection")
+        meta: Dict[str, Any] = {}
+        if injection and injection["blocked"]:
+            meta.update(
+                {
+                    "injection_blocked": True,
+                    "injection_decision_id": injection["decision_id"],
+                }
+            )
+        # P30a (#33): attribute the human row so a restart rebuilds the order.
+        if context.get("scene_user_speaker"):
+            meta["speaker"] = context["scene_user_speaker"]
         context["user_message"] = self._append_message(
             conversation_id,
             "user",
             context["text"],
             context["turn"],
-            meta=(
-                {
-                    "injection_blocked": True,
-                    "injection_decision_id": injection["decision_id"],
-                }
-                if injection and injection["blocked"]
-                else None
-            ),
+            meta=meta or None,
         )
         self._append_event(
             "message.user",
@@ -5624,6 +5640,7 @@ class App:
         *,
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
+        message_meta: Optional[Dict[str, Any]] = None,
         enforce_canon: bool = True,
         canon_raise: bool = True,
         partial: bool = False,
@@ -5669,7 +5686,7 @@ class App:
                 }
         critic = score_reply(context["spec"], delivered)
 
-        meta: Dict[str, Any] = {}
+        meta: Dict[str, Any] = dict(message_meta or {})
         if partial:
             meta["partial"] = True
         if context.get("canon_fallback"):
@@ -5775,48 +5792,60 @@ class App:
         self._scan_stored_trace(context)
         return result
 
+    def _support_turn(
+        self,
+        context: Dict[str, Any],
+        *,
+        message_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Persist the fixed safety reply contract shared by chat and scenes."""
+
+        conversation_id = context["conversation"]["id"]
+        reply = self._crisis_reply(context)
+        assistant = self._append_message(
+            conversation_id,
+            "assistant",
+            reply,
+            context["turn"],
+            engine="safety",
+            meta=message_meta,
+        )
+        self.repo.append_moderation(
+            {
+                "content_type": "message",
+                "content_id": assistant["id"],
+                "action": "support",
+                "labels": context["verdict"]["labels"],
+                "reporter_id": context["user_id"],
+                "reason": "self_harm",
+            }
+        )
+        self._append_event(
+            "message.assistant",
+            {"turn": context["turn"], "engine": "safety"},
+            session_id=conversation_id,
+        )
+        self._record_crisis(context, context.get("crisis"))
+        return {
+            "reply": reply,
+            "engine": "safety",
+            "memories_used": [],
+            "critic": None,
+            "memory_written": [],
+            # Support bypasses admission, so it must not read or create
+            # the conversation subject's relationship row.
+            "relationship": None,
+            "turn": context["turn"],
+            **self._no_claims(reply),
+        }
+
     def _post_message_body(
         self, context: Dict[str, Any], now: float
     ) -> Dict[str, Any]:
         self._begin_user_turn(context)
         conversation_id = context["conversation"]["id"]
         if context["verdict"]["action"] == "support":
-            reply = self._crisis_reply(context)
-            assistant = self._append_message(
-                conversation_id,
-                "assistant",
-                reply,
-                context["turn"],
-                engine="safety",
-            )
-            self.repo.append_moderation(
-                {
-                    "content_type": "message",
-                    "content_id": assistant["id"],
-                    "action": "support",
-                    "labels": context["verdict"]["labels"],
-                    "reporter_id": context["user_id"],
-                    "reason": "self_harm",
-                }
-            )
-            self._append_event(
-                "message.assistant",
-                {"turn": context["turn"], "engine": "safety"},
-                session_id=conversation_id,
-            )
-            self._record_crisis(context, context.get("crisis"))
-            return {
-                "reply": reply,
-                "engine": "safety",
-                "memories_used": [],
-                "critic": None,
-                "memory_written": [],
-                # Support bypasses admission, so it must not read or create
-                # the conversation subject's relationship row.
-                "relationship": None,
-                "turn": context["turn"],
-                **self._no_claims(reply),
-            }
+            return self._support_turn(context)
 
         if context.get("injection") and context["injection"]["blocked"]:
             return self._refuse_injection(context)
@@ -5885,6 +5914,153 @@ class App:
             result["memory_written"] = []
         return result
 
+    # ------------------------------------------------------------ scenes (#33)
+    def _require_scene(self, scene_id: str) -> Dict[str, Any]:
+        scene = self.repo.get_scene(scene_id, tenant_id=current_tenant())
+        if scene is None:
+            raise ApiError(404, "not_found", "scene not found")
+        return scene
+
+    def _scene_participants(
+        self, members: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        participants = []
+        for member in members:
+            character = self.repo.get_character(
+                member["character_id"], tenant_id=current_tenant()
+            )
+            participants.append({
+                "character_id": member["character_id"],
+                "name": (character or {}).get("name") or member["character_id"],
+                "role": member["role"],
+            })
+        return participants
+
+    def post_scene_turn(
+        self,
+        scene_id: str,
+        payload: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Run one scene turn under the scene's policy and one speaker. The
+        speaker is chosen before admission, so an unknown policy or an outsider
+        is a typed 4xx with no write; only its persona and memory are used.
+        """
+        now = self.now() if now is None else now
+        scene = self._require_scene(scene_id)
+        members = self.repo.list_scene_members(scene_id)
+        requested = payload.get("character_id")
+        if requested is not None and not isinstance(requested, str):
+            raise BadRequest("character_id must be a string")
+        speaker_id = select_speaker(
+            scene["turn_policy"],
+            members,
+            self.repo.list_messages(scene["conversation_id"]),
+            requested,
+        )
+        speaker = self._require_character(speaker_id)
+        context = self._chat_prelude(
+            scene["conversation_id"], payload, now, budget_character=speaker
+        )
+        context["character"] = speaker
+        context["spec"] = PersonaSpec.from_card(speaker["card"])
+        context["spec"].canary = context["canary"]
+        context["scene_speaker"] = speaker_id
+        context["scene_user_speaker"] = "user"
+        trace = self._start_trace(context)
+        result: Dict[str, Any] = {"engine": "error"}
+        with capture_trace(trace):
+            try:
+                result = self._post_scene_body(context, now)
+            except BaseException:
+                trace.status = "error"
+                raise
+            finally:
+                trace.set(
+                    {
+                        "tenant_id": current_tenant(),
+                        "character_id": speaker_id,
+                        "conversation_id": context["conversation"]["id"],
+                        "turn": context["turn"],
+                        "engine": result.get("engine") or "error",
+                        "scene_id": scene_id,
+                    }
+                )
+                self._finish_trace(trace)
+        self._scan_stored_trace(context)
+        participants = self._scene_participants(members)
+        result["speaker"] = next(
+            item for item in participants if item["character_id"] == speaker_id
+        )
+        result["participants"] = participants
+        result["turn_policy"] = scene["turn_policy"]
+        return result
+
+    def _post_scene_body(
+        self, context: Dict[str, Any], now: float
+    ) -> Dict[str, Any]:
+        self._begin_user_turn(context)
+        speaker_id = context["scene_speaker"]
+        if context["verdict"]["action"] == "support":
+            return self._support_turn(
+                context, message_meta={"speaker": speaker_id}
+            )
+        if context.get("injection") and context["injection"]["blocked"]:
+            return self._refuse_injection(
+                context, message_meta={"speaker": speaker_id}
+            )
+        candidates: List[Dict[str, Any]] = []
+        used = self._retrieve_memories(
+            speaker_id,
+            context["branch"],
+            context["text"],
+            now,
+            candidates_out=candidates,
+            conversation_id=context["conversation"]["id"],
+            user_id=context["user_id"],
+        )
+        with usage_context(
+            tenant_id=current_tenant(),
+            user_id=context["user_id"],
+            character_id=speaker_id,
+            conversation_id=context["conversation"]["id"],
+            turn_id=str(context["turn"]),
+            trace_id=current_trace_id(),
+        ):
+            reply = self.gateway.reply(
+                context["spec"],
+                used,
+                context["text"],
+                history=context["history"],
+            )
+        result = self._finalize_reply(
+            context,
+            reply,
+            context["turn"],
+            message_meta={"speaker": speaker_id},
+        )
+        result.update(
+            self._attribution(
+                result["reply"],
+                candidates,
+                {str(memory.id) for memory in used},
+                context["branch"],
+            )
+        )
+        result["memories_used"] = [memory.to_dict() for memory in used]
+        written = [
+            memory
+            for memory in self.repo.list_memories(speaker_id, context["branch"])
+            if memory.source_turn == context["turn"]
+            and memory.source_id == context["user_message"]["id"]
+        ]
+        result["memory_written"] = (
+            [memory.to_dict() for memory in written]
+            if result["extraction"].get("status") == "applied"
+            else []
+        )
+        return result
     def open_stream(
         self,
         conversation_id: str,
