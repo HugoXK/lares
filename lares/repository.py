@@ -45,7 +45,7 @@ from .audit import (
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
-from .experiments import parse_experiment
+from .experiments import assignment_record, parse_experiment
 from .extractor import evidence_error
 from .memory import (
     Memory,
@@ -74,6 +74,15 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .persona_patch import (
+    PersonaPatchError as PersonaPatchError,
+)
+from .persona_patch import (
+    merge_persona_spec,
+    normalize_persona_patch,
+    patch_changes,
+    persona_patch_review_hash,
+)
 from .relationship_policy import plan_transition
 from .runtime import LarState
 from .store import _is_unique_violation
@@ -312,6 +321,13 @@ class PersonaVersionNotFound(LookupError):
         self.version_id = version_id
 
 
+class PersonaPatchConflict(ValueError):
+    """A persona patch does not match its reviewed preview or current base (#28)."""
+
+    def __init__(self, message: str = "persona patch conflicts with current state") -> None:
+        super().__init__(message)
+
+
 class _PersonaBulkConflict(Exception):
     """A bulk persona CAS lost a race; the caller rolls back the batch."""
 class PersonaExperimentNotFound(LookupError):
@@ -331,6 +347,28 @@ class PersonaExperimentConflict(ValueError):
             "definition"
         )
         self.name = name
+
+
+class PersonaExposureConflict(ValueError):
+    """A stored exposure disagrees with the deterministic assignment (#28)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"stored persona exposure for {name!r} disagrees with assignment"
+        )
+        self.name = name
+
+
+class ExemplarIdConflict(ValueError):
+    """An exemplar id is already owned by another character."""
+
+    def __init__(
+        self, exemplar_id: str, character_id: Optional[str] = None
+    ) -> None:
+        owner = f" by character {character_id}" if character_id else ""
+        super().__init__(f"exemplar id {exemplar_id!r} is already owned{owner}")
+        self.exemplar_id = exemplar_id
+        self.character_id = character_id
 
 
 def migration_lock_wait(default: float = 30.0) -> float:
@@ -1468,6 +1506,8 @@ class _PersonaVersionStore:
         character_id = str(character_id or "")
         if not character_id or not isinstance(spec, dict):
             raise ValueError("character_id must be set, spec an object")
+        if str(notes or "").startswith("rollback:"):
+            raise ValueError("stored notes cannot use the reserved 'rollback:' prefix")
         existing = self._persona_find(character_id, canonical_spec_hash(spec))
         if existing is not None:
             return existing
@@ -1499,10 +1539,98 @@ class _PersonaVersionStore:
         return sorted(self._persona_rows(character_id),
                       key=lambda row: (row["created_at"], row["id"]))
 
+    def _lock_persona_character(self, character_id: str) -> None:
+        """Serialise reviewed patch applies per character in this adapter."""
+
+        return None
+
+    def _patch_preview(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        base = self.get_persona_version(str(base_version_id or ""))
+        if base["character_id"] != character_id:
+            raise PersonaVersionNotFound(str(base_version_id))
+        rows = self.list_persona_versions(character_id)
+        if not rows or rows[-1]["id"] != base["id"]:
+            raise PersonaPatchConflict(
+                "base persona version is no longer current; preview again"
+            )
+        clean = normalize_persona_patch(patch)
+        candidate = merge_persona_spec(base["spec"], clean)
+        spec_hash = canonical_spec_hash(candidate)
+        existing = None
+        for row in rows:
+            if row["spec_hash"] == spec_hash and not str(
+                row.get("notes") or ""
+            ).startswith("rollback:"):
+                existing = row
+                break
+        semver = (
+            existing["semver"] if existing is not None
+            else next_persona_semver(
+                (row["semver"] for row in rows),
+                previous=latest_persona_spec(rows), spec=candidate,
+            )
+        )
+        reviewed = persona_patch_review_hash(
+            character_id, base["id"], base["spec_hash"], clean, spec_hash
+        )
+        return {
+            "character_id": character_id,
+            "base_version_id": base["id"],
+            "base_spec_hash": base["spec_hash"],
+            "patch": clean,
+            "spec": candidate,
+            "spec_hash": spec_hash,
+            "changes": patch_changes(base["spec"], candidate),
+            "semver": semver,
+            "existing_version_id": existing["id"] if existing is not None else None,
+            "reviewed_hash": reviewed,
+        }
+
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        """Read-only preview of a patch, bound to a reviewable hash (#28)."""
+
+        return self._patch_preview(character_id, base_version_id, patch)
+
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]:
+        """Apply only the exact patch a reviewer previewed (#28)."""
+
+        if not isinstance(reviewed_hash, str) or not reviewed_hash.strip():
+            raise PersonaPatchConflict("reviewed_hash is required")
+        with self.transaction():
+            self._lock_persona_character(str(character_id or ""))
+            preview = self._patch_preview(character_id, base_version_id, patch)
+            if preview["reviewed_hash"] != reviewed_hash.strip():
+                raise PersonaPatchConflict(
+                    "patch does not match the reviewed preview; preview again"
+                )
+            if preview["existing_version_id"] is not None:
+                return self.get_persona_version(preview["existing_version_id"])
+            return self.save_persona_version(
+                character_id=preview["character_id"],
+                spec=preview["spec"],
+                semver=preview["semver"],
+                created_by=created_by,
+                notes=notes,
+            )
+
 
 _PERSONA_EXPERIMENT_FIELDS = (
     "id", "character_id", "name", "definition_hash", "definition_json",
     "created_at", "created_by",
+)
+_PERSONA_EXPOSURE_FIELDS = (
+    "id", "experiment_id", "conversation_id", "arm",
+    "persona_version_id", "algorithm", "experiment_hash", "created_at",
 )
 
 
@@ -1532,6 +1660,15 @@ def _persona_experiment_record(
 
 class _PersonaExperimentStore:
     """Immutable experiment definitions shared by both adapters (#28)."""
+
+    def lock_persona_experiment(self, character_id: str, name: str) -> None:
+        """Serialise experiment definition creation per character and name.
+
+        The in-memory adapter is thread-unsafe and SQLite writes under BEGIN
+        IMMEDIATE; Postgres runs concurrent connections, so it overrides this
+        with a transaction-scoped advisory lock.
+        """
+        return None
 
     def _experiment_rows(self, character_id: str) -> List[Dict[str, Any]]:
         raise NotImplementedError
@@ -1578,6 +1715,74 @@ class _PersonaExperimentStore:
     def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(
             self._experiment_rows(str(character_id or "")),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+    def record_persona_exposure(
+        self, *, character_id: str, name: str, conversation_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        experiment_row = self.get_persona_experiment(character_id, name)
+        experiment = parse_experiment(experiment_row["definition"])
+        if experiment.definition_hash != experiment_row["definition_hash"]:
+            raise PersonaExposureConflict(experiment_row["name"])
+        conversation = self.get_conversation(
+            str(conversation_id or ""), tenant_id=tenant_id
+        )
+        if (
+            conversation is None
+            or conversation["character_id"] != experiment_row["character_id"]
+        ):
+            raise BadRequest(
+                "conversation not found for this character and tenant"
+            )
+        stored = self._exposure_find(
+            experiment_row["id"], conversation["id"]
+        )
+        if stored is None:
+            assignment = assignment_record(experiment, conversation["id"])
+            record = {
+                "id": "pxp_" + uuid.uuid4().hex[:16],
+                "experiment_id": experiment_row["id"],
+                "conversation_id": conversation["id"],
+                "arm": assignment["arm"],
+                "persona_version_id": assignment["persona_version_id"],
+                "algorithm": assignment["algorithm"],
+                "experiment_hash": assignment["experiment_hash"],
+                "created_at": time.time(),
+            }
+            self._exposure_insert(record)
+            stored = self._exposure_find(
+                experiment_row["id"], conversation["id"]
+            )
+        if stored is None:
+            raise RuntimeError("persona exposure insert was ignored without a row")
+        expected = assignment_record(experiment, stored["conversation_id"])
+        if (
+            stored["algorithm"], stored["experiment_hash"],
+            stored["arm"], stored["persona_version_id"],
+        ) != (
+            expected["algorithm"], expected["experiment_hash"],
+            expected["arm"], expected["persona_version_id"],
+        ):
+            raise PersonaExposureConflict(experiment_row["name"])
+        return stored
+    def get_persona_exposure(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        return self._exposure_find(
+            str(experiment_id or ""), str(conversation_id or "")
+        )
+    def list_persona_exposures(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return sorted(
+            self._exposure_rows(str(experiment_id or "")),
             key=lambda row: (row["created_at"], row["id"]),
         )
 
@@ -2867,6 +3072,14 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
     def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def lock_persona_experiment(self, character_id: str, name: str) -> None: ...
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]: ...
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]: ...
     def save_persona_experiment(
         self, *, character_id: str, payload: Mapping[str, Any],
         created_by: str = "system",
@@ -2875,6 +3088,14 @@ class Repository(Protocol):
         self, character_id: str, name: str
     ) -> Dict[str, Any]: ...
     def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def record_persona_exposure(
+        self, *, character_id: str, name: str, conversation_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+    def get_persona_exposure(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_persona_exposures(self, experiment_id: str) -> List[Dict[str, Any]]: ...
     def diff_persona_versions(
         self, old_id: str, new_id: str
     ) -> List[Tuple[str, Any, Any]]: ...
@@ -2991,7 +3212,12 @@ class Repository(Protocol):
         filters exactly and ignores the snooze clock.
         """
     def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
-        """Store one exemplar by id; ``consent`` gates selection."""
+        """Store one exemplar by id; ``consent`` gates selection.
+
+        An id already owned by another character is refused with
+        :class:`ExemplarIdConflict`: the ownership check and the write are one
+        atomic operation at the repository boundary.
+        """
 
     def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
         """One exemplar, or ``None``."""
@@ -3214,6 +3440,14 @@ class Repository(Protocol):
     def reserve_proactive(self, event: Dict[str, Any]) -> bool: ...
     def release_proactive(self, event_id: str) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
 
     def save_subscription(self, subscription: Dict[str, Any]) -> None: ...
     def get_subscription(
@@ -3913,6 +4147,30 @@ class InMemoryRepository(
             return
         self.persona_experiments[record["id"]] = copy.deepcopy(record)
 
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_exposures.values():
+            if (
+                row["experiment_id"] == experiment_id
+                and row["conversation_id"] == conversation_id
+            ):
+                return copy.deepcopy(row)
+        return None
+
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return [
+            copy.deepcopy(row)
+            for row in self.persona_exposures.values()
+            if row["experiment_id"] == experiment_id
+        ]
+
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        if self._exposure_find(
+            record["experiment_id"], record["conversation_id"]
+        ) is None:
+            self.persona_exposures[record["id"]] = copy.deepcopy(record)
+
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
@@ -4264,6 +4522,9 @@ class InMemoryRepository(
         return visible
     def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
         row = _normalise_exemplar(exemplar)
+        existing = self.voice_exemplars.get(row["id"])
+        if existing is not None and existing.get("character_id") != row["character_id"]:
+            raise ExemplarIdConflict(row["id"], existing.get("character_id"))
         self.voice_exemplars[row["id"]] = row
         return dict(row)
 
@@ -4769,6 +5030,26 @@ class InMemoryRepository(
         values = [
             event for event in self.proactive if event.get("character_id") == character_id
         ]
+        return [copy.deepcopy(event) for event in values[-limit:]][::-1]
+
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._list_lock:
+            values = [
+                event
+                for event in self.proactive
+                if event.get("user_id") == user_id
+                and (since is None or float(event.get("created_at") or 0.0) >= since)
+                and (until is None or float(event.get("created_at") or 0.0) < until)
+            ]
         return [copy.deepcopy(event) for event in values[-limit:]][::-1]
 
     def save_subscription(self, subscription: Dict[str, Any]) -> None:
@@ -7696,6 +7977,12 @@ class SqliteRepository(
         "(id, character_id, name, definition_hash, definition_json, "
         "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)"
     )
+    _PERSONA_EXPOSURE_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_exposures "
+        "(id, experiment_id, conversation_id, arm, persona_version_id, "
+        "algorithm, experiment_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
 
     def save_character(self, character: Dict[str, Any]) -> None:
         self._execute(
@@ -8009,6 +8296,45 @@ class SqliteRepository(
         self._execute(
             self._PERSONA_EXPERIMENT_INSERT_IGNORE,
             tuple(record[field] for field in _PERSONA_EXPERIMENT_FIELDS),
+        )
+
+    @staticmethod
+    def _exposure_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "experiment_id": row["experiment_id"],
+            "conversation_id": row["conversation_id"],
+            "arm": row["arm"],
+            "persona_version_id": row["persona_version_id"],
+            "algorithm": row["algorithm"],
+            "experiment_hash": row["experiment_hash"],
+            "created_at": row["created_at"],
+        }
+
+    def _exposure_find(
+        self, experiment_id: str, conversation_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_exposures "
+            "WHERE experiment_id = ? AND conversation_id = ?",
+            (experiment_id, conversation_id),
+        )
+        return self._exposure_from_row(row) if row else None
+
+    def _exposure_rows(self, experiment_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._exposure_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_exposures WHERE experiment_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (experiment_id,),
+            )
+        ]
+
+    def _exposure_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_EXPOSURE_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_EXPOSURE_FIELDS),
         )
 
     def append_message(self, message: Dict[str, Any]) -> None:
@@ -8507,13 +8833,14 @@ class SqliteRepository(
         return _filter_inbox(rows, state, stamp)
     def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
         row = _normalise_exemplar(exemplar)
-        self._execute(
+        updated = self._execute_count(
             "INSERT INTO voice_exemplars (id, character_id, scene_tags, text, "
             "source, consent, style_json, created_at) VALUES (?,?,?,?,?,?,?,?) "
             "ON CONFLICT (id) DO UPDATE SET character_id = excluded.character_id, "
             "scene_tags = excluded.scene_tags, text = excluded.text, "
             "source = excluded.source, consent = excluded.consent, "
-            "style_json = excluded.style_json, created_at = excluded.created_at",
+            "style_json = excluded.style_json, created_at = excluded.created_at "
+            "WHERE voice_exemplars.character_id = excluded.character_id",
             (
                 row["id"],
                 row["character_id"],
@@ -8525,6 +8852,11 @@ class SqliteRepository(
                 row["created_at"],
             ),
         )
+        if not updated:
+            existing = self.get_exemplar(row["id"])
+            raise ExemplarIdConflict(
+                row["id"], existing.get("character_id") if existing else None
+            )
         return row
 
     def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
@@ -9289,18 +9621,46 @@ class SqliteRepository(
             "ORDER BY rowid DESC LIMIT ?",
             (character_id, int(limit)),
         )
-        return [
-            {
-                "id": row["id"],
-                "character_id": row["character_id"],
-                "user_id": row["user_id"],
-                "kind": row["kind"],
-                "payload": json.loads(row["payload"] or "{}"),
-                "decision": json.loads(row["decision"] or "{}"),
-                "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
+        return [self._proactive_row(row) for row in rows]
+
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses = ["user_id = ?"]
+        params: List[Any] = [user_id]
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at < ?")
+            params.append(float(until))
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM proactive_events WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._proactive_row(row) for row in rows]
+
+    @staticmethod
+    def _proactive_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "user_id": row["user_id"],
+            "kind": row["kind"],
+            "payload": json.loads(row["payload"] or "{}"),
+            "decision": json.loads(row["decision"] or "{}"),
+            "created_at": row["created_at"],
+        }
 
     # ---------------------------------------------------------------- billing
     def save_subscription(self, subscription: Dict[str, Any]) -> None:

@@ -324,6 +324,13 @@ def _strings(value: Any) -> Iterator[str]:
             yield from _strings(item)
 
 
+def _record_timestamp(record: Mapping[str, Any]) -> Any:
+    timestamp = record.get("ts")
+    if timestamp is None:
+        timestamp = record.get("created_at")
+    return timestamp
+
+
 def scan_records(
     records: Iterable[Any],
     *,
@@ -335,8 +342,17 @@ def scan_records(
     A record is a decoded JSON value when possible; a bare line is scanned as
     text. Only counts are returned, never the match or the surrounding field:
     a scanner run by an operator must not become another place PII is printed.
+
+    With ``since``, only records whose top-level ``ts`` (falling back to
+    ``created_at``) is at or after the inclusive bound are scanned. Timestamps
+    accept epoch seconds and ISO-8601 strings. A record without either field
+    (including a bare non-JSON line) cannot be placed in the window and is
+    skipped; a present but malformed timestamp raises ``BadRequest``.
     """
 
+    from .usage_report import parse_window
+
+    since_stamp = parse_window(since) if since is not None else None
     counts: Dict[str, int] = defaultdict(int)
     records_seen = 0
     for record in records:
@@ -345,14 +361,17 @@ def scan_records(
                 record = json.loads(record)
             except (TypeError, ValueError):
                 pass
-        if since is not None and isinstance(record, Mapping):
-            timestamp = record.get("ts", record.get("created_at"))
-            if timestamp is not None:
-                try:
-                    if float(timestamp) < float(since):
-                        continue
-                except (TypeError, ValueError):
-                    pass
+        if since_stamp is not None:
+            timestamp = (
+                _record_timestamp(record) if isinstance(record, Mapping) else None
+            )
+            if timestamp is None or (
+                isinstance(timestamp, str) and not timestamp.strip()
+            ):
+                continue
+            stamp = parse_window(timestamp)
+            if stamp is None or stamp < since_stamp:
+                continue
         records_seen += 1
         for text in _strings(record):
             for item in detect(text, min_confidence):
@@ -375,6 +394,8 @@ def scan_lines(
         min_confidence=min_confidence,
         since=since,
     )
+
+
 
 
 def evaluate_corpora(

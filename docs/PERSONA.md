@@ -26,6 +26,20 @@ including `character_book` entries.
 at the character budget. Production assembles sections through the harness
 (`ctx.systemPrompt`) so they can be cached and diffed.
 
+### Voice exemplars in the prompt
+
+A character opts in by id (`LARES_VOICE_EXEMPLAR_CHARACTERS`) after human review.
+A chat turn may carry a `scene` tag; the service selects at most three consented
+rows, re-checks character and consent, charges each rendered block against
+`LARES_VOICE_EXEMPLAR_MAX_TOKENS`, and injects a kept row as an assistant message
+inside `<data kind="exemplar" trust="untrusted">` under the untrusted-data rule.
+An unlisted character stays prompt-only byte for byte, and a tight
+`LARES_CONTEXT_BUDGET_TOKENS` drops exemplars before memory or history.
+
+An opted-in turn writes one `voice_exemplars` decision (input hash, versions,
+count, tokens, budget) for `lares audit decisions --action voice_exemplars`; the
+id/text snapshot in its params lets replay skip a bank that has since changed.
+
 ## 3. Critique
 
 `score_reply` is a deterministic baseline:
@@ -68,6 +82,17 @@ when the bank is empty); `--reply` adds `score_style(reply, profile)`, the
 similarity, token cost and text. Both resolve the character in
 `--tenant`/`LARES_TENANT_ID`, exit `2` `character_not_found` otherwise, escape
 control characters in human output, and never write.
+
+### Promoting an approved turn
+
+`lares voice promote --character <id> --conversation <id> --turn <n> --scene
+<tag> [--scene <tag>] --consent [--id ID] [--actor NAME] [--tenant T] [--json]`
+copies one stored assistant reply into the bank as an `approved`, consented row
+dated by the turn, with the style vector computed from the reply. It refuses a
+turn of another character, a reply that no longer matches the record's output
+hash, a reply carrying a canary marker, an empty reply, an id that already
+belongs to another character, and any call without a scene tag or `--consent`.
+Each promotion writes one `voice_exemplar_promoted` decision.
 
 ## 4. Persona lock
 
@@ -180,6 +205,12 @@ reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
+**Style drift threshold.** Each character's persisted tracker under
+`persona_drift` carries its alarm `threshold` (default `2.0`; `PATCH
+/v1/characters/{id}` accepts `drift_threshold` from `0.1` to `20`). Changing
+it keeps the baseline, EWMA, samples and alarm latch intact, and `GET
+/v1/characters/{id}` returns the report as `drift`.
+
 ## 7. Failure modes
 
 - **Canon bloat**: too many fixed facts crowd the prompt. Keep canon small and
@@ -200,7 +231,16 @@ id into weighted spans without clocks or process state, so a conversation
 keeps its arm across restarts. `assignment_record` returns the exposure fields
 (`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
-`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation).
+`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation). `record_persona_exposure` re-checks the stored definition, confirms the conversation belongs to the character and tenant, and returns the existing row on replay; `get_persona_exposure` and `list_persona_exposures` read the ledger.
+
+The admin API defines and lists these experiments through
+`POST`/`GET /v1/characters/:id/experiments`; the first definition writes one
+`persona_experiment_created` decision record (`decision_id`, input hash,
+policy/model version, arm count). Creating a conversation with `experiment`
+assigns its arm deterministically, pins `persona_version_id`, records one
+idempotent exposure, returns the assignment, and appends one
+`persona_exposure_recorded` decision record. Admins list the ledger through
+`GET /v1/characters/:id/experiments/:name/exposures`.
 
 Operators can inspect the stored state, its decayed view, and the decoded
 recent event log with `GET /v1/relationships/{characterId}` or
@@ -209,6 +249,14 @@ recent event log with `GET /v1/relationships/{characterId}` or
 ## Relationship transitions
 
 `App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
+
+Explicit dialogue acts are mapped by `lares/relationship_acts.py` and
+`App.apply_dialogue_act(...)` over the same transition table: conservative
+English and Chinese cues cover promise kept/broken, vulnerability, conflict,
+apology (repair), boundary violation, and milestone. Harm cues outrank an
+apology in the same utterance, negated or ambiguous text yields no act, the
+classification decision is audited, and deltas still pass through the shared
+guards.
 
 ## Relationship reset
 
@@ -301,10 +349,28 @@ samples without exposing raw output; zero valid samples raises `RubricError`
 rather than recording a fake zero. The prompt contains only bounded character
 identity and reply text, marked as data.
 
-## 11. Drift-label calibration
+## 11. Approved-reply centroid distance
+
+`lares.centroid_drift.ApprovedReplyCentroid` builds a unit centroid from a character's approved, consented voice exemplars (`from_repository` reads the existing exemplar bank; card and withdrawn rows are excluded, duplicates are deduped by id and order is deterministic). Embeddings are validated as finite, same-dimension, non-zero vectors; provider errors, dimension or model changes, empty replies and cancellation to a zero centroid raise `CentroidError` instead of fabricating a distance. `score` returns cosine distance and a threshold breach flag; centroids round-trip through `to_dict`/`from_dict` with schema validation so operators can store or audit the exact vector space used.
+
+## 12. Drift-label calibration
 
 `lares.drift_calibration.calibration_report` joins operator labels (`drift`/`stable`, bool, or 0/1) to persisted alarm flags or a score threshold and reports the confusion matrix, precision, recall, F1, specificity, false-alarm/false-negative rates, accuracy, point-biserial correlation and per-class score distributions. Undefined rates and correlations are `None`, duplicate/malformed rows raise `CalibrationError`, and `best_threshold` selects the F1-maximizing cutoff (ties prefer higher recall, then higher threshold) with an optional recall floor without inventing a default when no cutoff qualifies.
 
-## 11. Experiment reports
+## 13. Experiment reports
 
 `lares.experiment_report.experiment_report` joins an experiment definition to stored exposure rows and optional conversation outcomes. Each exposure is re-derived with `verify_assignment`; stale definition hashes, wrong algorithms, unknown arms, mismatched versions, duplicate ids/conversations, malformed timestamps and outcomes for unexposed conversations raise typed `ExperimentReportError`. The report returns per-arm configured weight share, observed exposure share and delta, outcome counts, and per-metric mean/n (booleans become 1/0 rates; missing metrics report n=0 with mean `None`), never conversation ids.
+
+
+## Reviewed persona patches
+
+`preview_persona_patch(character_id, base_version_id, patch)` applies a
+JSON-merge-patch mapping to the current immutable version without writing,
+validates canon, reports the changed top-level fields, the resulting spec and
+semver, and binds the preview to a `reviewed_hash` (base version, base hash,
+normalised patch and candidate hash). `apply_persona_patch` requires that hash
+inside one repository transaction and refuses with `PersonaPatchConflict` when
+the base is no longer current or the hash differs, so a stale or edited review
+cannot be applied. Malformed patches, no-op patches and canon conflicts raise
+`PersonaPatchError`; a candidate identical to an existing version returns that
+row instead of creating a duplicate.

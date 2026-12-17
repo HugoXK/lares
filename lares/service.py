@@ -125,6 +125,13 @@ from .errors import (
     NotFound,
     Unauthorized,
 )
+from .experiments import (
+    ASSIGNMENT_ALGORITHM,
+    EXPERIMENT_VERSION,
+    ExperimentError,
+    assignment_record,
+    parse_experiment,
+)
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -137,8 +144,10 @@ from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .keyring import KEY_DIR_ENV, Keyring
 from .llm import (
     DEFAULT_MAX_HISTORY_CHARS,
+    VOICE_EXEMPLAR_K,
     DeterministicGateway,
     ModelGateway,
+    voice_exemplar_cost,
     world_fact_cost,
     world_fact_header_cost,
 )
@@ -206,13 +215,16 @@ from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import (
     MAX_CANON_REPAIRS,
     MAX_REPAIR_RULES,
+    CanonConflict,
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    load_drift,
     relationship_trace_attributes,
     render_relationship_state,
     repair_spec,
     score_reply,
+    set_drift_threshold,
     validate_reply,
 )
 from .pii import detect as detect_pii
@@ -227,6 +239,10 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
+from .relationship_acts import (
+    DIALOGUE_ACT_POLICY_VERSION,
+    classify_dialogue_act,
+)
 from .relationship_policy import RELATIONSHIP_POLICY_VERSION
 from .relationships import (
     DEFAULT_EVENT_LIMIT,
@@ -237,6 +253,9 @@ from .relationships import (
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
+    PersonaExperimentConflict,
+    PersonaExperimentNotFound,
+    PersonaExposureConflict,
     PersonaVersionNotFound,
     Repository,
 )
@@ -474,6 +493,8 @@ BULK_PREVIEW_DIFFS = 50
 BULK_CONFIRM_TTL = 300
 BULK_PATCH_FIELDS = ("text", "importance", "pinned")
 BULK_OPERATIONS = ("patch", "delete")
+CHARACTER_EDIT_POLICY = "character-edit"
+CHARACTER_EDIT_POLICY_VERSION = "character-edit/1"
 PERSONA_BULK_MAX = 200
 
 # Prometheus label values must not carry user or tenant ids: the raw request
@@ -505,7 +526,9 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "characters", "{character_id}", "experiments"),
     ("v1", "characters", "{character_id}", "persona", "upgrade"),
+    ("v1", "characters", "{character_id}", "experiments", "{experiment_name}", "exposures"),
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
@@ -925,6 +948,8 @@ class App:
         clock: Optional[Any] = None,
         async_extraction: bool = False,
         history_max_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        voice_exemplar_characters: Optional[Iterable[str]] = None,
+        voice_exemplar_max_tokens: int = 256,
         consolidation_min_age_days: float = 14.0,
         retention_days: float = 90.0,
         embedding_provider: Optional[EmbeddingProvider] = None,
@@ -1041,6 +1066,12 @@ class App:
         self._clock = clock or time.time
         self.async_extraction = bool(async_extraction)
         self.history_max_chars = max(0, int(history_max_chars))
+        # #27 P24c: exemplar injection is opt-in per reviewed character; an
+        # empty set keeps every prompt prompt-only.
+        self.voice_exemplar_characters = frozenset(
+            str(item) for item in (voice_exemplar_characters or ()) if str(item)
+        )
+        self.voice_exemplar_max_tokens = max(0, int(voice_exemplar_max_tokens))
         self.consolidation_min_age_days = max(0.0, float(consolidation_min_age_days))
         self.retention_days = max(0.0, float(retention_days))
         #: #55: how many write-tool calls one turn may land. The lock makes the
@@ -3120,6 +3151,83 @@ class App:
             )
             record_decision(self.repo, decision, session_id=record.conversation_id)
 
+    def _attach_context_exemplars(self, context: Dict[str, Any]) -> None:
+        self._attach_voice_exemplars(
+            context["spec"], context["character"]["id"],
+            str(context.get("scene") or ""),
+            conversation_id=context["conversation"]["id"],
+        )
+
+    def _attach_voice_exemplars(
+        self,
+        spec: PersonaSpec,
+        character_id: str,
+        scene: str,
+        *,
+        conversation_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Select consented voice exemplars for one opted-in character turn.
+
+        One audited decision carries the input hash and scores, never exemplar
+        text; a disabled character or empty bank stays prompt-only.
+        """
+
+        if (
+            character_id not in self.voice_exemplar_characters
+            or self.voice_exemplar_max_tokens <= 0
+        ):
+            return []
+        picks = self.repo.select_exemplars(
+            character_id,
+            scene,
+            k=VOICE_EXEMPLAR_K,
+            token_budget=self.voice_exemplar_max_tokens,
+        )
+        selected: List[Dict[str, str]] = []
+        used = 0
+        for pick in picks:
+            # Re-check at the injection boundary: a broken adapter must not
+            # cross the consent or character line.
+            if not isinstance(pick, Mapping) or pick.get("consent") is not True:
+                continue
+            if str(pick.get("character_id") or "") != character_id:
+                continue
+            text = str(pick.get("text") or "")
+            cost = voice_exemplar_cost(text)
+            if not text.strip() or used + cost > self.voice_exemplar_max_tokens:
+                continue
+            selected.append({"id": str(pick.get("id") or ""), "text": text})
+            used += cost
+        spec.voice_exemplars = selected
+        collector = current_collector()
+        trace_id = getattr(collector, "trace_id", None) or new_request_id()
+        tenant_id = getattr(collector, "tenant_id", None) or current_tenant()
+        decision = DecisionRecord.build(
+            tenant_id=str(tenant_id or "default"),
+            actor="system",
+            action="voice_exemplars",
+            subject=character_id,
+            inputs={
+                "script": "voice_exemplars",
+                "character_id": character_id,
+                "scene": scene,
+                "k": VOICE_EXEMPLAR_K,
+                "token_budget": self.voice_exemplar_max_tokens,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "selected_count": float(len(selected)),
+                "selected_tokens": float(used),
+                "token_budget": float(self.voice_exemplar_max_tokens),
+            },
+            outcome="selected" if selected else "empty",
+            trace_id=trace_id,
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
+        return selected
+
     def _record_retrieval_decision(
         self,
         character_id: str,
@@ -3702,6 +3810,8 @@ class App:
             }
 
         spec = PersonaSpec.from_card(card)
+        if payload.get("card") is None:
+            self._check_canon_or_conflict(spec)
         character = {
             "id": "lar_" + uuid.uuid4().hex[:12],
             "name": spec.name,
@@ -3712,6 +3822,105 @@ class App:
         self.repo.save_character(character)
         self.repo.save_state(LarState(lar_id=character["id"]))
         return self._character_summary(character)
+
+    def update_character(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Edit a Lar's native fields as a new persona version.
+
+        Refuses contradictory canon before any write with 422
+        ``canon_conflict`` and the conflicting rule ids so a client (including
+        the console) can resolve it. Existing conversations keep their pin.
+        """
+
+        character = self._require_character(character_id)
+        payload = payload if isinstance(payload, dict) else {}
+        fields = ("name", "description", "personality", "system_prompt",
+                  "greeting", "canon", "drift_threshold")
+        unknown = sorted(set(payload) - set(fields))
+        if unknown:
+            raise ApiError(400, "bad_request",
+                           "unknown character field(s): " + ", ".join(unknown))
+        if not payload:
+            raise ApiError(400, "bad_request",
+                           "at least one character field is required")
+        card = copy.deepcopy(character.get("card") or {})
+        node = card.get("spec") if isinstance(card.get("spec"), dict) else card
+        data = node.get("data") if isinstance(node.get("data"), dict) else node
+        existing_spec = PersonaSpec.from_card(character.get("card") or {})
+        structured_canon = bool(existing_spec.canon_rules)
+        changed: List[str] = []
+        if "name" in payload:
+            data["name"] = require_str(payload, "name", max_length=MAX_NAME)
+            changed.append("name")
+        for key, limit in (("description", MAX_DESCRIPTION),
+                           ("personality", MAX_PROMPT),
+                           ("system_prompt", MAX_PROMPT)):
+            if key in payload:
+                data[key] = optional_str(payload, key, max_length=limit) or ""
+                changed.append(key)
+        if "greeting" in payload:
+            field = "greeting" if "greeting" in data and "first_mes" not in data else "first_mes"
+            data[field] = optional_str(payload, "greeting", max_length=MAX_TEXT) or ""
+            changed.append("greeting")
+        if "canon" in payload:
+            requested = validate_canon(payload.get("canon"))
+            if structured_canon and not requested:
+                # The console editor only renders legacy string canon. Saving
+                # its empty textarea must not discard structured rules; only a
+                # non-empty canon explicitly replaces the structured form.
+                pass
+            else:
+                data["canon"] = requested
+                data.pop("canon_rules", None)
+                changed.append("canon")
+        if "drift_threshold" in payload:
+            try:
+                set_drift_threshold(card, payload.get("drift_threshold"))
+            except ValueError as error:
+                raise ApiError(400, "bad_request", str(error)) from error
+            changed.append("drift_threshold")
+        spec = PersonaSpec.from_card(card)
+        if not changed:
+            return self.get_character(character_id)
+        self._check_canon_or_conflict(spec)
+        updated = copy.deepcopy(character)
+        updated["name"] = spec.name
+        updated["card"] = card
+        with self.repo.transaction():
+            self.repo.save_character(updated)
+            record_decision(self.repo, DecisionRecord.build(
+                tenant_id=current_tenant(),
+                actor=str(current_principal().get("sub") or "operator"),
+                action="character_updated", subject=character_id,
+                inputs={"character_id": character_id, "fields": changed,
+                        "rules_hash": spec.rules_hash},
+                policy_version=CHARACTER_EDIT_POLICY_VERSION,
+                model_version=CHARACTER_EDIT_POLICY,
+                scores={"fields": float(len(changed)),
+                        "canon_items": float(
+                            len(spec.canon)
+                            + sum(len(items) for items in spec.canon_rules.values())
+                        )},
+                outcome="updated",
+                trace_id=current_trace_id() or new_request_id(),
+                created_at=self.now(),
+            ))
+        return self.get_character(character_id)
+
+    def _check_canon_or_conflict(self, spec: PersonaSpec) -> None:
+        """Refuse a canon that cannot compile, naming conflicting rules."""
+        try:
+            compile_canon(spec)
+        except CanonConflict as error:
+            raise ApiError(
+                422, "canon_conflict", str(error),
+                extra={"canon_error": str(error),
+                       "rule_ids": list(error.rule_ids)},
+            ) from error
+        except ValueError as error:
+            raise ApiError(422, "canon_invalid", str(error),
+                           extra={"canon_error": str(error)}) from error
 
     def list_characters(self) -> List[Dict[str, Any]]:
         return [
@@ -3732,10 +3941,12 @@ class App:
             "system_prompt": str(spec.voice.get("system_prompt") or ""),
             "greeting": spec.greeting,
             "canon": list(spec.canon),
+            "canon_rules": copy.deepcopy(spec.canon_rules),
             "sections": spec.sections(),
             "rendered": spec.render_system_prompt(),
             "issues": spec.validate(),
         }
+        detail["drift"] = load_drift(character["card"]).report()
         return detail
 
     def _require_character(self, character_id: str) -> Dict[str, Any]:
@@ -3756,6 +3967,84 @@ class App:
             "spec_issues": spec.validate(),
             "created_at": character["created_at"],
         }
+
+    # ------------------------------------------------------ persona experiments
+    def create_persona_experiment(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Define an immutable experiment; identical replays are idempotent."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        actor = str(current_principal().get("sub") or "operator")
+        try:
+            parsed = parse_experiment(payload)
+        except ExperimentError as error:
+            raise ApiError(400, "bad_request", str(error)) from error
+        existing = None
+        with self.repo.transaction():
+            self.repo.lock_persona_experiment(character_id, parsed.name)
+            try:
+                existing = self.repo.get_persona_experiment(
+                    character_id, parsed.name
+                )
+            except PersonaExperimentNotFound:
+                pass
+            try:
+                stored = self.repo.save_persona_experiment(
+                    character_id=character_id, payload=payload, created_by=actor
+                )
+            except PersonaVersionNotFound as error:
+                raise ApiError(
+                    404, "persona_version_not_found", str(error)
+                ) from error
+            except PersonaExperimentConflict as error:
+                raise ApiError(
+                    409, "persona_experiment_conflict", str(error)
+                ) from error
+            if existing is None:
+                record_decision(
+                    self.repo,
+                    DecisionRecord.build(
+                        tenant_id=current_tenant(), actor=actor,
+                        action="persona_experiment_created",
+                        subject=stored["id"],
+                        inputs={"character_id": character_id,
+                                "name": stored["name"],
+                                "definition_hash": stored["definition_hash"]},
+                        policy_version=EXPERIMENT_VERSION,
+                        model_version=ASSIGNMENT_ALGORITHM,
+                        scores={
+                            "arms": float(len(stored["definition"]["arms"]))
+                        },
+                        outcome="created",
+                        trace_id=current_trace_id() or new_request_id(),
+                        created_at=self.now(),
+                    ),
+                )
+        return stored
+
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
+        """List one character's experiment definitions, oldest first."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        return self.repo.list_persona_experiments(character_id)
+
+    def list_persona_exposures(
+        self, character_id: str, experiment_name: str
+    ) -> List[Dict[str, Any]]:
+        """List one experiment's exposure ledger, oldest first."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        try:
+            experiment = self.repo.get_persona_experiment(
+                character_id, experiment_name
+            )
+        except PersonaExperimentNotFound as error:
+            raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+        return self.repo.list_persona_exposures(experiment["id"])
 
     # ------------------------------------------------------------ conversations
     def create_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3779,21 +4068,97 @@ class App:
             "created_at": self.now(),
             "tenant_id": current_tenant(),
         }
-        if payload.get("persona_version_id") is not None:
-            conversation["persona_version_id"] = require_str(
-                payload, "persona_version_id", max_length=128
-            )
-        else:
-            versions = self.repo.list_persona_versions(character["id"])
-            if versions:
-                conversation["persona_version_id"] = versions[-1]["id"]
-        try:
-            self.repo.save_conversation(conversation)
-        except PersonaVersionNotFound:
-            raise ApiError(
-                404, "persona_version_not_found", "persona version not found"
-            ) from None
-        return self._conversation_summary(conversation)
+        experiment_name = payload.get("experiment")
+        experiment_row = None
+        exposure = None
+        if experiment_name is not None:
+            if not isinstance(experiment_name, str) or not experiment_name.strip():
+                raise ApiError(
+                    400, "bad_request", "experiment must be a non-empty string"
+                )
+            experiment_name = experiment_name.strip()
+            try:
+                experiment_row = self.repo.get_persona_experiment(
+                    character["id"], experiment_name
+                )
+            except PersonaExperimentNotFound as error:
+                raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+            try:
+                parsed = parse_experiment(experiment_row["definition"])
+            except ExperimentError as error:
+                raise ApiError(409, "persona_exposure_conflict", str(error)) from error
+            if parsed.definition_hash != experiment_row["definition_hash"]:
+                raise ApiError(
+                    409,
+                    "persona_exposure_conflict",
+                    "stored experiment hash does not match its definition",
+                )
+            conversation["persona_version_id"] = assignment_record(
+                parsed, conversation["id"]
+            )["persona_version_id"]
+        # An experiment pins its arm's version; otherwise preserve main's
+        # explicit persona_version_id or default-to-latest behavior.
+        if experiment_name is None:
+            if payload.get("persona_version_id") is not None:
+                conversation["persona_version_id"] = require_str(
+                    payload, "persona_version_id", max_length=128
+                )
+            else:
+                versions = self.repo.list_persona_versions(character["id"])
+                if versions:
+                    conversation["persona_version_id"] = versions[-1]["id"]
+        with self.repo.transaction():
+            try:
+                self.repo.save_conversation(conversation)
+            except PersonaVersionNotFound as error:
+                raise ApiError(404, "persona_version_not_found", str(error)) from error
+            if experiment_row is not None:
+                try:
+                    exposure = self.repo.record_persona_exposure(
+                        character_id=character["id"],
+                        name=experiment_name,
+                        conversation_id=conversation["id"],
+                        tenant_id=current_tenant(),
+                    )
+                except PersonaExperimentNotFound as error:
+                    raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+                except PersonaExposureConflict as error:
+                    raise ApiError(409, "persona_exposure_conflict", str(error)) from error
+                actor = str(current_principal().get("sub") or "operator")
+                record_decision(
+                    self.repo,
+                    DecisionRecord.build(
+                        tenant_id=current_tenant(), actor=actor,
+                        action="persona_exposure_recorded",
+                        subject=exposure["id"],
+                        inputs={
+                            "experiment_id": experiment_row["id"],
+                            "experiment": experiment_row["name"],
+                            "character_id": character["id"],
+                            "conversation_id": conversation["id"],
+                            "arm": exposure["arm"],
+                            "persona_version_id": exposure["persona_version_id"],
+                            "experiment_hash": exposure["experiment_hash"],
+                        },
+                        policy_version=EXPERIMENT_VERSION,
+                        model_version=ASSIGNMENT_ALGORITHM,
+                        scores={"arms": float(len(parsed.arms))},
+                        outcome="assigned",
+                        trace_id=current_trace_id() or new_request_id(),
+                        created_at=self.now(),
+                    ),
+                    session_id=conversation["id"],
+                )
+        summary = self._conversation_summary(conversation)
+        if exposure is not None and experiment_row is not None:
+            summary["experiment"] = {
+                "name": experiment_row["name"],
+                "arm": exposure["arm"],
+                "persona_version_id": exposure["persona_version_id"],
+                "exposure_id": exposure["id"],
+                "definition_hash": exposure["experiment_hash"],
+            }
+        return summary
 
     def list_conversations(self, character_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return [
@@ -4756,6 +5121,7 @@ class App:
         spec.canary = canary
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
+        scene = optional_str(payload, "scene", max_length=MAX_NAME) or ""
 
         verdict = screen(text, self.policy)
         # One classification drives the reply and the resource list, so a turn
@@ -4854,6 +5220,7 @@ class App:
             "user_id": user_id,
             "injection": injection,
             "canary": canary,
+            "scene": scene,
             "relationship_trace": relationship_trace,
         }
 
@@ -5454,6 +5821,7 @@ class App:
         if context.get("injection") and context["injection"]["blocked"]:
             return self._refuse_injection(context)
 
+        self._attach_context_exemplars(context)
         extraction = self._contradiction_extraction(context, context["turn"], now)
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
@@ -5805,6 +6173,7 @@ class App:
             raise
 
         with capture_trace(trace):
+            self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
@@ -6583,6 +6952,7 @@ class App:
         # ``_post_message_body``; only this non-support branch still needs it.
         with capture_trace(trace):
             self._begin_user_turn(context)
+            self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, turn)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
@@ -6909,6 +7279,9 @@ class App:
         trace.set(relationship_trace)
         with capture_trace(trace):
             try:
+                self._attach_voice_exemplars(
+                    spec, character["id"], "", conversation_id=conversation_id
+                )
                 candidates: List[Dict[str, Any]] = []
                 used = self._retrieve_memories(
                     character["id"],
@@ -9705,6 +10078,56 @@ class App:
             "decision_id": decision_id or decision.decision_id,
         }
 
+    def apply_dialogue_act(
+        self,
+        character_id: str,
+        user_id: str,
+        text: str,
+        source_turn: int,
+        *,
+        conversation_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Classify an explicit dialogue act and apply its transition (#29)."""
+        self._require_character(character_id)
+        if (isinstance(source_turn, bool) or not isinstance(source_turn, int)
+                or source_turn < 0):
+            raise ApiError(400, "bad_request", "source_turn must be a non-negative integer")
+        if conversation_id is not None:
+            conversation = self._require_conversation(conversation_id)
+            if (conversation["character_id"] != character_id
+                    or conversation.get("user_id") != user_id):
+                raise ApiError(400, "bad_request", "conversation does not belong to this relationship")
+        try:
+            act = classify_dialogue_act(text)
+        except ValueError as error:
+            raise ApiError(400, "bad_request", str(error))
+        stamp = self.now() if now is None else float(now)
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(), actor="system",
+            action="relationship_dialogue_act", subject=character_id,
+            inputs={"character_id": character_id, "user_id": user_id,
+                    "source_turn": source_turn, "conversation_id": conversation_id,
+                    "text": text},
+            policy_version=DIALOGUE_ACT_POLICY_VERSION,
+            model_version=self.model_version,
+            scores={"priority": float(act.priority)} if act else {},
+            outcome=act.name if act else "no_dialogue_act",
+            trace_id=current_trace_id() or new_request_id(), created_at=stamp,
+        )
+        recorded = record_decision(self.repo, decision, session_id=conversation_id)
+        classification_id = recorded or decision.decision_id
+        if act is None:
+            return {"act": None, "applied": False, "reason": "no_dialogue_act",
+                    "type": None, "delta": {}, "multiplier": 0.0,
+                    "state": self.repo.get_relationship(character_id, user_id),
+                    "classification_decision_id": classification_id, "decision_id": None}
+        result = self.apply_relationship_event(
+            character_id, user_id, act.event_type, source_turn,
+            conversation_id=conversation_id, now=stamp)
+        result.update(act=act.name, classification_decision_id=classification_id)
+        return result
+
     # -------------------------------------------------------------- proactivity
     def decide_proactive(
         self, payload: Dict[str, Any], *, now: Optional[float] = None
@@ -9877,27 +10300,12 @@ class App:
         ]
         prior_rows = []
         if user_id:
-            # One character's rows are the same rows through every conversation
-            # with that character, so ask once per character: counting them per
-            # conversation made the cap scale with the user's conversation count.
-            character_ids = []
-            seen_characters = set()
-            for conversation in self.repo.list_conversations():
-                if conversation.get("user_id") != user_id:
-                    continue
-                character_id = str(conversation.get("character_id"))
-                if character_id in seen_characters:
-                    continue
-                seen_characters.add(character_id)
-                character_ids.append(character_id)
-            for character_id in character_ids:
-                prior_rows.extend(self.repo.list_proactive(character_id, 1000))
-            deduped = {}
-            for row in prior_rows:
-                if row.get("user_id") != user_id:
-                    continue
-                deduped.setdefault(str(row.get("id") or id(row)), row)
-            prior_rows = list(deduped.values())
+            # Ask the user-scoped table directly. Walking conversations made a
+            # deleted conversation silently reset the cap even while its stored
+            # send still counted.
+            prior_rows = self.repo.list_proactive_for_user(
+                user_id, since=day_start, until=day_end, limit=1000
+            )
         ledger.extend(
             restraint_entries(prior_rows, since=day_start, until=day_end)
         )
@@ -11885,6 +12293,9 @@ class App:
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
                 return 200, self.get_character(parts[2])
 
+            if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
+                return 200, self.update_character(parts[2], body)
+
             if (
                 method == "POST"
                 and len(parts) == 5
@@ -11892,6 +12303,37 @@ class App:
                 and parts[3:] == ["persona", "upgrade"]
             ):
                 return 200, self.bulk_upgrade_character_persona(parts[2], body)
+
+            if (
+                method in ("GET", "POST")
+                and len(parts) == 4
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "experiments"
+            ):
+                if method == "GET":
+                    items, next_cursor = paginate(
+                        self.list_persona_experiments(parts[2]),
+                        limit=self._query_int(query, "limit", 20),
+                        cursor=query.get("cursor", [None])[0],
+                        sort_key="persona_experiments",
+                    )
+                    return 200, {"items": items, "next_cursor": next_cursor}
+                return 201, self.create_persona_experiment(parts[2], body)
+
+            if (
+                method == "GET"
+                and len(parts) == 6
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "experiments"
+                and parts[5] == "exposures"
+            ):
+                items, next_cursor = paginate(
+                    self.list_persona_exposures(parts[2], unquote(parts[4])),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="persona_exposures",
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
 
             if (
                 method == "POST"

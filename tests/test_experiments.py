@@ -13,6 +13,8 @@ from lares.experiments import (
     parse_experiment,
     verify_assignment,
 )
+from lares.repository import SqliteRepository
+from lares.service import App
 
 ARMS = [
     {"name": "treatment", "persona_version_id": "pv_treatment", "weight": 1},
@@ -160,6 +162,264 @@ class ExperimentTests(unittest.TestCase):
         with self.assertRaises(ExperimentError):
             assign_arm({"name": "raw"}, "conv_alpha")
         self.assertIsInstance(experiment, Experiment)
+
+
+def _experiment_payload(repo, character_id, name="onboarding"):
+    versions = repo.list_persona_versions(character_id)
+    versions.append(repo.save_persona_version(
+        character_id=character_id, spec={"voice": "warm"}))
+    return {"name": name, "arms": [
+        {"name": "control", "persona_version_id": versions[0]["id"]},
+        {"name": "treatment", "persona_version_id": versions[-1]["id"], "weight": 2}]}
+
+
+class PersonaExperimentApiTests(unittest.TestCase):
+    def setUp(self):
+        self.app = App(token="operator", auth_secret="secret")
+        self.admin = {"Authorization": "Bearer operator"}
+        status, character = self.app.dispatch(
+            "POST", "/v1/characters", {"name": "Aurelia"}, self.admin)
+        self.assertEqual(status, 201)
+        self.path = f"/v1/characters/{character['id']}/experiments"
+        self.body = _experiment_payload(self.app.repo, character["id"])
+
+    def _decisions(self, app=None):
+        events = (app or self.app).repo.list_events(event_type="decision.recorded")
+        return [e["payload"] for e in events
+                if e["payload"].get("action") == "persona_experiment_created"]
+
+    def test_define_replays_idempotently_and_audits_once(self):
+        status, stored = self.app.dispatch("POST", self.path, self.body, self.admin)
+        self.assertEqual(status, 201)
+        status, replay = self.app.dispatch("POST", self.path,
+            {**self.body, "arms": self.body["arms"][::-1]}, self.admin)
+        self.assertEqual((status, replay["id"], replay["definition_hash"]),
+                         (201, stored["id"], stored["definition_hash"]))
+        self.assertTrue(stored["id"].startswith("pex_"))
+        self.assertEqual([a["name"] for a in stored["definition"]["arms"]],
+                         ["control", "treatment"])
+        decisions = self._decisions()
+        self.assertEqual(len(decisions), 1)
+        record = decisions[0]
+        self.assertEqual((record["subject"], record["actor"], record["outcome"],
+                          record["policy_version"], record["model_version"],
+                          record["scores"], len(record["inputs_hash"])),
+                         (stored["id"], "service", "created", "persona-experiment/1",
+                          "sha256-weighted-v1", {"arms": 2.0}, 64))
+        self.assertTrue(record["decision_id"].startswith("dec_"))
+
+    def test_list_paginates_and_stays_inside_role_and_tenant(self):
+        self.app.dispatch("POST", self.path, self.body, self.admin)
+        self.app.dispatch("POST", self.path,
+                          {**self.body, "name": "onboarding-2"}, self.admin)
+        status, page = self.app.dispatch("GET", self.path + "?limit=1", headers=self.admin)
+        status2, rest = self.app.dispatch(
+            "GET", self.path + "?limit=1&cursor=" + page["next_cursor"], headers=self.admin)
+        self.assertEqual((status, status2,
+                          {page["items"][0]["name"], rest["items"][0]["name"]}),
+                         (200, 200, {"onboarding", "onboarding-2"}))
+        self.assertEqual(self.app.dispatch(
+            "GET", self.path + "?limit=x", headers=self.admin)[0], 400)
+        status, member = self.app.dispatch(
+            "POST", "/v1/auth/session", {"user_id": "m"}, self.admin)
+        self.assertEqual(status, 201)
+        status, other = self.app.dispatch("POST", "/v1/auth/session",
+            {"user_id": "a", "tenant_id": "acme", "roles": ["admin"]}, self.admin)
+        self.assertEqual(status, 201)
+        for headers, expected in (
+            ({"Authorization": "Bearer " + member["token"]}, 403),
+            ({"Authorization": "Bearer " + other["token"]}, 404),
+        ):
+            for method, body in (("GET", None), ("POST", self.body)):
+                self.assertEqual(self.app.dispatch(
+                    method, self.path, body, headers)[0], expected)
+
+    def test_invalid_conflicting_and_unknown_versions_are_typed(self):
+        status, error = self.app.dispatch("POST", self.path, {"name": "x"}, self.admin)
+        self.assertEqual((status, error["error"]["code"]), (400, "bad_request"))
+        self.assertEqual(self.app.dispatch(
+            "POST", self.path, self.body, self.admin)[0], 201)
+        conflict = self.app.dispatch(
+            "POST", self.path, {**self.body, "salt": "s2"}, self.admin)
+        self.assertEqual((conflict[0], conflict[1]["error"]["code"]),
+                         (409, "persona_experiment_conflict"))
+        missing = self.app.dispatch("POST", self.path, {"name": "bad", "arms": [
+            {"name": "a", "persona_version_id": "pv_missing"},
+            {"name": "b", "persona_version_id":
+                self.body["arms"][0]["persona_version_id"]}]}, self.admin)
+        self.assertEqual((missing[0], missing[1]["error"]["code"]),
+                         (404, "persona_version_not_found"))
+        self.assertEqual(self.app.dispatch("POST",
+            "/v1/characters/lar_missing/experiments", self.body, self.admin)[0], 404)
+        self.assertEqual(len(self._decisions()), 1)
+
+    def test_sqlite_adapter_runs_the_route_and_records_one_decision(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        app = App(token="operator", auth_secret="secret", repository=repo)
+        status, character = app.dispatch(
+            "POST", "/v1/characters", {"name": "Aurelia"}, self.admin)
+        self.assertEqual(status, 201)
+        path = f"/v1/characters/{character['id']}/experiments"
+        body = _experiment_payload(repo, character["id"], name="sqlite")
+        first = app.dispatch("POST", path, body, self.admin)
+        replay = app.dispatch("POST", path, body, self.admin)
+        self.assertEqual(
+            (first[0], replay[0], first[1]["id"]), (201, 201, replay[1]["id"]))
+        self.assertEqual(len(self._decisions(app)), 1)
+
+
+class PersonaExposureApiTests(unittest.TestCase):
+    def _app(self, repository=None):
+        options = {"token": "operator", "auth_secret": "secret"}
+        if repository is not None:
+            options["repository"] = repository
+        app = App(**options)
+        headers = {"Authorization": "Bearer operator"}
+        status, character = app.dispatch(
+            "POST", "/v1/characters", {"name": "Aurelia"}, headers)
+        self.assertEqual(status, 201)
+        control = app.repo.list_persona_versions(character["id"])[0]
+        treatment = app.repo.save_persona_version(
+            character_id=character["id"], spec={"voice": "warm"})
+        body = {"name": "onboarding", "arms": [
+            {"name": "control", "persona_version_id": control["id"]},
+            {"name": "treatment", "persona_version_id": treatment["id"]}]}
+        status, experiment = app.dispatch(
+            "POST", f"/v1/characters/{character['id']}/experiments", body, headers)
+        self.assertEqual(status, 201)
+        return app, headers, character["id"], experiment
+
+    def test_conversation_assignment_is_pinned_and_audited_on_both_adapters(self):
+        for label, repository in (("memory", None),
+                                  ("sqlite", SqliteRepository(":memory:"))):
+            if repository is not None:
+                self.addCleanup(repository.close)
+            with self.subTest(adapter=label):
+                app, headers, character_id, experiment = self._app(repository)
+                status, created = app.dispatch(
+                    "POST", "/v1/conversations",
+                    {"character_id": character_id, "experiment": "onboarding"},
+                    headers)
+                self.assertEqual(status, 201)
+                assignment = created["experiment"]
+                versions = {arm["name"]: arm["persona_version_id"]
+                            for arm in experiment["definition"]["arms"]}
+                self.assertEqual(
+                    (assignment["name"], assignment["definition_hash"],
+                     assignment["persona_version_id"],
+                     assignment["exposure_id"].startswith("pxp_")),
+                    ("onboarding", experiment["definition_hash"],
+                     versions[assignment["arm"]], True))
+                stored = app.repo.get_conversation(created["id"])
+                self.assertEqual(stored["persona_version_id"],
+                                 assignment["persona_version_id"])
+                exposure = app.repo.get_persona_exposure(
+                    experiment["id"], created["id"])
+                expected = assignment_record(
+                    parse_experiment(experiment["definition"]), created["id"])
+                self.assertEqual(
+                    (exposure["id"], exposure["arm"],
+                     exposure["persona_version_id"], exposure["algorithm"],
+                     exposure["experiment_hash"]),
+                    (assignment["exposure_id"], expected["arm"],
+                     expected["persona_version_id"], expected["algorithm"],
+                     expected["experiment_hash"]))
+                events = [
+                    event for event in app.repo.list_events(
+                        event_type="decision.recorded")
+                    if event["payload"].get("action")
+                    == "persona_exposure_recorded"]
+                self.assertEqual(len(events), 1)
+                record = events[0]["payload"]
+                self.assertEqual(
+                    (record["subject"], record["actor"], record["outcome"],
+                     record["policy_version"], record["model_version"],
+                     record["scores"], len(record["inputs_hash"]),
+                     record["decision_id"].startswith("dec_"),
+                     events[0]["session_id"]),
+                    (exposure["id"], "service", "assigned",
+                     "persona-experiment/1", "sha256-weighted-v1",
+                     {"arms": 2.0}, 64, True, created["id"]))
+
+    def test_invalid_or_tampered_experiments_create_nothing(self):
+        app, headers, character_id, experiment = self._app()
+        cases = [
+            ({"character_id": character_id, "experiment": ""},
+             400, "bad_request"),
+            ({"character_id": character_id, "experiment": 7},
+             400, "bad_request"),
+            ({"character_id": character_id, "experiment": "missing"},
+             404, "persona_experiment_not_found"),
+        ]
+        for body, status, code in cases:
+            with self.subTest(body=body):
+                got_status, error = app.dispatch(
+                    "POST", "/v1/conversations", body, headers)
+                self.assertEqual(
+                    (got_status, error["error"]["code"]), (status, code))
+        self.assertEqual(app.list_conversations(), [])
+        self.assertEqual([
+            event for event in app.repo.list_events(
+                event_type="decision.recorded")
+            if event["payload"].get("action") == "persona_exposure_recorded"
+        ], [])
+        app.repo.persona_experiments[experiment["id"]]["definition_hash"] = (
+            "0" * 64)
+        status, error = app.dispatch(
+            "POST", "/v1/conversations",
+            {"character_id": character_id, "experiment": "onboarding"}, headers)
+        self.assertEqual(
+            (status, error["error"]["code"]),
+            (409, "persona_exposure_conflict"))
+        self.assertEqual(app.list_conversations(), [])
+
+    def test_exposure_listing_paginates_and_is_admin_tenant_scoped(self):
+        app, headers, character_id, _ = self._app()
+        created = [
+            app.dispatch(
+                "POST", "/v1/conversations",
+                {"character_id": character_id, "experiment": "onboarding"},
+                headers)[1]["experiment"]
+            for _ in range(2)
+        ]
+        path = (
+            f"/v1/characters/{character_id}/experiments/onboarding/exposures"
+        )
+        status, page = app.dispatch("GET", path + "?limit=1", headers=headers)
+        self.assertEqual((status, len(page["items"])), (200, 1))
+        self.assertIsNotNone(page["next_cursor"])
+        status, rest = app.dispatch(
+            "GET", path + "?limit=1&cursor=" + page["next_cursor"],
+            headers=headers)
+        self.assertEqual(status, 200)
+        self.assertIsNone(rest["next_cursor"])
+        self.assertEqual(
+            {page["items"][0]["id"], rest["items"][0]["id"]},
+            {item["exposure_id"] for item in created})
+        self.assertEqual(
+            app.dispatch("GET", path + "?limit=x", headers=headers)[0], 400)
+        status, missing = app.dispatch(
+            "GET",
+            f"/v1/characters/{character_id}/experiments/missing/exposures",
+            headers=headers)
+        self.assertEqual(
+            (status, missing["error"]["code"]),
+            (404, "persona_experiment_not_found"))
+        status, member = app.dispatch(
+            "POST", "/v1/auth/session", {"user_id": "m"}, headers)
+        self.assertEqual(status, 201)
+        member_headers = {"Authorization": "Bearer " + member["token"]}
+        self.assertEqual(
+            app.dispatch("GET", path, headers=member_headers)[0], 403)
+        status, other = app.dispatch(
+            "POST", "/v1/auth/session",
+            {"user_id": "a", "tenant_id": "acme", "roles": ["admin"]},
+            headers)
+        self.assertEqual(status, 201)
+        other_headers = {"Authorization": "Bearer " + other["token"]}
+        self.assertEqual(
+            app.dispatch("GET", path, headers=other_headers)[0], 404)
 
 
 if __name__ == "__main__":

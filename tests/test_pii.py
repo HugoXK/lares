@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from lares.cli import main
+from lares.errors import BadRequest
 from lares.observability import JsonFormatter, PlainFormatter, log_event
 from lares.pii import (
     _valid_cn_id,
@@ -20,6 +21,7 @@ from lares.pii import (
 )
 from lares.repository import InMemoryRepository, SqliteRepository
 from lares.tracing import TraceCollector
+from lares.usage_report import parse_window
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POSITIVE = os.path.join(HERE, "fixtures", "pii_positive.jsonl")
@@ -290,6 +292,81 @@ class AuditCliTests(unittest.TestCase):
         self.assertEqual(report["residual"], {})
         self.assertGreater(report["records"], 0)
 
+    def test_scan_records_applies_since_to_iso_and_created_at(self):
+        rows = [
+            {"ts": "2026-12-01T00:00:00Z", "message": CANARIES["email"]},
+            {"ts": "2026-12-02T00:00:00Z", "message": "clean"},
+            {"created_at": "2026-12-03T00:00:00+00:00", "message": CANARIES["email"]},
+            {"created_at": "2026-12-01T12:00:00", "message": CANARIES["email"]},
+        ]
+        report = scan_records(rows, since=parse_window("2026-12-02"))
+        self.assertEqual(report["records"], 2)
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["residual"], {"email": 1})
+
+    def test_scan_records_skips_undated_plain_lines_with_since(self):
+        report = scan_lines(
+            [
+                "2026-12-01 00:00:00 INFO raw " + CANARIES["email"],
+                json.dumps({"message": CANARIES["email"]}),
+            ],
+            since=parse_window("2026-12-02"),
+        )
+        self.assertEqual(report, {"records": 0, "total": 0, "residual": {}})
+
+    def test_scan_records_rejects_a_malformed_timestamp_with_since(self):
+        with self.assertRaises(BadRequest):
+            scan_records(
+                [{"ts": "not-a-time", "message": CANARIES["email"]}],
+                since=parse_window("2026-12-02"),
+            )
+
+    def test_logs_scan_applies_since_to_iso_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "iso.log")
+            rows = [
+                {"ts": "2026-12-01T00:00:00Z", "message": CANARIES["email"]},
+                {"ts": "2026-12-02T00:00:00Z", "message": "clean"},
+                {"created_at": "2026-12-03T00:00:00Z", "message": CANARIES["email"]},
+            ]
+            with open(path, "w", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row) + "\n")
+            code, out, err = self._run(
+                [
+                    "audit", "pii", "--surface", "logs", "--input", path,
+                    "--since", "2026-12-02", "--json",
+                ]
+            )
+        self.assertEqual(code, 1, err)
+        report = json.loads(out)
+        self.assertEqual(report["records"], 2)
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["residual"], {"email": 1})
+
+    def test_logs_scan_rejects_trace_only_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "logs.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"message": "clean"}) + "\n")
+            code, out, err = self._run(
+                [
+                    "audit", "pii", "--surface", "logs", "--input", path,
+                    "--limit", "1",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--limit is only valid with --surface traces", err)
+
+    def test_traces_scan_rejects_logs_only_input(self):
+        code, out, err = self._run(
+            ["audit", "pii", "--surface", "traces", "--input", "x.jsonl"]
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--input is only valid with --surface logs", err)
+
     def test_logs_scan_is_nonzero_when_a_raw_value_remains(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "bad.log")
@@ -361,6 +438,30 @@ class AuditCliTests(unittest.TestCase):
         self.assertEqual(report["surface"], "traces")
         self.assertEqual(report["total"], 0)
         self.assertEqual(report["residual"], {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repository = SqliteRepository(path)
+            collector = TraceCollector(
+                repository,
+                turn_id="conv_1:0",
+                trace_id="c" * 32,
+                tenant_id="default",
+                user_id="u1",
+                conversation_id="conv_1",
+            )
+            with collector.span("chat.turn", {"note": "clean"}):
+                pass
+            collector.finish()
+            repository.close()
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            with mock.patch.dict(os.environ, env):
+                code, out, err = self._run(
+                    ["audit", "pii", "--surface", "traces", "--limit", "0",
+                     "--json"]
+                )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["records"], 0)
 
 
 if __name__ == "__main__":
