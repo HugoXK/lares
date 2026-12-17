@@ -780,6 +780,56 @@
         }
       }
     },
+    "/v1/characters/{characterId}/persona/upgrade": {
+      "post": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Preview or apply a bulk persona upgrade",
+        "description": "Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string",
+                    "description": "Target version for preview mode."
+                  },
+                  "token": {
+                    "type": "string",
+                    "description": "Signed c1. token from a preview; apply mode."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview with signed token, or applied batch with decision_id"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/v1/conversations": {
       "get": {
         "tags": [
