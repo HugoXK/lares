@@ -206,6 +206,12 @@ class InProcessContractTests(unittest.TestCase):
                     conversation_id=conversation_id
                 )
             ),
+            "post_characters_by_character_id_persona_upgrade": (
+                lambda: c.post_characters_by_character_id_persona_upgrade(
+                    character_id=character_id,
+                    body={"persona_version_id": persona_version_id},
+                )
+            ),
             "post_conversations_by_conversation_id_persona": (
                 lambda: c.post_conversations_by_conversation_id_persona(
                     conversation_id=conversation_id,

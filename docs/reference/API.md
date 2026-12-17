@@ -173,6 +173,18 @@ Write one relic with turn provenance
 
 **Responses**: `201`, `400`, `404`
 
+## POST /v1/characters/{characterId}/persona/upgrade
+
+Preview or apply a bulk persona upgrade
+
+Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`
+
 ## GET /v1/conversations
 
 List conversations
