@@ -27,6 +27,7 @@ from lares.repository import (
     _style_centroid,
     aging_sql_params,
     compute_style_vector,
+    score_style,
     style_similarity,
 )
 from lares.runtime import LarState
@@ -165,6 +166,22 @@ class VoiceStyleTests(unittest.TestCase):
             style_similarity(left, right), style_similarity(right, left)
         )
         self.assertLess(style_similarity(left, right), 1.0)
+
+    def test_score_style_lists_top_mismatches_and_accepts_a_vector(self):
+        target = "Keep your voice down. Speak lower."
+        vector = compute_style_vector(target)
+        same = score_style(target, vector)
+        self.assertEqual((same["similarity"], same["mismatches"]), (1.0, []))
+        self.assertEqual(same["target_style"], vector)
+        reply = "However, therefore, regarding the matter, I sincerely agree."
+        report = score_style(reply, target)
+        self.assertLess(report["similarity"], 1.0)
+        distances = [item["distance"] for item in report["mismatches"]]
+        self.assertEqual(distances, sorted(distances, reverse=True))
+        self.assertTrue(report["mismatches"])
+        self.assertTrue(all(item["feature"] in STYLE_FEATURES
+                            for item in report["mismatches"]))
+        self.assertEqual(report["reply_style"], compute_style_vector(reply))
 
 
 _VOICE_BASE_STYLE = {

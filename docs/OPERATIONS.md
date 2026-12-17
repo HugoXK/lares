@@ -1747,6 +1747,17 @@ character's own tenant is used and recorded on the decision. Rollback never
 rewrites history; ongoing conversations keep their pins until explicitly
 upgraded.
 
+### Voice profile and exemplars
+
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven-feature vector over consented exemplars (card voice fields
+when empty) and, with `--reply`, the `score_style` similarity and top
+mismatches. `lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
+exit `2` `character_not_found` otherwise, escape control characters, and read
+only.
+
 ## Evidence bundles
 
 A claim about a finished feature is only checkable if it pins what was measured

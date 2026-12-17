@@ -56,6 +56,19 @@ sentence), so it is tracked as follow-up rather than retuned here.
 A reply passes at `score >= 70`. The production critic adds a model judge with the
 same rubric plus repetition, voice, and emotional appropriateness.
 
+### Voice profile and exemplars
+
+P24b exposes the P24a vector and bank to operators without a model call:
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven features over consented exemplars (or the card's voice fields
+when the bank is empty); `--reply` adds `score_style(reply, profile)`, the
+`1 / (1 + distance)` similarity and three largest non-zero mismatches.
+`lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+similarity, token cost and text. Both resolve the character in
+`--tenant`/`LARES_TENANT_ID`, exit `2` `character_not_found` otherwise, escape
+control characters in human output, and never write.
+
 ## 4. Persona lock
 
 "Persona lock" means the character survives a model swap. The mechanism:

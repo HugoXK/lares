@@ -631,6 +631,28 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares voice
+
+- `-h, --help`: show this help message and exit
+
+## lares voice profile
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--reply`: also score this reply against the character's profile
+- `--tenant`
+- `--json`
+
+## lares voice exemplars
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--scene`
+- `--k`
+- `--token-budget`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit

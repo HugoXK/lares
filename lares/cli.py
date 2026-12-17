@@ -2312,6 +2312,125 @@ def _drift(args: argparse.Namespace) -> int:
     return 0
 
 
+def _voice(args: argparse.Namespace) -> int:
+    """Inspect a character's style profile and selected exemplars (#27)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .persona import PersonaSpec
+    from .repository import STYLE_FEATURES, compute_style_vector, score_style
+
+    def fail(message: str, code: str = "character_not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+    repository = build_repository(Config.from_env())
+    try:
+        character = repository.get_character(args.character, tenant_id=resolved)
+        if character is None:
+            return fail("character not found")
+        spec = PersonaSpec.from_card(character.get("card") or {})
+        if args.action == "profile":
+            rows = repository.list_exemplars(args.character)
+            if rows:
+                corpus = "\n\n".join(str(row.get("text") or "") for row in rows)
+            else:
+                corpus = "\n".join(
+                    str(part)
+                    for part in (
+                        spec.identity.get("description"),
+                        spec.traits.get("personality"),
+                        spec.voice.get("system_prompt"),
+                        spec.voice.get("style"),
+                        spec.voice.get("post_history_instructions"),
+                    )
+                    if part
+                )
+            style = compute_style_vector(corpus)
+            document = {
+                "character_id": args.character,
+                "name": spec.name,
+                "source": "exemplars" if rows else "card",
+                "exemplar_count": len(rows),
+                "scenes": sorted(
+                    {tag for row in rows for tag in row["scene_tags"]}
+                ),
+                "style": style,
+            }
+            if args.reply is not None:
+                document["score"] = score_style(args.reply, style)
+        else:
+            document = {
+                "character_id": args.character,
+                "scene": args.scene,
+                "exemplars": repository.select_exemplars(
+                    args.character, args.scene, args.k, args.token_budget
+                ),
+            }
+    finally:
+        repository.close()
+
+    if args.json:
+        print(json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if args.action == "profile":
+        print(
+            "character: {} ({})".format(
+                args.character, _escape_terminal_text(document["name"])
+            )
+        )
+        print(f"source: {document['source']}")
+        print(f"exemplars: {document['exemplar_count']}")
+        scenes = ", ".join(
+            _escape_terminal_text(tag) for tag in document["scenes"]
+        )
+        print("scenes: " + (scenes or "-"))
+        for name in STYLE_FEATURES:
+            value = document["style"].get(name)
+            if isinstance(value, list):
+                rendered = ", ".join(_escape_terminal_text(item) for item in value)
+                print(f"{name}: {rendered or '-'}")
+            else:
+                print(f"{name}: {float(value):.4f}")
+        score = document.get("score")
+        if score is not None:
+            print(f"similarity: {score['similarity']:.4f}")
+            for item in score["mismatches"]:
+                print(
+                    "mismatch: {} reply={:.4f} target={:.4f} delta={:+.4f}".format(
+                        item["feature"],
+                        item["reply"],
+                        item["target"],
+                        item["delta"],
+                    )
+                )
+        return 0
+    picks = document["exemplars"]
+    if not picks:
+        print("no exemplars")
+        return 0
+    for pick in picks:
+        print(
+            "{}  tags={} source={} style={:.4f} tokens={}  {}".format(
+                _escape_terminal_text(pick["id"]),
+                ",".join(
+                    _escape_terminal_text(tag) for tag in pick["scene_tags"]
+                ),
+                _escape_terminal_text(pick["source"]),
+                float(pick["style_similarity"]),
+                int(pick["tokens"]),
+                _escape_terminal_text(pick["reason"]),
+            )
+        )
+        print("  " + _escape_terminal_text(pick.get("text") or ""))
+    return 0
+
+
 def _episodes(args: argparse.Namespace) -> int:
     """Print boundaries read back from ``episodes``, or rebuild them."""
 
@@ -4914,6 +5033,32 @@ def build_parser() -> argparse.ArgumentParser:
     drift_report_parser.add_argument("--tenant", default=None)
     drift_report_parser.add_argument("--json", action="store_true")
 
+    voice_parser = subparsers.add_parser(
+        "voice", help="inspect a character's style profile and scene exemplars"
+    )
+    voice_sub = voice_parser.add_subparsers(dest="action")
+    voice_profile = voice_sub.add_parser(
+        "profile",
+        help="print the style vector and exemplar-bank summary for a character",
+    )
+    voice_profile.add_argument("--character", required=True)
+    voice_profile.add_argument(
+        "--reply", default=None,
+        help="also score this reply against the character's profile",
+    )
+    voice_profile.add_argument("--tenant", default=None)
+    voice_profile.add_argument("--json", action="store_true")
+    voice_exemplars = voice_sub.add_parser(
+        "exemplars",
+        help="print consented exemplars selected for one scene tag",
+    )
+    voice_exemplars.add_argument("--character", required=True)
+    voice_exemplars.add_argument("--scene", required=True)
+    voice_exemplars.add_argument("--k", type=int, default=3)
+    voice_exemplars.add_argument("--token-budget", type=int, default=256)
+    voice_exemplars.add_argument("--tenant", default=None)
+    voice_exemplars.add_argument("--json", action="store_true")
+
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
     )
@@ -5627,6 +5772,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.action in ("diff", "rollback"):
             return _persona(args)
         _subparser(parser, "persona").print_help()
+        return 2
+
+    if args.command == "voice":
+        if args.action in ("profile", "exemplars"):
+            return _voice(args)
+        _subparser(parser, "voice").print_help()
         return 2
 
     if args.command == "trace":
