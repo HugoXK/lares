@@ -27,6 +27,7 @@ from lares.repository import (
     _style_centroid,
     aging_sql_params,
     compute_style_vector,
+    score_style,
     style_similarity,
 )
 from lares.runtime import LarState
@@ -165,6 +166,22 @@ class VoiceStyleTests(unittest.TestCase):
             style_similarity(left, right), style_similarity(right, left)
         )
         self.assertLess(style_similarity(left, right), 1.0)
+
+    def test_score_style_lists_top_mismatches_and_accepts_a_vector(self):
+        target = "Keep your voice down. Speak lower."
+        vector = compute_style_vector(target)
+        same = score_style(target, vector)
+        self.assertEqual((same["similarity"], same["mismatches"]), (1.0, []))
+        self.assertEqual(same["target_style"], vector)
+        reply = "However, therefore, regarding the matter, I sincerely agree."
+        report = score_style(reply, target)
+        self.assertLess(report["similarity"], 1.0)
+        distances = [item["distance"] for item in report["mismatches"]]
+        self.assertEqual(distances, sorted(distances, reverse=True))
+        self.assertTrue(report["mismatches"])
+        self.assertTrue(all(item["feature"] in STYLE_FEATURES
+                            for item in report["mismatches"]))
+        self.assertEqual(report["reply_style"], compute_style_vector(reply))
 
 
 _VOICE_BASE_STYLE = {
@@ -691,6 +708,12 @@ class RepositoryContract:
         state = self.repo.apply_event("c1", "u1", "milestone",
                                       {"trust": 9.0, "tension": -9.0}, source_turn=1)
         self.assertEqual((state["trust"], state["tension"]), (1.0, 0.0))
+
+    def test_skipped_transition_does_not_create_relationship_row(self):
+        step, state = self.repo.apply_transition("c_missing", "u_missing", "repair", 1, now=1000.0)
+        self.assertEqual((step.applied, step.reason, state["trust"]), (False, "repair_not_applicable", 0.0))
+        self.assertIsNone(self.repo.get_relationship("c_missing", "u_missing"))
+        self.assertEqual(self.repo.list_relationship_events("c_missing", "u_missing"), [])
 
     def test_apply_event_writes_state_and_event_together(self):
         self.repo.save_relationship(
@@ -2503,6 +2526,58 @@ class PersonaVersionContract:
             character_id=cid, spec={**base, "voice": "dry"})["semver"], "1.1.0")
         self.assertEqual(self.repo.save_persona_version(
             character_id=cid, spec={**base, "voice": "warm"})["semver"], "1.1.1")
+
+    def test_persona_semver_bump_counts_lists_and_inspects_list_items(self):
+        cases = (
+            ("duplicate_removed", {"canon": ["r1", "r1"]},
+             {"canon": ["r1"]}, "major"),
+            ("duplicate_added", {"canon": ["r1"]},
+             {"canon": ["r1", "r1"]}, "minor"),
+            ("reordered", {"canon": ["r1", "r2"]},
+             {"canon": ["r2", "r1"]}, "patch"),
+            ("list_dict_key_added",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1", "text": "x", "severity": "soft"}]},
+             "minor"),
+            ("list_dict_scalar_edit",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1", "text": "y"}]}, "patch"),
+            ("list_dict_key_removed",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1"}]}, "major"),
+        )
+        for name, old, new, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    migrations.persona_semver_bump(old, new), expected)
+
+    def test_persona_semver_progression_handles_duplicates_and_list_dicts(self):
+        duplicate = "chr_semver_duplicate"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=duplicate, spec={"canon": ["r1", "r1"]})["semver"],
+            "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=duplicate, spec={"canon": ["r1"]})["semver"],
+            "2.0.0")
+        rules = "chr_semver_list_rules"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "x"}]})["semver"],
+            "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "x",
+                              "severity": "soft"}]})["semver"],
+            "1.1.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "y",
+                              "severity": "soft"}]})["semver"],
+            "1.1.1")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "y"}]})["semver"],
+            "2.0.0")
 
     def test_persona_minor_and_major_rollback_versions_keep_history(self):
         first = self.repo.save_persona_version(

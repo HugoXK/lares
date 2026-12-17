@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -1560,39 +1561,158 @@ def latest_persona_spec(rows: Iterable[Mapping[str, Any]]) -> Any:
     return row.get("spec")
 
 
-def persona_semver_bump(previous: Any, current: Any) -> str:
-    """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
+def _semver_is_mapping(value: Any) -> bool:
+    return isinstance(value, Mapping)
 
-    Removing a key/list entry or changing a container type is incompatible
-    (major); adding a key/list entry is compatible (minor); changing scalar
-    values or order is a patch. Nested mappings and lists are inspected.
-    """
 
-    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
-        return "patch"
+def _semver_is_list(value: Any) -> bool:
+    return isinstance(value, (list, tuple))
+
+
+def _semver_container_kind(value: Any) -> str:
+    if _semver_is_mapping(value):
+        return "mapping"
+    if _semver_is_list(value):
+        return "list"
+    return "scalar"
+
+
+def _semver_list_key(value: Any) -> str:
+    try:
+        return canonical_spec_json(value)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _semver_pair_containers(
+    previous: List[Any], current: List[Any], kind: str
+) -> List[Tuple[Any, Any]]:
+    """Pair edited containers so nested key/entry changes are classified."""
+
+    if kind != "mapping":
+        left = sorted(previous, key=_semver_list_key)
+        right = sorted(current, key=_semver_list_key)
+        return list(zip(left, right))
+
+    scores = []
+    for old_index, old in enumerate(previous):
+        for new_index, new in enumerate(current):
+            shared = set(old) & set(new)
+            score = len(shared) * 2
+            for key in shared:
+                if _semver_list_key(old[key]) == _semver_list_key(new[key]):
+                    score += 3
+            scores.append(
+                (-score, _semver_list_key(old), _semver_list_key(new),
+                 old_index, new_index)
+            )
+    scores.sort(key=lambda item: item[:3])
+    used_old: set = set()
+    used_new: set = set()
+    pairs: List[Tuple[Any, Any]] = []
+    for _score, _old_key, _new_key, old_index, new_index in scores:
+        if old_index in used_old or new_index in used_new:
+            continue
+        used_old.add(old_index)
+        used_new.add(new_index)
+        pairs.append((previous[old_index], current[new_index]))
+    return pairs
+
+
+def _semver_mapping_bump(previous: Mapping, current: Mapping) -> str:
     removed = set(previous) - set(current)
     if removed:
         return "major"
     bump = "minor" if set(current) - set(previous) else "patch"
     for key in set(previous) & set(current):
-        old, new = previous[key], current[key]
-        if isinstance(old, Mapping) and isinstance(new, Mapping):
-            nested = persona_semver_bump(old, new)
+        nested = _semver_value_bump(previous[key], current[key])
+        if nested == "major":
+            return "major"
+        if nested == "minor":
+            bump = "minor"
+    return bump
+
+
+def _semver_value_bump(previous: Any, current: Any) -> str:
+    old_kind = _semver_container_kind(previous)
+    new_kind = _semver_container_kind(current)
+    if old_kind != new_kind:
+        return "major"
+    if old_kind == "mapping":
+        return _semver_mapping_bump(previous, current)
+    if old_kind == "list":
+        return _semver_list_bump(previous, current)
+    return "patch"
+
+
+def _semver_list_bump(previous: Sequence, current: Sequence) -> str:
+    old_items = list(previous)
+    new_items = list(current)
+    old_keys = [_semver_list_key(item) for item in old_items]
+    new_keys = [_semver_list_key(item) for item in new_items]
+
+    # Remove exact multiset matches first so duplicates and reordering are
+    # count-aware; what remains is either added/removed or edited in place.
+    remaining_new = Counter(new_keys)
+    old_left: List[Any] = []
+    for item, key in zip(old_items, old_keys):
+        if remaining_new[key] > 0:
+            remaining_new[key] -= 1
+        else:
+            old_left.append(item)
+    remaining_old = Counter(old_keys)
+    new_left: List[Any] = []
+    for item, key in zip(new_items, new_keys):
+        if remaining_old[key] > 0:
+            remaining_old[key] -= 1
+        else:
+            new_left.append(item)
+
+    if not old_left and not new_left:
+        return "patch"
+
+    bump = "patch"
+    for item in old_left:
+        if _semver_container_kind(item) == "scalar":
+            return "major"
+    for item in new_left:
+        if _semver_container_kind(item) == "scalar":
+            bump = "minor"
+
+    for kind in ("mapping", "list"):
+        old_group = [item for item in old_left
+                     if _semver_container_kind(item) == kind]
+        new_group = [item for item in new_left
+                     if _semver_container_kind(item) == kind]
+        if not old_group and not new_group:
+            continue
+        pairs = _semver_pair_containers(old_group, new_group, kind)
+        if len(old_group) > len(pairs):
+            return "major"
+        if len(new_group) > len(pairs):
+            bump = "minor"
+        for old, new in pairs:
+            nested = _semver_value_bump(old, new)
             if nested == "major":
                 return "major"
             if nested == "minor":
                 bump = "minor"
-        elif isinstance(old, (list, tuple)) and isinstance(new, (list, tuple)):
-            if any(item not in new for item in old):
-                return "major"
-            if any(item not in old for item in new):
-                bump = "minor"
-        elif isinstance(old, Mapping) != isinstance(new, Mapping) or (
-            isinstance(old, (list, tuple)) != isinstance(new, (list, tuple))
-        ):
-            return "major"
     return bump
 
+
+def persona_semver_bump(previous: Any, current: Any) -> str:
+    """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
+
+    Removing a key/list entry (including one duplicate occurrence) or changing
+    a container type is incompatible (major); adding a key/list entry is
+    compatible (minor); changing scalar values or order is a patch. Nested
+    mappings and lists, including mappings inside lists, are inspected
+    recursively.
+    """
+
+    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
+        return "patch"
+    return _semver_mapping_bump(previous, current)
 
 def next_persona_semver(
     semvers: Iterable[str], previous: Any = None, spec: Any = None

@@ -357,6 +357,11 @@ stored only as a scrypt digest; after the deadline auth answers `401 key_expired
 --overlap 3600` stores the replacement first, then keeps the predecessor valid
 for one hour (`--overlap 0` revokes immediately).
 
+`world:read` is the scope for `GET /v1/worlds/:worldId/facts` (#30): a key that
+may chat does not inherit the operator's view of a world bible, whose rows
+include `private` and `secret` fact text. A session principal needs the `admin`
+role for the same route, and a world in another tenant answers `404`.
+
 **Who may mint keys: the CLI, and that is admin by construction.** There is no
 separate admin principal in v1 — `lares keys …` runs in the operator's own shell
 with the database credentials, so a `--user`-style check would be an `if` that
@@ -1667,6 +1672,22 @@ lares audit turn conv_abc:3
 lares audit turn conv_abc:3 --tenant acme --json
 ```
 
+### Persona
+
+`lares audit persona --turn <id> [--tenant T] [--json]` explains the canon
+gate for one turn from its stored trace: the rules evaluated, the rules hash,
+each candidate's outcome, violations and severities, regeneration attempts,
+and whether a greeting fallback was used. Only rule ids, hashes and counts are
+printed; reply text never appears. Traces predating `canon.evaluate` spans are
+marked `[legacy trace: violated rules only]` rather than claiming full rule
+coverage. `--tenant` defaults to `LARES_TENANT_ID` then `default`; a missing
+turn and another tenant's turn both exit `2` with the same message.
+
+```bash
+lares audit persona --turn conv_abc:3
+lares audit persona --turn conv_abc:3 --tenant acme --json
+```
+
 ### Cache
 
 `lares audit cache [--tenant T] [--json]` prints the embedding and retrieval
@@ -1730,6 +1751,17 @@ refuses a character outside it with `character_not_found`; without either the
 character's own tenant is used and recorded on the decision. Rollback never
 rewrites history; ongoing conversations keep their pins until explicitly
 upgraded.
+
+### Voice profile and exemplars
+
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven-feature vector over consented exemplars (card voice fields
+when empty) and, with `--reply`, the `score_style` similarity and top
+mismatches. `lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
+exit `2` `character_not_found` otherwise, escape control characters, and read
+only.
 
 ## Evidence bundles
 
@@ -2135,6 +2167,9 @@ lares audit memory --user u1 --json
 
 # Labelled-set gate: topic precision, undo, and pattern accuracy.
 lares bench --suite controls
+
+# Memory suite: seeded recall/abstention world; --report archives the JSON.
+lares bench memory --seed 7 --report /tmp/mem.json
 ```
 
 `memory_patterns` is a tenant/user row with a unique `(tenant_id, user_id,
