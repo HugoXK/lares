@@ -262,6 +262,21 @@ def _bench_signing_key() -> Optional[str]:
     return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
 
 
+def _bench_drift(args: Optional[argparse.Namespace]) -> int:
+    """``bench drift`` and ``bench --suite drift`` share one path."""
+
+    from .driftbench import format_drift, run_drift_suite
+
+    report = run_drift_suite()
+    if getattr(args, "json", False):
+        import json
+
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_drift(report))
+    return 0 if report["passed"] else 1
+
+
 def _since_epoch(value: Optional[str]) -> Optional[float]:
     """Accept epoch seconds or an ISO date/datetime, assuming UTC when naive."""
 
@@ -423,6 +438,8 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     if cases_path and suite != "adversarial":
         print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
         return 2
+    if getattr(args, "mode", None) == "drift":
+        return _bench_drift(args)
     if getattr(args, "mode", None) == "memory":
         return _bench_memory(args)
     if getattr(args, "mode", None) == "security":
@@ -490,6 +507,9 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
 
     if suite == "memory":
         return _bench_memory(args)
+
+    if suite == "drift":
+        return _bench_drift(args)
 
     if suite == "controls":
         from .controls import format_controls, run_controls_suite
@@ -4684,6 +4704,7 @@ def build_parser() -> argparse.ArgumentParser:
             "security",
             "recall",
             "memory",
+            "drift",
         ],
         default=None,
     )
@@ -4731,6 +4752,7 @@ def build_parser() -> argparse.ArgumentParser:
             "multilingual",
             "long-horizon",
             "memory",
+            "drift",
             "controls",
             "media",
         ],

@@ -1793,6 +1793,13 @@ character's own tenant is used and recorded on the decision. Rollback never
 rewrites history; ongoing conversations keep their pins until explicitly
 upgraded.
 
+### Drift alarm bench (P23c)
+
+`lares bench drift` injects out-of-character turns into a character's own voice
+and reports alarm latency, recall against the card's three-turn window, false
+alarms over scored quiet turns (stable turns after the baseline), and the creep
+the alarm misses. Offline, model-free.
+
 ### World knowledge inspection
 
 `lares world show --world <id> [--character <id>] [--as-of EPOCH] [--tenant

@@ -639,6 +639,34 @@ shipped world, which scores `1.000`. The card's acceptance block also passes
 `--turns 20`: the shipped world is fixed at 4 sessions and 46 turns (the gate
 pins both), so it has no turn parameter and the command runs without it.
 
+## Drift suite (P23)
+
+`lares bench drift` (also `--suite drift`) injects out-of-character turns into a
+character's own voice and measures how long the alarm takes to fire. Fixed
+fixtures, offline, model-free (`"model": "none"`), byte-identical between runs.
+
+Eight scenarios play through a fresh `DriftTracker` in four phases (`baseline`,
+`stable`, `injected`, `recovery`) in three groups: `ooc` (the voice is replaced
+by formal sentences, generic assistant boilerplate, an emoji flood or formal
+CJK), `creep` (one feature drifts while the rest of the voice holds) and
+`control` (no injection, pure false-alarm evidence).
+
+Reported: `recall` over `ooc` against the card's bar (detected within
+`window = 3` turns, `min_recall = 0.8`), `mean_latency`, `false_alarm_rate` over
+scored quiet turns (stable turns after the baseline warm-up) only, and `recovery_turns` — how long the alarm outlives the drift
+while the EWMA decays, which is not a false alarm because the drift was real.
+
+**`creep_recall` is reported and not gated.** The alarm's score is a signed
+weighted mean of per-feature z-scores, so one shifted feature is diluted by the
+five that did not move. Here `ooc` fires on the first injected turn (`recall
+1.000`, `mean_latency 1.0`, `false alarms 0 of 75 quiet turns`) while both
+creep scenarios are missed (`max_ewma` 0.789 and 0.475 against a threshold of
+2.0) and listed in `metrics.undetected` — a finding, not something to paper over.
+
+Standalone: **not** in `run_all_benchmarks()`, because a new suite in `results`
+makes `compare_reports` refuse the pinned baseline until an owner regenerates it.
+Exit codes as elsewhere: `0` green, `1` bar missed, `2` usage error.
+
 ## Eval registry (P00c, #318)
 
 `lares eval registry` prints a read-only catalogue of the suites behind
