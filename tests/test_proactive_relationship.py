@@ -1,5 +1,7 @@
 import unittest
 
+from lares.auth import reset_principal, set_principal
+from lares.errors import ApiError
 from lares.proactive import (
     RELATIONSHIP_THRESHOLD_TENSION_PREMIUM,
     RELATIONSHIP_THRESHOLD_TRUST_DISCOUNT,
@@ -151,6 +153,39 @@ class ProactiveRelationshipTests(unittest.TestCase):
         lifted = self.app.decide_proactive(self.payload, now=10000.0)
         self.assertEqual(lifted["selected"][0]["kind"], "check_in")
         self.assertAlmostEqual(lifted["utilities"][0]["utility"], 0.2)
+
+
+    def test_other_users_relationship_is_refused(self):
+        token = set_principal({
+            "sub": "alice", "tenant_id": "default",
+            "roles": ["member"], "mode": "session",
+        })
+        self.addCleanup(reset_principal, token)
+        self.app.repo.save_relationship({
+            "character_id": self.character["id"], "user_id": "keeper",
+            "trust": 0.8, "intimacy": 0.0, "tension": 0.1,
+            "updated_at": 10000.0,
+        })
+        with self.assertRaises(ApiError) as caught:
+            self.app.decide_proactive(self.payload, now=10000.0)
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (403, "subject_mismatch"))
+
+    def test_admin_may_read_other_users_relationship(self):
+        token = set_principal({
+            "sub": "operator", "tenant_id": "default",
+            "roles": ["admin"], "mode": "static",
+        })
+        self.addCleanup(reset_principal, token)
+        self.app.repo.save_relationship({
+            "character_id": self.character["id"], "user_id": "keeper",
+            "trust": 0.8, "intimacy": 0.0, "tension": 0.1,
+            "updated_at": 10000.0,
+        })
+        result = self.app.decide_proactive(self.payload, now=10000.0)
+        self.assertEqual(result["relationship"],
+                         {"trust": 0.8, "tension": 0.1})
 
 
 if __name__ == "__main__":

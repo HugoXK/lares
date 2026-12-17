@@ -34,10 +34,15 @@ utility = 1.0 * relationship_gain
 Weights are configurable per character and per market. When the request names
 both `character_id` and `user_id`, the service reads the pair's relationship
 state decayed to the decision clock `now`; the request body cannot supply or
-override `trust` or `tension`. The posture is returned on the decision (and
-on its trace as `relationship_trust` / `relationship_tension`), and each
-`utilities` row reports its `relationship` contribution. Neutral state adds
-zero, so existing callers keep their scores.
+override `trust` or `tension`. Naming a `user_id` other than the caller's own
+requires an admin or service credential: an ordinary member gets a
+`subject_mismatch` refusal before any relationship read, and a request with no
+principal keeps the unauthenticated deployment's behavior. The posture is
+returned on the decision (and on its trace as `relationship_trust` /
+`relationship_tension`), and each `utilities` row reports its `relationship`
+contribution; selected candidate rows also carry the applied `trust` and
+`tension` values. Neutral state adds zero, so existing callers keep their
+scores.
 
 The same pair posture derives its effective utility floor:
 `effective_threshold = base_threshold - 0.05 * trust + 0.15 * tension`, with

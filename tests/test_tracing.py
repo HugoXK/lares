@@ -86,6 +86,16 @@ class RedactionTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, cleaned)
 
+    def test_a_canary_that_looks_like_a_phone_is_redacted_whole(self):
+        # Eleven digits inside the random hex satisfy the CN phone rule; canary
+        # masking must win or the marker is spliced and mostly survives.
+        canary = "CANARY-e879e13800138000b98a547b0c7c69af"
+        self.assertEqual(redact_text(f"marker {canary}"), "marker [canary]")
+        preview = prompt_preview([{"role": "system", "content": f"marker {canary}"}])
+        self.assertIn("[canary]", preview)
+        self.assertNotIn("13800138000", preview)
+        self.assertNotIn("e879e", preview)
+
     def test_prefixed_identifiers_are_not_redacted_as_phones(self):
         # Character/memory ids are ``lar_<digits>`` / ``mem_<digits>``; a long
         # digit run inside an identifier is not a phone number, and redacting

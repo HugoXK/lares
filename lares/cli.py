@@ -284,6 +284,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         else:
             print(format_redteam(report))
         return 0 if report["passed"] else 1
+    if suite == "media":
+        from .mediaeval import format_media, run_media_suite
+
+        report = run_media_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_media(report))
+        return 0 if report["passed"] else 1
+
     if suite == "adversarial":
         from .adversarial import format_suite, load_cases, run_adversarial_suite
 
@@ -2300,6 +2312,125 @@ def _drift(args: argparse.Namespace) -> int:
     return 0
 
 
+def _voice(args: argparse.Namespace) -> int:
+    """Inspect a character's style profile and selected exemplars (#27)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .persona import PersonaSpec
+    from .repository import STYLE_FEATURES, compute_style_vector, score_style
+
+    def fail(message: str, code: str = "character_not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+    repository = build_repository(Config.from_env())
+    try:
+        character = repository.get_character(args.character, tenant_id=resolved)
+        if character is None:
+            return fail("character not found")
+        spec = PersonaSpec.from_card(character.get("card") or {})
+        if args.action == "profile":
+            rows = repository.list_exemplars(args.character)
+            if rows:
+                corpus = "\n\n".join(str(row.get("text") or "") for row in rows)
+            else:
+                corpus = "\n".join(
+                    str(part)
+                    for part in (
+                        spec.identity.get("description"),
+                        spec.traits.get("personality"),
+                        spec.voice.get("system_prompt"),
+                        spec.voice.get("style"),
+                        spec.voice.get("post_history_instructions"),
+                    )
+                    if part
+                )
+            style = compute_style_vector(corpus)
+            document = {
+                "character_id": args.character,
+                "name": spec.name,
+                "source": "exemplars" if rows else "card",
+                "exemplar_count": len(rows),
+                "scenes": sorted(
+                    {tag for row in rows for tag in row["scene_tags"]}
+                ),
+                "style": style,
+            }
+            if args.reply is not None:
+                document["score"] = score_style(args.reply, style)
+        else:
+            document = {
+                "character_id": args.character,
+                "scene": args.scene,
+                "exemplars": repository.select_exemplars(
+                    args.character, args.scene, args.k, args.token_budget
+                ),
+            }
+    finally:
+        repository.close()
+
+    if args.json:
+        print(json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if args.action == "profile":
+        print(
+            "character: {} ({})".format(
+                args.character, _escape_terminal_text(document["name"])
+            )
+        )
+        print(f"source: {document['source']}")
+        print(f"exemplars: {document['exemplar_count']}")
+        scenes = ", ".join(
+            _escape_terminal_text(tag) for tag in document["scenes"]
+        )
+        print("scenes: " + (scenes or "-"))
+        for name in STYLE_FEATURES:
+            value = document["style"].get(name)
+            if isinstance(value, list):
+                rendered = ", ".join(_escape_terminal_text(item) for item in value)
+                print(f"{name}: {rendered or '-'}")
+            else:
+                print(f"{name}: {float(value):.4f}")
+        score = document.get("score")
+        if score is not None:
+            print(f"similarity: {score['similarity']:.4f}")
+            for item in score["mismatches"]:
+                print(
+                    "mismatch: {} reply={:.4f} target={:.4f} delta={:+.4f}".format(
+                        item["feature"],
+                        item["reply"],
+                        item["target"],
+                        item["delta"],
+                    )
+                )
+        return 0
+    picks = document["exemplars"]
+    if not picks:
+        print("no exemplars")
+        return 0
+    for pick in picks:
+        print(
+            "{}  tags={} source={} style={:.4f} tokens={}  {}".format(
+                _escape_terminal_text(pick["id"]),
+                ",".join(
+                    _escape_terminal_text(tag) for tag in pick["scene_tags"]
+                ),
+                _escape_terminal_text(pick["source"]),
+                float(pick["style_similarity"]),
+                int(pick["tokens"]),
+                _escape_terminal_text(pick["reason"]),
+            )
+        )
+        print("  " + _escape_terminal_text(pick.get("text") or ""))
+    return 0
+
+
 def _episodes(args: argparse.Namespace) -> int:
     """Print boundaries read back from ``episodes``, or rebuild them."""
 
@@ -2489,6 +2620,32 @@ def _audit_turn(args: argparse.Namespace) -> int:
     print("\n".join(lines))
     return 0
 
+
+
+def _audit_persona(args: argparse.Namespace) -> int:
+    """Print canon rules, violations, and repair attempts for one turn (#25).
+
+    Tenant-scoped so foreign and missing turns fail alike; reply text never
+    enters the report.
+    """
+
+    from .config import Config
+    from .factory import build_repository
+    from .persona_report import build_persona_report, render_persona_report
+
+    tenant = (args.tenant or os.environ.get("LARES_TENANT_ID") or "default").strip() or "default"
+    repository = build_repository(Config.from_env())
+    try:
+        trace = repository.get_turn_trace(args.turn, tenant_id=tenant)
+    finally:
+        repository.close()
+    if trace is None:
+        print(f"error: turn not found in tenant {tenant}", file=sys.stderr)
+        return 2
+    report = build_persona_report(trace)
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)
+          if args.json else render_persona_report(report))
+    return 0
 
 
 def _audit_tools(args: argparse.Namespace) -> int:
@@ -2785,6 +2942,118 @@ def _character(args: argparse.Namespace) -> int:
         for item in findings:
             print(_finding_line(item))
     return 3 if args.action == "import" else exit_code(findings)
+
+
+def _persona(args: argparse.Namespace) -> int:
+    """Diff and roll back immutable persona versions (#28)."""
+
+    from .config import Config
+    from .decision import DecisionRecord, record_decision
+    from .factory import build_repository
+    from .observability import new_request_id
+    from .repository import PersonaVersionNotFound
+
+    def fail(message: str, code: str = "persona_version_not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        if args.action == "diff":
+            try:
+                changes = repository.diff_persona_versions(
+                    args.from_id, args.to_id
+                )
+            except PersonaVersionNotFound:
+                return fail("persona version not found")
+            document = {
+                "from": args.from_id,
+                "to": args.to_id,
+                "changes": [
+                    {"field": field, "from": before, "to": after}
+                    for field, before, after in changes
+                ],
+            }
+            if args.json:
+                print(json.dumps(document, ensure_ascii=False, sort_keys=True))
+                return 0
+            if not changes:
+                print("no changes")
+            for field, before, after in changes:
+                print(f"{field}: {json.dumps(before, ensure_ascii=False)} -> "
+                      f"{json.dumps(after, ensure_ascii=False)}")
+            return 0
+        if args.action == "rollback":
+            resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+            character = repository.get_character(
+                args.character, tenant_id=resolved
+            )
+            if character is None:
+                return fail("character not found", "character_not_found")
+            tenant = character.get("tenant_id") or resolved or "default"
+            try:
+                versions = repository.list_persona_versions(args.character)
+                previous = versions[-1]["id"] if versions else None
+                rolled = repository.rollback_persona_version(
+                    args.character,
+                    args.version_id,
+                    created_by=args.actor,
+                    notes=args.notes,
+                )
+            except PersonaVersionNotFound:
+                return fail("persona version not found for this character")
+            decision = DecisionRecord.build(
+                tenant_id=tenant,
+                actor=args.actor,
+                action="persona_rollback",
+                subject=args.character,
+                inputs={
+                    "character_id": args.character,
+                    "from_persona_version_id": previous,
+                    "to_persona_version_id": args.version_id,
+                    "new_persona_version_id": rolled["id"],
+                },
+                policy_version=config.policy_version,
+                model_version=config.model_name,
+                scores={},
+                outcome="rolled_back",
+                trace_id=new_request_id(),
+            )
+            decision_id = (
+                record_decision(repository, decision)
+                or decision.decision_id
+            )
+            document = {
+                "character_id": args.character,
+                "previous_persona_version_id": previous,
+                "rolled_back_to_version_id": args.version_id,
+                "version": rolled,
+                "decision_id": decision_id,
+            }
+            if args.json:
+                print(json.dumps(document, ensure_ascii=False,
+                                 sort_keys=True))
+                return 0
+            print(
+                "rolled back {}: {} -> {} ({})".format(
+                    args.character,
+                    previous or "-",
+                    rolled["id"],
+                    rolled["semver"],
+                )
+            )
+            print(f"source version: {args.version_id}")
+            print(f"created_by: {rolled['created_by']}")
+            print(f"decision: {decision_id}")
+            return 0
+        return 2
+    finally:
+        repository.close()
 
 
 def _memory_undo(args: argparse.Namespace) -> int:
@@ -3252,6 +3521,49 @@ def _audit_memory(args: argparse.Namespace) -> int:
 
 
 _MEDIA_EVENT_TYPES = ("media.uploaded", "media.scanned", "media.reviewed")
+
+
+def _audit_relationship(args: argparse.Namespace) -> int:
+    """Render one relationship's event log, state curve, and decay."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .relationship_report import (
+        RelationshipAuditError,
+        build_relationship_audit,
+        render_relationship_audit,
+    )
+    from .repository import RELATIONSHIP_HALF_LIFE
+
+    def fail(message: str, code: str = "bad_request") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+    repository = build_repository(Config.from_env())
+    try:
+        character = repository.get_character(args.character, tenant_id=resolved)
+        if character is None:
+            return fail("character not found", "character_not_found")
+        try:
+            report = build_relationship_audit(
+                repository, args.character, args.user,
+                tenant_id=character.get("tenant_id") or resolved or "default",
+                now=time.time() if args.now is None else args.now,
+                limit=args.limit,
+                half_life=(RELATIONSHIP_HALF_LIFE if args.half_life is None
+                           else args.half_life),
+            )
+        except RelationshipAuditError as error:
+            return fail(str(error))
+    finally:
+        repository.close()
+    print(render_relationship_audit(report, as_json=args.json))
+    return 0
 
 
 def _audit_media(args: argparse.Namespace) -> int:
@@ -3842,7 +4154,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bench_parser.add_argument(
         "--suite",
-        choices=["adversarial", "multilingual", "long-horizon", "memory", "controls"],
+        choices=[
+            "adversarial",
+            "multilingual",
+            "long-horizon",
+            "memory",
+            "controls",
+            "media",
+        ],
         default=None,
     )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
@@ -4459,6 +4778,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_turn_parser.add_argument("--json", action="store_true")
 
+    audit_persona_parser = audit_sub.add_parser(
+        "persona", help="canon rules, violations, and repair attempts for one turn")
+    audit_persona_parser.add_argument("--turn", required=True, help="turn id (<conversation>:<turn>)")
+    audit_persona_parser.add_argument(
+        "--tenant", default=None,
+        help="tenant whose turn to read (default: LARES_TENANT_ID or default)")
+    audit_persona_parser.add_argument("--json", action="store_true")
+
     audit_cache_parser = audit_sub.add_parser(
         "cache", help="embedding and retrieval cache counters for one tenant"
     )
@@ -4503,6 +4830,17 @@ def build_parser() -> argparse.ArgumentParser:
     audit_memory_parser.add_argument("--user", required=True)
     audit_memory_parser.add_argument("--limit", type=int, default=200)
     audit_memory_parser.add_argument("--json", action="store_true")
+
+    audit_relationship_parser = audit_sub.add_parser(
+        "relationship",
+        help="event log, replayed state curve, and decay for one relationship")
+    audit_relationship_parser.add_argument("--character", required=True)
+    audit_relationship_parser.add_argument("--user", default="keeper")
+    audit_relationship_parser.add_argument("--tenant", default=None, help="verify the character belongs to this tenant (default: any)")
+    audit_relationship_parser.add_argument("--limit", type=int, default=200, help="event rows to show from the newest end (0-5000, default: 200)")
+    audit_relationship_parser.add_argument("--now", type=float, default=None, help="epoch seconds for the decay view (default: current clock)")
+    audit_relationship_parser.add_argument("--half-life", dest="half_life", type=float, default=None, help="decay half-life in seconds (default: 604800)")
+    audit_relationship_parser.add_argument("--json", action="store_true")
 
     audit_media_parser = audit_sub.add_parser(
         "media", help="one asset's upload, scan, and reviewer decision chain"
@@ -4695,6 +5033,32 @@ def build_parser() -> argparse.ArgumentParser:
     drift_report_parser.add_argument("--tenant", default=None)
     drift_report_parser.add_argument("--json", action="store_true")
 
+    voice_parser = subparsers.add_parser(
+        "voice", help="inspect a character's style profile and scene exemplars"
+    )
+    voice_sub = voice_parser.add_subparsers(dest="action")
+    voice_profile = voice_sub.add_parser(
+        "profile",
+        help="print the style vector and exemplar-bank summary for a character",
+    )
+    voice_profile.add_argument("--character", required=True)
+    voice_profile.add_argument(
+        "--reply", default=None,
+        help="also score this reply against the character's profile",
+    )
+    voice_profile.add_argument("--tenant", default=None)
+    voice_profile.add_argument("--json", action="store_true")
+    voice_exemplars = voice_sub.add_parser(
+        "exemplars",
+        help="print consented exemplars selected for one scene tag",
+    )
+    voice_exemplars.add_argument("--character", required=True)
+    voice_exemplars.add_argument("--scene", required=True)
+    voice_exemplars.add_argument("--k", type=int, default=3)
+    voice_exemplars.add_argument("--token-budget", type=int, default=256)
+    voice_exemplars.add_argument("--tenant", default=None)
+    voice_exemplars.add_argument("--json", action="store_true")
+
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
     )
@@ -4716,6 +5080,29 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("path")
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
+
+    persona_parser = subparsers.add_parser(
+        "persona", help="diff and roll back immutable persona versions"
+    )
+    persona_sub = persona_parser.add_subparsers(dest="action")
+    persona_diff = persona_sub.add_parser(
+        "diff", help="field-level diff between two persona versions"
+    )
+    persona_diff.add_argument("--from", dest="from_id", required=True,
+                              help="older persona version id")
+    persona_diff.add_argument("--to", dest="to_id", required=True,
+                              help="newer persona version id")
+    persona_diff.add_argument("--json", action="store_true")
+    persona_rollback = persona_sub.add_parser(
+        "rollback",
+        help="restore a persona version as a new append-only version",
+    )
+    persona_rollback.add_argument("--character", required=True)
+    persona_rollback.add_argument("--to", dest="version_id", required=True)
+    persona_rollback.add_argument("--actor", default="operator")
+    persona_rollback.add_argument("--notes", default="")
+    persona_rollback.add_argument("--tenant", default=None)
+    persona_rollback.add_argument("--json", action="store_true")
 
     crypto_parser = subparsers.add_parser(
         "crypto", help="inspect tenant-payload sealing (no decryption)"
@@ -5381,6 +5768,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "character":
         return _character(args)
 
+    if args.command == "persona":
+        if args.action in ("diff", "rollback"):
+            return _persona(args)
+        _subparser(parser, "persona").print_help()
+        return 2
+
+    if args.command == "voice":
+        if args.action in ("profile", "exemplars"):
+            return _voice(args)
+        _subparser(parser, "voice").print_help()
+        return 2
+
     if args.command == "trace":
         if args.action == "show":
             return _trace_show(args)
@@ -5399,6 +5798,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_retrieval(args)
         if args.action == "turn":
             return _audit_turn(args)
+        if args.action == "persona":
+            return _audit_persona(args)
         if args.action == "cache":
             return _audit_cache(args)
 
@@ -5427,6 +5828,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "media":
             return _audit_media(args)
+
+        if args.action == "relationship":
+            return _audit_relationship(args)
 
         _subparser(parser, "audit").print_help()
         return 2
