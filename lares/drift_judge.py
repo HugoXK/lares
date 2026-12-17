@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any, Dict, List, Mapping, Tuple
 
 from .persona import PersonaSpec
@@ -51,6 +52,9 @@ def build_trait_prompt(spec: PersonaSpec, reply: str) -> str:
     if not text.strip():
         raise RubricError("reply is empty")
     bounded = text[:MAX_RUBRIC_REPLY_CHARS]
+    # Neutralise any closing delimiter embedded in the untrusted reply so it
+    # cannot break out of the data block and inject instructions.
+    bounded = re.sub(r"(?i)</reply>", "&lt;/reply&gt;", bounded)
     name = str(spec.name or "")[:120]
     description = str(spec.identity.get("description") or "")[:500]
     lines = [
@@ -105,7 +109,10 @@ def parse_trait_rubric(raw: Any) -> Dict[str, Any]:
         value = scores_raw[trait]
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise RubricError(f"trait {trait} must be a number")
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            raise RubricError(f"trait {trait} must be between 0 and 5") from None
         if not math.isfinite(number) or not (
             TRAIT_SCORE_MIN <= number <= TRAIT_SCORE_MAX
         ):

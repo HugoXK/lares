@@ -160,6 +160,42 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         repository.reset()
         return repository
 
+    def test_a_paused_transition_serialises_with_dsar_erase(self):
+        repo, entered, release, applied = self.make_repo(), threading.Event(), threading.Event(), []
+        self.addCleanup(repo.close)
+        repo.save_relationship({"character_id": "c_dsar", "user_id": "u_dsar", "trust": 0.5, "intimacy": 0.2, "updated_at": 1.0})
+        # Built before the transition starts: a later constructor would run
+        # migration DDL that queues behind the paused transaction instead.
+        second, erased, waiting, passed = PostgresRepository(DSN), {}, threading.Event(), threading.Event()
+        original = repo.save_relationship
+        def pause(row):
+            entered.set()
+            self.assertTrue(release.wait(10), "transition was never released")
+            original(row)
+        repo.save_relationship = pause
+        worker = threading.Thread(target=lambda: applied.append(repo.apply_transition(
+            "c_dsar", "u_dsar", "vulnerability", 1, now=1000.0)[0].applied))
+        worker.start()
+        self.assertTrue(entered.wait(10), "transition never started")
+        def erase():
+            lock = second._lock_subject
+            second._lock_subject = lambda user: (waiting.set(), lock(user), passed.set())
+            try:
+                erased.update(second.hard_delete_user_data("u_dsar"))
+            finally:
+                second.close()
+        eraser = threading.Thread(target=erase)
+        eraser.start()
+        self.assertTrue(waiting.wait(10), "DSAR never reached the subject lock")
+        self.assertFalse(passed.wait(1.0), "DSAR erase passed the subject lock while the transition was paused")
+        self.assertTrue(eraser.is_alive(), "DSAR erase interleaved with transition")
+        release.set()
+        worker.join(10)
+        eraser.join(10)
+        self.assertEqual((applied, repo.get_relationship("c_dsar", "u_dsar"),
+                          repo.list_relationship_events("c_dsar", "u_dsar"),
+                          erased.get("relationships")), ([True], None, [], 2))
+
     def test_index_mode_reports_json_or_pgvector(self):
         # #461: the mode is reported by the adapter's own probe, so this runs
         # on a plain server (json) and on a pgvector server (pgvector) without
@@ -450,6 +486,77 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             self.assertTrue(self.repo.outbox_offset_recorded("probe", event_id))
         marker = self.repo.list_events(limit=10)[0]
         self.assertEqual(marker["payload"]["erased"]["outbox"], erased["outbox"])
+
+    def test_reset_takes_subject_lock_so_erase_cannot_orphan_reset_event(self):
+        from lares.postgres import PostgresRepository
+
+        resetter = PostgresRepository(DSN)
+        eraser = PostgresRepository(DSN)
+        self.addCleanup(resetter.close)
+        self.addCleanup(eraser.close)
+        self.repo.save_relationship(
+            {"character_id": "c_race", "user_id": "u_race", "trust": 0.7,
+             "intimacy": 0.4, "tension": 0.3, "updated_at": 1000.0})
+
+        paused = threading.Event()
+        release = threading.Event()
+        original_insert = resetter._insert_relationship_event
+
+        def paused_insert(event):
+            paused.set()
+            if not release.wait(10):
+                raise RuntimeError("reset pause timed out")
+            return original_insert(event)
+
+        resetter._insert_relationship_event = paused_insert
+        reset_result = []
+        reset_errors = []
+
+        def run_reset():
+            try:
+                reset_result.append(resetter.reset_relationship(
+                    "c_race", "u_race", confirmed=True, actor="operator",
+                    reason="race reset", now=2000.0))
+            except BaseException as error:  # pragma: no cover - failure path
+                reset_errors.append(error)
+
+        reset_thread = threading.Thread(target=run_reset)
+        reset_thread.start()
+        self.assertTrue(paused.wait(10), "reset never reached event insert")
+
+        erase_entered = threading.Event()
+        original_lock = eraser._lock_subject
+
+        def lock_subject(user_id):
+            erase_entered.set()
+            return original_lock(user_id)
+
+        eraser._lock_subject = lock_subject
+        erase_errors = []
+
+        def run_erase():
+            try:
+                eraser.hard_delete_user_data("u_race")
+            except BaseException as error:  # pragma: no cover - failure path
+                erase_errors.append(error)
+
+        erase_thread = threading.Thread(target=run_erase)
+        erase_thread.start()
+        self.assertTrue(erase_entered.wait(10), "erase never started")
+        time.sleep(0.2)
+        release.set()
+        reset_thread.join(10)
+        erase_thread.join(10)
+
+        self.assertFalse(reset_thread.is_alive())
+        self.assertFalse(erase_thread.is_alive())
+        self.assertEqual(reset_errors, [])
+        self.assertEqual(erase_errors, [])
+        self.assertEqual(len(reset_result), 1)
+        self.assertIsNotNone(reset_result[0])
+        self.assertIsNone(self.repo.get_relationship("c_race", "u_race"))
+        self.assertEqual(
+            self.repo.list_relationship_events("c_race", "u_race"), [])
 
     def test_prune_jobs_deletes_only_the_finished_rows(self):
         # #47: the retention sweep calls prune_jobs on every adapter, and the
