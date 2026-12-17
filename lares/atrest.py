@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 from dataclasses import replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -35,6 +36,10 @@ PREFIX = "LAR1:"
 MESSAGE_KIND = "message"
 MEMORY_KIND = "memory"
 TRACE_KIND = "trace_preview"
+#: Must match ``lares.repository._TRACE_SPANS_KIND``; the adapter seals the
+#: ``spans_json`` blob itself so its merge can stay inside the transaction.
+TRACE_SPANS_KIND = "trace_spans"
+APPROVAL_KIND = "approval_payload"
 AT_REST_ENV = "LARES_AT_REST"
 OFF = "off"
 SEAL = "seal"
@@ -186,6 +191,94 @@ class SealedMessages:
         return rows
 
 
+
+class SealedApprovals:
+    """A repository that seals the pending-approval payload (#55 slice 4c).
+
+    The payload is the request an approver replays, and by construction it holds
+    the text the PII detector just flagged -- plus the evidence span quoting the
+    same turn. Storing it verbatim would make ``memory_approvals`` a second,
+    readable copy of exactly what the write refused to store. Sealing the whole
+    payload, rather than one field, keeps the detector's finding out of the
+    plaintext without teaching the replay path a new shape: ``get_memory_approval``
+    returns the same dict that was saved.
+
+    A row written before the switch carries a plain object and is returned
+    unchanged (forward-only migration), the same rule ``SealedMessages`` uses. A
+    frame that cannot be opened raises ``CryptoError`` instead of leaking the
+    ciphertext as a payload.
+    """
+
+    def __init__(self, inner: Any, at_rest: AtRest) -> None:
+        self._inner = inner
+        self._at_rest = at_rest
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    @staticmethod
+    def _tenant(row: Mapping[str, Any]) -> str:
+        # The store normalises a missing tenant to ``default``, so the key must
+        # be picked with the same fallback or the read cannot open the frame.
+        return str(row.get("tenant_id") or "default")
+
+    def _seal(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        row = dict(record)
+        payload = row.get("payload")
+        if not self._at_rest.enabled or not isinstance(payload, dict) or not payload:
+            return row
+        row["payload"] = {
+            "sealed": self._at_rest.seal(
+                self._tenant(row),
+                APPROVAL_KIND,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            )
+        }
+        return row
+
+    def _open(self, row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not row:
+            return row
+        payload = row.get("payload")
+        if not isinstance(payload, dict) or set(payload) != {"sealed"}:
+            return row
+        sealed = payload["sealed"]
+        if not isinstance(sealed, str) or not sealed.startswith(PREFIX):
+            return row
+        try:
+            opened = json.loads(
+                self._at_rest.open(self._tenant(row), APPROVAL_KIND, sealed)
+            )
+        except (CryptoError, ValueError) as error:
+            raise CryptoError("cannot open the sealed approval payload") from error
+        if not isinstance(opened, dict):
+            raise CryptoError("the sealed approval payload is not an object")
+        value = dict(row)
+        value["payload"] = opened
+        return value
+
+    def save_memory_approval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        return self._open(self._inner.save_memory_approval(self._seal(record)))
+
+    def get_memory_approval(
+        self, approval_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        return self._open(self._inner.get_memory_approval(approval_id, tenant_id))
+
+    def list_memory_approvals(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+        return [
+            self._open(row)
+            for row in self._inner.list_memory_approvals(*args, **kwargs)
+        ]
+
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]:
+        return self._open(
+            self._inner.resolve_memory_approval(approval_id, tenant_id, status, now)
+        )
+
+
 class SealedMemories:
     """A repository that seals ``Memory.text`` and opens it on read.
 
@@ -250,6 +343,20 @@ class SealedMemories:
             for memory in self._inner.list_memories(*args, **kwargs)
         ]
 
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str] = None
+    ) -> Dict[str, Memory]:
+        # The batch read is a read like any other: without this override the
+        # wrapper falls through ``__getattr__`` to the bare adapter and a caller
+        # (message receipts) sees ``LAR1:`` frames instead of text.
+        tenant_for = self._resolver()
+        return {
+            memory_id: self._open(memory, tenant_for)
+            for memory_id, memory in self._inner.get_memories(
+                memory_ids, tenant_id=tenant_id
+            ).items()
+        }
+
 
 class SealedTraces:
     """A repository that seals the quoted prompt preview of a turn trace.
@@ -262,9 +369,9 @@ class SealedTraces:
     wrapper opens the result. Sealing the preview as an opaque string is safe
     because the merge rule only copies it whole; it never inspects its body.
 
-    Span attributes stay redacted structural data. Encrypting the ``spans_json``
-    blob would have to stay merge-aware inside the adapter, so it is tracked
-    separately rather than half-done here.
+    Span attributes are sealed too, but by the adapter beneath this wrapper:
+    ``spans_json`` has to be opened before the merge inspects span ids and
+    sealed again on the way out, so it stays inside the adapter's transaction.
     """
 
     def __init__(self, inner: Any, at_rest: AtRest) -> None:
@@ -321,6 +428,19 @@ class SealedTraces:
 
     def list_turn_traces(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
         return [self._open(trace) for trace in self._inner.list_turn_traces(*args, **kwargs)]
+
+    def get_turn_traces(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        # Same shape as ``list_turn_traces``: every preview in the batch is
+        # opened. ``__getattr__`` would otherwise hand back sealed rows to the
+        # receipts path, which reads several traces per message page.
+        return {
+            turn_id: self._open(trace)
+            for turn_id, trace in self._inner.get_turn_traces(
+                turn_ids, tenant_id
+            ).items()
+        }
 
 
 def build_at_rest(config: Any, *, metrics: Optional[Any] = None) -> AtRest:

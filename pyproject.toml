@@ -29,9 +29,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["ruff>=0.17.6", "coverage>=7.18.0", "openai>=3.62.2", "cryptography>=42"]
-crypto = ["cryptography>=42"]
-postgres = ["psycopg[binary]>=3.3.9"]
+dev = ["ruff>=0.17.6", "coverage>=7.18.0", "openai>=3.66.0", "cryptography>=51.0.1"]
+crypto = ["cryptography>=51.0.1"]
+postgres = ["psycopg[binary]>=3.3.10"]
 oidc = ["PyJWT[crypto]>=2.15.1"]
 
 [project.scripts]
@@ -60,6 +60,7 @@ lares = [
     "py.typed",
     "openapi.json",
     "adversarial_cases.json",
+    "media_cases.json",
     "policies/*.json",
     "web/*.html",
     "web/*.css",

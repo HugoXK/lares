@@ -299,6 +299,47 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn(job["id"], remaining)
         self.assertIn(pending["id"], remaining)
 
+    def test_maintenance_prunes_old_turn_records(self):
+        self.app.repo.save_turn_record({
+            "conversation_id": "conv_1", "turn": 1, "character_id": "c1",
+            "prompt_text": "p", "output_text": "o", "created_at": 1.0,
+        })
+        report = self.app.run_maintenance(consolidate=False, now=time.time())
+        self.assertEqual(report["records_pruned"], 1)
+        self.assertIsNone(self.app.repo.get_turn_record("conv_1", 1))
+
+    def test_maintenance_expires_lapsed_tool_approvals(self):
+        self.app.repo.save_memory_approval(
+            {
+                "id": "appr-old",
+                "tenant_id": "default",
+                "user_id": "u1",
+                "tool": "write",
+                "payload": {"text": "old"},
+                "created_at": 1.0,
+                "expires_at": 2.0,
+            }
+        )
+        self.app.repo.save_memory_approval(
+            {
+                "id": "appr-live",
+                "tenant_id": "default",
+                "user_id": "u1",
+                "tool": "write",
+                "payload": {"text": "live"},
+                "created_at": 1.0,
+                "expires_at": time.time() + 3600,
+            }
+        )
+        report = self.app.run_maintenance(consolidate=False, now=time.time())
+        self.assertEqual(report["approvals_expired"], 1)
+        self.assertEqual(
+            self.app.repo.get_memory_approval("appr-old")["status"], "expired"
+        )
+        self.assertEqual(
+            self.app.repo.get_memory_approval("appr-live")["status"], "pending"
+        )
+
     def test_retention_can_be_disabled(self):
         self.app.repo.append_event(
             {

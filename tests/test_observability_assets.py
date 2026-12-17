@@ -1,12 +1,16 @@
 """The checked-in alerts and dashboard must track emitted metrics (#627)."""
 
 import json
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 
 from ops.observability import (
     DASHBOARD,
     ROOT,
     RULES,
+    SLO_RULES,
     check_assets,
     known_metric,
     parse_alerts,
@@ -32,6 +36,39 @@ class ObservabilityAssetTests(unittest.TestCase):
             self.assertTrue(panel.get("title"), panel)
             exprs = [target.get("expr") for target in panel["targets"]]
             self.assertTrue(all(exprs), panel["title"])
+
+    def test_the_slo_burn_rules_are_checked_too(self):
+        alerts = parse_alerts((ROOT / SLO_RULES).read_text(encoding="utf-8"))
+        self.assertEqual(
+            {alert["alert"] for alert in alerts},
+            {"LaresSloFastBurn", "LaresSloSlowBurn"},
+        )
+        self.assertEqual(check_assets(), [])
+
+    def test_a_renamed_metric_in_a_block_scalar_expr_is_reported(self):
+        # The burn alerts write ``expr: |``, so the metric names live on the
+        # continuation lines. A reader that stops at the ``|`` finds nothing and
+        # the gate silently passes a rules file that names a counter nobody
+        # emits (post-merge audit on #720).
+        with tempfile.TemporaryDirectory() as work:
+            copy = Path(work)
+            for part in ("ops", "lares", "docs"):
+                shutil.copytree(ROOT / part, copy / part)
+            rules = copy / SLO_RULES
+            rules.write_text(
+                rules.read_text(encoding="utf-8").replace(
+                    "lares_requests_total[1h]", "lares_nonexistent_total[1h]", 1
+                ),
+                encoding="utf-8",
+            )
+            problems = check_assets(copy)
+        self.assertTrue(
+            any(
+                "LaresSloFastBurn references lares_nonexistent_total" in problem
+                for problem in problems
+            ),
+            problems,
+        )
 
     def test_every_alert_has_severity_for_and_a_runbook_step(self):
         alerts = parse_alerts((ROOT / RULES).read_text(encoding="utf-8"))

@@ -204,9 +204,13 @@ class SchemaVersionTests(unittest.TestCase):
             self.addCleanup(repo.close)
             # #235 bumped the ladder to v10, #20 to v12, #7 P05a-2 to v13,
             # #397 to v17, #31 to v18, #3 to v21, #7 P05a-4 to v22, #508 to
-            # v23, #67 to v24 and #623 to v25; keep the pin exact so a later
-            # step must extend it deliberately, and keep checked.
-            self.assertEqual(SCHEMA_VERSION, 25)
+            # v23, #67 to v24, #623 to v25, #712 to v26, #714 to v27,
+            # #710 to v28 and #55 to v29, #34 to v30, #28 to v31, #30 to
+            # v32, #29 to v33 and #56 to v34, #47 to v35, #27 to v36 and #46 to v37,
+            # #28 to v39 and #33's scene cast to v40; keep
+            # the pin exact so a later step must extend it deliberately, and keep
+            # this checked.
+            self.assertEqual(SCHEMA_VERSION, 40)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]
