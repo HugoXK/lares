@@ -170,3 +170,62 @@ def evaluate(
         if verdict.outcome == SENT:
             working.append(LedgerEntry(candidate.kind, now))
     return verdicts
+
+
+def audit(rows: Iterable[Dict[str, Any]], *, user_id: str) -> Dict[str, Any]:
+    """Summarise recorded outcomes for one user, grouped by reason."""
+
+    decisions: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    sent = suppressed = 0
+    for row in rows:
+        if str(row.get("user_id") or "") != user_id:
+            continue
+        created_at = float(row.get("created_at") or 0.0)
+        payload = row.get("payload") or {}
+        outcomes = payload.get("restraint_outcomes")
+        if isinstance(outcomes, list) and outcomes:
+            items = outcomes
+        elif payload.get("reason_code") == SENT:
+            # Pre-restraint rows carried only reason_code; they still count as
+            # a sent candidate, exactly as entries_from_rows() treats them.
+            items = [
+                {
+                    "kind": payload.get("kind"),
+                    "utility": payload.get("utility"),
+                    "outcome": SENT,
+                    "reason": None,
+                }
+            ]
+        else:
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            outcome = str(item.get("outcome") or "")
+            reason = item.get("reason")
+            if outcome == SENT:
+                sent += 1
+            elif outcome == SUPPRESSED:
+                suppressed += 1
+                key = str(reason or "unknown")
+                counts[key] = counts.get(key, 0) + 1
+            else:
+                continue
+            decisions.append(
+                {
+                    "created_at": created_at,
+                    "kind": item.get("kind"),
+                    "utility": item.get("utility"),
+                    "outcome": outcome,
+                    "reason": reason,
+                }
+            )
+    return {
+        "user_id": user_id,
+        "candidates": sent + suppressed,
+        "sent": sent,
+        "suppressed": suppressed,
+        "reasons": dict(sorted(counts.items())),
+        "decisions": decisions,
+    }
