@@ -257,3 +257,7 @@ Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep 
 ## 10. Drift-label calibration
 
 `lares.drift_calibration.calibration_report` joins operator labels (`drift`/`stable`, bool, or 0/1) to persisted alarm flags or a score threshold and reports the confusion matrix, precision, recall, F1, specificity, false-alarm/false-negative rates, accuracy, point-biserial correlation and per-class score distributions. Undefined rates and correlations are `None`, duplicate/malformed rows raise `CalibrationError`, and `best_threshold` selects the F1-maximizing cutoff (ties prefer higher recall, then higher threshold) with an optional recall floor without inventing a default when no cutoff qualifies.
+
+## 11. Experiment reports
+
+`lares.experiment_report.experiment_report` joins an experiment definition to stored exposure rows and optional conversation outcomes. Each exposure is re-derived with `verify_assignment`; stale definition hashes, wrong algorithms, unknown arms, mismatched versions, duplicate ids/conversations, malformed timestamps and outcomes for unexposed conversations raise typed `ExperimentReportError`. The report returns per-arm configured weight share, observed exposure share and delta, outcome counts, and per-metric mean/n (booleans become 1/0 rates; missing metrics report n=0 with mean `None`), never conversation ids.
