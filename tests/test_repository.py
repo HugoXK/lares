@@ -2545,6 +2545,21 @@ class PersonaVersionContract:
             ("list_dict_key_removed",
              {"rules": [{"id": "r1", "text": "x"}]},
              {"rules": [{"id": "r1"}]}, "major"),
+            ("list_dict_replaced_id",
+             {"rules": [{"id": "r2", "text": "y"}]},
+             {"rules": [{"id": "r3", "text": "z"}]}, "major"),
+            ("list_dict_replaced_id_two_entries",
+             {"rules": [{"id": "r1", "text": "x"},
+                        {"id": "r2", "text": "y"}]},
+             {"rules": [{"id": "r1", "text": "x"},
+                        {"id": "r3", "text": "z"}]}, "major"),
+            ("list_dict_missing_id_replaced",
+             {"rules": [{"text": "y"}]},
+             {"rules": [{"text": "z"}]}, "major"),
+            ("top_level_container_type_change",
+             {"rules": []}, ["rules"], "major"),
+            ("top_level_list_added_entry", ["a"], ["a", "b"], "minor"),
+            ("top_level_scalar_edit", "x", "y", "patch"),
         )
         for name, old, new, expected in cases:
             with self.subTest(case=name):
@@ -2578,6 +2593,20 @@ class PersonaVersionContract:
             character_id=rules,
             spec={"rules": [{"id": "r1", "text": "y"}]})["semver"],
             "2.0.0")
+
+    def test_persona_semver_progression_replacement_bumps_major(self):
+        replaced = "chr_semver_replaced_rule"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=replaced,
+            spec={"rules": [{"id": "r2", "text": "y"}]})["semver"], "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=replaced,
+            spec={"rules": [{"id": "r3", "text": "z"}]})["semver"], "2.0.0")
+
+    def test_persona_semver_bump_pairs_large_mapping_list_by_id(self):
+        old = {"rules": [{"id": "r%d" % i, "text": "x"} for i in range(600)]}
+        new = {"rules": [{"id": "r%d" % i, "text": "y"} for i in range(600)]}
+        self.assertEqual(migrations.persona_semver_bump(old, new), "patch")
 
     def test_persona_minor_and_major_rollback_versions_keep_history(self):
         first = self.repo.save_persona_version(

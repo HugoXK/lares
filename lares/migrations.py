@@ -1584,38 +1584,43 @@ def _semver_list_key(value: Any) -> str:
         return repr(value)
 
 
+def _semver_mapping_identity(value: Mapping) -> Optional[str]:
+    if "id" not in value or value["id"] is None:
+        return None
+    return _semver_list_key(value["id"])
+
+
 def _semver_pair_containers(
     previous: List[Any], current: List[Any], kind: str
 ) -> List[Tuple[Any, Any]]:
-    """Pair edited containers so nested key/entry changes are classified."""
+    """Pair edited containers only when they share stable identity.
+
+    Mapping entries are paired by the canonical value of their ``id`` key.
+    Entries without an ``id``, or with different ids, are treated as a
+    removal and an addition rather than an in-place edit.
+    """
 
     if kind != "mapping":
         left = sorted(previous, key=_semver_list_key)
         right = sorted(current, key=_semver_list_key)
         return list(zip(left, right))
 
-    scores = []
-    for old_index, old in enumerate(previous):
-        for new_index, new in enumerate(current):
-            shared = set(old) & set(new)
-            score = len(shared) * 2
-            for key in shared:
-                if _semver_list_key(old[key]) == _semver_list_key(new[key]):
-                    score += 3
-            scores.append(
-                (-score, _semver_list_key(old), _semver_list_key(new),
-                 old_index, new_index)
-            )
-    scores.sort(key=lambda item: item[:3])
-    used_old: set = set()
-    used_new: set = set()
+    old_by_identity: Dict[str, List[Any]] = {}
+    new_by_identity: Dict[str, List[Any]] = {}
+    for item in previous:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            old_by_identity.setdefault(identity, []).append(item)
+    for item in current:
+        identity = _semver_mapping_identity(item)
+        if identity is not None:
+            new_by_identity.setdefault(identity, []).append(item)
+
     pairs: List[Tuple[Any, Any]] = []
-    for _score, _old_key, _new_key, old_index, new_index in scores:
-        if old_index in used_old or new_index in used_new:
-            continue
-        used_old.add(old_index)
-        used_new.add(new_index)
-        pairs.append((previous[old_index], current[new_index]))
+    for identity in sorted(set(old_by_identity) & set(new_by_identity)):
+        old_bucket = sorted(old_by_identity[identity], key=_semver_list_key)
+        new_bucket = sorted(new_by_identity[identity], key=_semver_list_key)
+        pairs.extend(zip(old_bucket, new_bucket))
     return pairs
 
 
@@ -1704,15 +1709,14 @@ def persona_semver_bump(previous: Any, current: Any) -> str:
     """Classify a spec change as ``major``, ``minor``, or ``patch`` (#28).
 
     Removing a key/list entry (including one duplicate occurrence) or changing
-    a container type is incompatible (major); adding a key/list entry is
-    compatible (minor); changing scalar values or order is a patch. Nested
-    mappings and lists, including mappings inside lists, are inspected
-    recursively.
+    a container type, at the top level or nested, is incompatible (major);
+    adding a key/list entry is compatible (minor); changing scalar values or
+    order is a patch. Nested mappings and lists, including mappings inside
+    lists, are inspected recursively; list mappings are paired only when they
+    share the same ``id``.
     """
 
-    if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
-        return "patch"
-    return _semver_mapping_bump(previous, current)
+    return _semver_value_bump(previous, current)
 
 def next_persona_semver(
     semvers: Iterable[str], previous: Any = None, spec: Any = None

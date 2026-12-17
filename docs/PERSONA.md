@@ -218,6 +218,9 @@ its structural diff against the highest-semver previous version. Nested
 mappings and lists (including mappings inside lists) are inspected
 recursively: removing a mapping key or list entry (counting duplicates), or
 changing a container type, bumps **major**; adding a key or list entry bumps
-**minor**; scalar edits and list reordering bump **patch**. The first version is
+**minor**; scalar edits and list reordering bump **patch**. Mapping entries in
+a list are paired only when they share the same `id`, so replacing an entry
+with a different id counts as a removal plus an addition (major). The first
+version is
 `1.0.0`, callers may still pass an explicit `semver` to
 `save_persona_version`, and rollback versions follow the same policy.
