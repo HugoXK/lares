@@ -1484,6 +1484,8 @@ class _PersonaVersionStore:
         character_id = str(character_id or "")
         if not character_id or not isinstance(spec, dict):
             raise ValueError("character_id must be set, spec an object")
+        if str(notes or "").startswith("rollback:"):
+            raise ValueError("stored notes cannot use the reserved 'rollback:' prefix")
         existing = self._persona_find(character_id, canonical_spec_hash(spec))
         if existing is not None:
             return existing
@@ -1514,6 +1516,11 @@ class _PersonaVersionStore:
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(self._persona_rows(character_id),
                       key=lambda row: (row["created_at"], row["id"]))
+
+    def _lock_persona_character(self, character_id: str) -> None:
+        """Serialise reviewed patch applies per character in this adapter."""
+
+        return None
 
     def _patch_preview(
         self, character_id: str, base_version_id: str, patch: Any
@@ -1578,6 +1585,7 @@ class _PersonaVersionStore:
         if not isinstance(reviewed_hash, str) or not reviewed_hash.strip():
             raise PersonaPatchConflict("reviewed_hash is required")
         with self.transaction():
+            self._lock_persona_character(str(character_id or ""))
             preview = self._patch_preview(character_id, base_version_id, patch)
             if preview["reviewed_hash"] != reviewed_hash.strip():
                 raise PersonaPatchConflict(

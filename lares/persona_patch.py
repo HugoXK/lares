@@ -15,7 +15,7 @@ import copy
 import math
 from typing import Any, Dict, List, Mapping
 
-from .migrations import canonical_spec_hash
+from .migrations import canonical_spec_hash, canonical_spec_json
 
 PATCH_VERSION = "persona-patch/1"
 
@@ -76,7 +76,7 @@ def merge_persona_spec(base: Any, patch: Any) -> Dict[str, Any]:
         raise PersonaPatchError("base persona spec must be an object")
     clean = normalize_persona_patch(patch)
     candidate = _merge_mapping(base, clean)
-    if candidate == dict(base):
+    if canonical_spec_json(candidate) == canonical_spec_json(base):
         raise PersonaPatchError("patch makes no change to the spec")
     if "canon" in candidate or "canon_rules" in candidate:
         from .persona import compile_canon
@@ -88,18 +88,29 @@ def merge_persona_spec(base: Any, patch: Any) -> Dict[str, Any]:
     return candidate
 
 
+_MISSING = object()
+
+
+def _same_json_value(left: Any, right: Any) -> bool:
+    if left is _MISSING or right is _MISSING:
+        return left is right
+    return canonical_spec_json(left) == canonical_spec_json(right)
+
+
 def patch_changes(base: Mapping[str, Any], candidate: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Changed top-level fields as sorted ``{field, before, after}`` rows."""
 
     changes: List[Dict[str, Any]] = []
     for field in sorted(set(base) | set(candidate)):
-        before = base.get(field)
-        after = candidate.get(field)
-        if before != after:
-            changes.append(
-                {"field": field, "before": copy.deepcopy(before),
-                 "after": copy.deepcopy(after)}
-            )
+        before = base[field] if field in base else _MISSING
+        after = candidate[field] if field in candidate else _MISSING
+        if _same_json_value(before, after):
+            continue
+        changes.append(
+            {"field": field,
+             "before": copy.deepcopy(None if before is _MISSING else before),
+             "after": copy.deepcopy(None if after is _MISSING else after)}
+        )
     return changes
 
 

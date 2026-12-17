@@ -2972,6 +2972,46 @@ class PersonaVersionContract:
                     self.repo.preview_persona_patch(
                         "chr_patch_bad", base["id"], bad)
 
+    def test_persona_patch_preview_is_json_type_and_presence_aware(self):
+        typed = self.repo.save_persona_version(
+            character_id="chr_patch_types", spec={"temperature": 1})
+        preview = self.repo.preview_persona_patch(
+            "chr_patch_types", typed["id"], {"temperature": True})
+        self.assertIs(preview["spec"]["temperature"], True)
+        self.assertEqual([row["field"] for row in preview["changes"]],
+                         ["temperature"])
+        self.assertEqual(type(preview["changes"][0]["before"]), int)
+        self.assertIs(preview["changes"][0]["after"], True)
+
+        explicit_null = self.repo.save_persona_version(
+            character_id="chr_patch_null",
+            spec={"voice": None, "name": "Aurelia"})
+        removed = self.repo.preview_persona_patch(
+            "chr_patch_null", explicit_null["id"], {"voice": None})
+        self.assertEqual([row["field"] for row in removed["changes"]],
+                         ["voice"])
+        self.assertEqual(removed["spec"], {"name": "Aurelia"})
+
+    def test_rollback_notes_are_reserved_for_internal_writes(self):
+        with self.assertRaises(ValueError):
+            self.repo.save_persona_version(
+                character_id="chr_pv_reserved", spec={"voice": "dry"},
+                notes="rollback:manual")
+        self.assertEqual(self.repo.list_persona_versions("chr_pv_reserved"), [])
+
+        base = self.repo.save_persona_version(
+            character_id="chr_pv_reserved_apply", spec={"voice": "dry"})
+        preview = self.repo.preview_persona_patch(
+            "chr_pv_reserved_apply", base["id"], {"voice": "warm"})
+        with self.assertRaises(ValueError):
+            self.repo.apply_persona_patch(
+                "chr_pv_reserved_apply", base["id"], {"voice": "warm"},
+                reviewed_hash=preview["reviewed_hash"], notes="rollback:manual")
+        self.assertEqual(
+            [row["id"] for row in
+             self.repo.list_persona_versions("chr_pv_reserved_apply")],
+            [base["id"]])
+
 
     # --------------------------------------------------------- voice exemplars
     def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
