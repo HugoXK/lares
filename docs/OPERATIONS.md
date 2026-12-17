@@ -77,6 +77,8 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_VOICE_EXEMPLAR_CHARACTERS` | unset | character ids reviewed for prompt voice exemplars; empty is prompt-only |
+| `LARES_VOICE_EXEMPLAR_MAX_TOKENS` | `256` | cap for the rendered exemplar blocks of one turn |
 | `LARES_WORLD_FACT_MAX_TOKENS` | `512` | token budget for a turn's world-knowledge section; `0` keeps the section off |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
@@ -955,6 +957,22 @@ covered. `lares.tracing` applies the `traces` policy to span names and
 attributes, on top of the older secret/e-mail/phone rules, so a span attribute
 keeps at most the last four characters of a card, government id, or IBAN.
 
+`lares audit pii` is a **post-hoc scanner, not a guarantee**. It runs the same
+detectors over data that was already emitted and prints residual counts per
+class; the exit status is `1` when anything remains.
+
+```sh
+# Scan a JSONL access/application log (stdin is the default).
+lares audit pii --surface logs --input /var/log/lares.jsonl --since 2026-12-01
+
+# Scan stored turn traces (span attributes and prompt previews).
+lares audit pii --surface traces --since 2026-12-01 --json
+```
+
+The scanner never prints the matched value or the field that contained it, only
+the class and a count, so an audit run does not become a new place PII is
+printed.
+
 Detection is regular-expression and checksum work only: no model call, no
 network, and no new dependency. It is layered detection, not a guarantee.
 Memory `pii_classes` tagging, proactive exclusion, per-tenant HMAC tokenisation
@@ -1708,11 +1726,9 @@ lares audit cache --tenant acme --json
 
 `decision.recorded` events are the audit trail the application logs are not: one
 13-field record per consequential action, appended to the existing `events`
-journal, so no table and no `SCHEMA_VERSION` bump are involved. Three actions
-are written today — `memory_write` (the write really happened; recorded after the
-rows are saved), `retrieval` (which memories the model was allowed to see), and
-`safety_refusal` (a message the policy blocked, recorded before the 403 leaves
-the service).
+journal, so no table and no `SCHEMA_VERSION` bump are involved. Actions
+include `memory_write`, `retrieval`, and `safety_refusal`; `voice_exemplars`
+records which consented exemplars an opted-in turn may see, and at what cost.
 
 Each record carries `tenant_id`, `actor`, `action`, `subject`, `inputs_hash`,
 `policy_version`, `model_version`, `scores`, `outcome`, `trace_id`,
@@ -1726,7 +1742,9 @@ provenance, not deduplication.
 ```bash
 # One line per record: time, action, tenant, outcome, subject, inputs, trace.
 lares audit decisions
+lares audit decisions --action voice_exemplar_promoted --json
 lares audit decisions --action retrieval --since 2026-12-01
+lares audit decisions --action voice_exemplars --json
 lares audit decisions --tenant default --limit 50 --json
 # Every decision of one turn: binds through the turn's trace id, not the key.
 lares audit decisions --turn conv_abc:3
@@ -1738,6 +1756,28 @@ rows (5000) and the footer reports how many were scanned, so a capped scan is
 visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
+
+### Audit chain verification and export
+
+`lares audit verify [--from N] [--to N] [--json]` walks the audit ledger over a
+global sequence range and checks each tenant's hash chain. Exit `0` means the
+requested range verifies, `1` means the chain is broken or the requested first
+row is missing (`first_divergence` names `gap`, `orphan`, or `hash_mismatch`),
+and `2` is a usage error (`--from` below 1 or `--to` before `--from`). `--json`
+prints one report object: `ok`, `count`, `first_seq`, `last_seq`, `last_hash`,
+`tenants`, and `first_divergence`.
+
+`lares audit export [--from N] [--to N] --out PATH [--json]` writes JSONL rows
+to `PATH` plus an adjacent `PATH.manifest.json`, both mode `0600`. The manifest
+pins `first_seq`, `last_seq`, `last_hash`, and `count`; a mid-chain bundle
+starts at a non-genesis `first_seq` and carries that anchor in place of the
+full history, so verification checks the bundle against the manifest rather
+than expecting `GENESIS`. A deletion at the requested `--from` boundary is
+rejected with exit `1` before any output is created, and a bundle that does not
+verify is removed rather than left behind. Write failures exit `2`. Rows after
+the last returned row (a truncated tail) cannot be detected from the range
+alone without an external anchor; signed anchors remain the separate #47
+follow-up.
 
 ### Persona version operations
 

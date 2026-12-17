@@ -593,6 +593,8 @@ set. A complete commented template lives in [`.env.example`](https://github.com/
 | `LARES_TRACE_SAMPLE_RATE` | `1.0` | export/sample rate; errors and slow spans always export |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | extra PII regexes for span attributes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_VOICE_EXEMPLAR_CHARACTERS` | unset | character ids reviewed for prompt voice exemplars; empty is prompt-only |
+| `LARES_VOICE_EXEMPLAR_MAX_TOKENS` | `256` | cap for the rendered exemplar blocks of one turn |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune old events/jobs; `0` disables |
