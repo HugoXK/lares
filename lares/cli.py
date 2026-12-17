@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import sqlite3
@@ -261,6 +262,88 @@ def _bench_signing_key() -> Optional[str]:
     return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
 
 
+def _since_epoch(value: Optional[str]) -> Optional[float]:
+    """Accept epoch seconds or an ISO date/datetime, assuming UTC when naive."""
+
+    if value in (None, ""):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        pass
+    else:
+        if not math.isfinite(seconds):
+            raise ValueError("--since must be epoch seconds or an ISO date (YYYY-MM-DD)")
+        return seconds
+    from datetime import datetime, timezone
+
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        raise ValueError("--since must be epoch seconds or an ISO date (YYYY-MM-DD)")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def proactive(args: argparse.Namespace) -> int:
+    """Account for every recorded proactive candidate for one user."""
+
+    if getattr(args, "action", None) != "audit":
+        print(
+            "usage: lares proactive audit --user <id> [--since] [--json]",
+            file=sys.stderr,
+        )
+        return 2
+    from .config import Config
+    from .factory import build_app
+    from .restraint import audit
+
+    try:
+        since = _since_epoch(getattr(args, "since", None))
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    app = build_app(Config.from_env())
+    limit = 100000
+    try:
+        rows = app.repo.list_proactive_for_user(
+            str(args.user), since=since, limit=limit
+        )
+    finally:
+        close = getattr(app.repo, "close", None)
+        if close is not None:
+            close()
+    report = audit(rows, user_id=str(args.user))
+    report["since"] = since
+    report["truncated"] = len(rows) >= limit
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    print(
+        "proactive audit %s: %d candidates, %d sent, %d suppressed"
+        % (
+            report["user_id"],
+            report["candidates"],
+            report["sent"],
+            report["suppressed"],
+        )
+    )
+    if report["truncated"]:
+        print("  truncated at %d rows" % limit)
+    for reason, count in report["reasons"].items():
+        print("  %s %d" % (reason, count))
+    for decision in report["decisions"]:
+        print(
+            "  %.3f %-12s %-10s %s"
+            % (
+                float(decision["created_at"]),
+                decision["kind"] or "-",
+                decision["outcome"],
+                decision["reason"] or "",
+            )
+        )
+    return 0
 def _bench_memory(args: Optional[argparse.Namespace]) -> int:
     """``bench memory`` and ``bench --suite memory`` share one path.
 
@@ -4434,6 +4517,20 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="seconds one tick may hold its claim (default: twice --interval)",
     )
+    proactive_parser = subparsers.add_parser(
+        "proactive", help="audit why each proactive candidate was sent or suppressed"
+    )
+    proactive_sub = proactive_parser.add_subparsers(dest="action")
+    proactive_audit = proactive_sub.add_parser(
+        "audit", help="account for every recorded candidate in a user's window"
+    )
+    proactive_audit.add_argument("--user", required=True)
+    proactive_audit.add_argument(
+        "--since",
+        default=None,
+        help="epoch seconds or an ISO date (YYYY-MM-DD); default: all recorded rows",
+    )
+    proactive_audit.add_argument("--json", action="store_true")
     db_parser = subparsers.add_parser(
         "db", help="inspect, plan, or migrate the database"
     )
@@ -5535,6 +5632,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return ask(" ".join(args.query))
     if args.command == "bench":
         return bench(args)
+    if args.command == "proactive":
+        return proactive(args)
     if args.command == "mcp":
         if args.action == "serve":
             return _mcp_serve(args)

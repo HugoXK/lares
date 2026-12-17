@@ -9985,27 +9985,12 @@ class App:
         ]
         prior_rows = []
         if user_id:
-            # One character's rows are the same rows through every conversation
-            # with that character, so ask once per character: counting them per
-            # conversation made the cap scale with the user's conversation count.
-            character_ids = []
-            seen_characters = set()
-            for conversation in self.repo.list_conversations():
-                if conversation.get("user_id") != user_id:
-                    continue
-                character_id = str(conversation.get("character_id"))
-                if character_id in seen_characters:
-                    continue
-                seen_characters.add(character_id)
-                character_ids.append(character_id)
-            for character_id in character_ids:
-                prior_rows.extend(self.repo.list_proactive(character_id, 1000))
-            deduped = {}
-            for row in prior_rows:
-                if row.get("user_id") != user_id:
-                    continue
-                deduped.setdefault(str(row.get("id") or id(row)), row)
-            prior_rows = list(deduped.values())
+            # Ask the user-scoped table directly. Walking conversations made a
+            # deleted conversation silently reset the cap even while its stored
+            # send still counted.
+            prior_rows = self.repo.list_proactive_for_user(
+                user_id, since=day_start, until=day_end, limit=1000
+            )
         ledger.extend(
             restraint_entries(prior_rows, since=day_start, until=day_end)
         )
