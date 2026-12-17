@@ -180,6 +180,12 @@ reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
+**Style drift threshold.** Each character's persisted tracker under
+`persona_drift` carries its alarm `threshold` (default `2.0`; `PATCH
+/v1/characters/{id}` accepts `drift_threshold` from `0.1` to `20`). Changing
+it keeps the baseline, EWMA, samples and alarm latch intact, and `GET
+/v1/characters/{id}` returns the report as `drift`.
+
 ## 7. Failure modes
 
 - **Canon bloat**: too many fixed facts crowd the prompt. Keep canon small and

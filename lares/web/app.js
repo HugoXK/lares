@@ -379,14 +379,30 @@ function showCanonConflict(node, textarea, note, error) {
 
 const larConflicts = $("#lar-conflicts"), larCanon = $("#lar-canon-input");
 const editCanon = $("#edit-canon-input"), editConflicts = $("#edit-conflicts"), editNote = $("#edit-note");
+const editThreshold = $("#edit-threshold-input");
+
+function driftState(drift) {
+  return t(drift && drift.alarm ? "drift.alarm" : "drift.clear");
+}
+
+function renderDriftStatus() {
+  const drift = (state.character && state.character.drift) || {};
+  const ewma = Number.isFinite(Number(drift.ewma)) ? Number(drift.ewma).toFixed(2) : "0.00";
+  $("#edit-drift").textContent = t("drift.status", {
+    ewma, samples: drift.samples ?? 0, baseline: drift.baseline_count ?? 0, state: driftState(drift),
+  });
+}
 
 function loadCanonEditor() {
   const canon = state.character && state.character.persona ? state.character.persona.canon : [];
+  const drift = (state.character && state.character.drift) || {};
   const structured = hasStructuredCanon();
   editCanon.value = structured ? "" : (canon || []).join("\n");
   editCanon.readOnly = structured;
   $("#save-canon").disabled = structured;
   say(editNote, structured ? t("edit.structured") : "");
+  editThreshold.value = String(drift.threshold ?? 2);
+  renderDriftStatus();
   clearConflict(editConflicts);
 }
 
@@ -397,12 +413,18 @@ $("#edit-lar-form").addEventListener("submit", async (event) => {
     say(editNote, t("edit.structured"));
     return;
   }
+  const threshold = Number(editThreshold.value);
+  if (!Number.isFinite(threshold) || threshold < 0.1 || threshold > 20) {
+    say(editNote, t("drift.invalid"), { error: true });
+    editThreshold.focus();
+    return;
+  }
   const button = $("#save-canon");
   button.disabled = true;
   say(editNote, t("edit.saving"));
   try {
     const updated = await api(`/v1/characters/${encodeURIComponent(state.characterId)}`, {
-      method: "PATCH", body: { canon: canonLines(editCanon.value) },
+      method: "PATCH", body: { canon: canonLines(editCanon.value), drift_threshold: threshold },
     });
     state.character = updated;
     await loadCharacters();
@@ -578,14 +600,18 @@ function renderCharacter() {
 
   const meta = clear($("#room-meta"));
   const issues = (character.spec_issues || []).length;
+  const drift = character.drift || {};
+  const ewma = Number.isFinite(Number(drift.ewma)) ? Number(drift.ewma).toFixed(2) : "0.00";
   for (const [label, value] of [
     [t("meta.canon"), String(character.canon_count)],
     [t("meta.spec"), issues ? plural(issues, "spec.issue") : t("meta.clean")],
+    [t("meta.drift"), `${ewma}/${drift.threshold ?? 2} · ${driftState(drift)}`],
     [t("meta.opened"), date(character.created_at)],
     [t("meta.id"), character.id],
   ]) {
     meta.append(el("span", { class: "chip" }, `${label} `, el("strong", { text: value })));
   }
+  renderDriftStatus();
 }
 
 /* ----------------------------------------------------------- conversation */
