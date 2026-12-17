@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from unittest import mock
 
 import test_outbox
+from test_experiments import _experiment_payload
 from test_outbox import AdapterFailureContract, event
 from test_repository import (
     PersonaVersionContract,
@@ -36,6 +37,7 @@ from lares.postgres import (
 from lares.repository import (
     SCHEMA_VERSION,
     InMemoryRepository,
+    PersonaExperimentNotFound,
     PersonaPatchConflict,
     _json_references_user,
 )
@@ -1238,3 +1240,82 @@ class PostgresEraseWindowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(export["traces"], [])
         self.assertNotIn(self.TEXT, json.dumps(export))
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresPersonaExperimentRaceTests(unittest.TestCase):
+    """#822: concurrent identical defines must create and audit exactly once."""
+
+    def test_concurrent_identical_create_records_one_decision(self):
+        first = PostgresRepository(DSN)
+        second = PostgresRepository(DSN)
+        self.addCleanup(second.close)
+        self.addCleanup(first.close)
+        first.reset()
+        self.addCleanup(first.reset)
+        apps = [
+            App(token="operator", auth_secret="secret", repository=repository)
+            for repository in (first, second)
+        ]
+        admin = {"Authorization": "Bearer operator"}
+        status, character = apps[0].dispatch(
+            "POST", "/v1/characters", {"name": "Aurelia"}, admin
+        )
+        self.assertEqual(status, 201)
+        path = f"/v1/characters/{character['id']}/experiments"
+        body = _experiment_payload(first, character["id"])
+
+        gate = threading.Barrier(2)
+
+        def pause_after_missing(repository):
+            original = repository.get_persona_experiment
+
+            def wrapped(character_id, name):
+                try:
+                    return original(character_id, name)
+                except PersonaExperimentNotFound:
+                    try:
+                        gate.wait(timeout=2.0)
+                    except threading.BrokenBarrierError:
+                        pass
+                    raise
+
+            repository.get_persona_experiment = wrapped
+
+        for repository in (first, second):
+            pause_after_missing(repository)
+
+        responses = [None, None]
+        errors = []
+        start = threading.Barrier(2)
+
+        def define(slot):
+            try:
+                start.wait(timeout=5)
+                responses[slot] = apps[slot].dispatch(
+                    "POST", path, body, admin
+                )
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append((slot, type(error).__name__, str(error)))
+
+        threads = [
+            threading.Thread(target=define, args=(slot,)) for slot in (0, 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+
+        self.assertEqual(errors, [])
+        self.assertEqual([status for status, _ in responses], [201, 201])
+        self.assertEqual(responses[0][1]["id"], responses[1][1]["id"])
+        rows = first.list_persona_experiments(character["id"])
+        self.assertEqual(len(rows), 1)
+        decisions = [
+            entry["payload"]
+            for entry in first.list_events(event_type="decision.recorded")
+            if entry["payload"].get("action") == "persona_experiment_created"
+        ]
+        self.assertEqual(len(decisions), 1)

@@ -125,6 +125,12 @@ from .errors import (
     NotFound,
     Unauthorized,
 )
+from .experiments import (
+    ASSIGNMENT_ALGORITHM,
+    EXPERIMENT_VERSION,
+    ExperimentError,
+    parse_experiment,
+)
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -246,6 +252,8 @@ from .relationships import (
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
+    PersonaExperimentConflict,
+    PersonaExperimentNotFound,
     PersonaVersionNotFound,
     Repository,
 )
@@ -516,6 +524,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "characters", "{character_id}", "experiments"),
     ("v1", "characters", "{character_id}", "persona", "upgrade"),
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
@@ -3955,6 +3964,69 @@ class App:
             "spec_issues": spec.validate(),
             "created_at": character["created_at"],
         }
+
+    # ------------------------------------------------------ persona experiments
+    def create_persona_experiment(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Define an immutable experiment; identical replays are idempotent."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        actor = str(current_principal().get("sub") or "operator")
+        try:
+            parsed = parse_experiment(payload)
+        except ExperimentError as error:
+            raise ApiError(400, "bad_request", str(error)) from error
+        existing = None
+        with self.repo.transaction():
+            self.repo.lock_persona_experiment(character_id, parsed.name)
+            try:
+                existing = self.repo.get_persona_experiment(
+                    character_id, parsed.name
+                )
+            except PersonaExperimentNotFound:
+                pass
+            try:
+                stored = self.repo.save_persona_experiment(
+                    character_id=character_id, payload=payload, created_by=actor
+                )
+            except PersonaVersionNotFound as error:
+                raise ApiError(
+                    404, "persona_version_not_found", str(error)
+                ) from error
+            except PersonaExperimentConflict as error:
+                raise ApiError(
+                    409, "persona_experiment_conflict", str(error)
+                ) from error
+            if existing is None:
+                record_decision(
+                    self.repo,
+                    DecisionRecord.build(
+                        tenant_id=current_tenant(), actor=actor,
+                        action="persona_experiment_created",
+                        subject=stored["id"],
+                        inputs={"character_id": character_id,
+                                "name": stored["name"],
+                                "definition_hash": stored["definition_hash"]},
+                        policy_version=EXPERIMENT_VERSION,
+                        model_version=ASSIGNMENT_ALGORITHM,
+                        scores={
+                            "arms": float(len(stored["definition"]["arms"]))
+                        },
+                        outcome="created",
+                        trace_id=current_trace_id() or new_request_id(),
+                        created_at=self.now(),
+                    ),
+                )
+        return stored
+
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
+        """List one character's experiment definitions, oldest first."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        return self.repo.list_persona_experiments(character_id)
 
     # ------------------------------------------------------------ conversations
     def create_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -12137,6 +12209,22 @@ class App:
                 and parts[3:] == ["persona", "upgrade"]
             ):
                 return 200, self.bulk_upgrade_character_persona(parts[2], body)
+
+            if (
+                method in ("GET", "POST")
+                and len(parts) == 4
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "experiments"
+            ):
+                if method == "GET":
+                    items, next_cursor = paginate(
+                        self.list_persona_experiments(parts[2]),
+                        limit=self._query_int(query, "limit", 20),
+                        cursor=query.get("cursor", [None])[0],
+                        sort_key="persona_experiments",
+                    )
+                    return 200, {"items": items, "next_cursor": next_cursor}
+                return 201, self.create_persona_experiment(parts[2], body)
 
             if (
                 method == "POST"

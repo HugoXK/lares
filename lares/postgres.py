@@ -1299,6 +1299,13 @@ class PostgresRepository(SqliteRepository):
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
     )
 
+    def lock_persona_experiment(self, character_id: str, name: str) -> None:
+        """Serialise one definition's create-or-reuse across connections."""
+        self._fetchone(
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"persona-experiment:{character_id}:{name}",),
+        )
+
     def _lock_persona_character(self, character_id: str) -> None:
         # #28: a reviewed apply reads the current base, then inserts; two
         # connections can otherwise both pass the base check and create

@@ -699,6 +699,124 @@
         }
       }
     },
+    "/v1/characters/{characterId}/experiments": {
+      "get": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "List persona experiments",
+        "description": "Admin-only. One character's immutable experiment definitions in creation order.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          },
+          "403": {
+            "description": "Admin role required"
+          },
+          "404": {
+            "description": "Character not found"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Define a persona experiment",
+        "description": "Admin-only. Idempotent for an identical definition; changing arms or salt under the same name answers 409. Every arm names a persona version owned by the character.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "arms"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "salt": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "arms": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "name",
+                        "persona_version_id"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "persona_version_id": {
+                          "type": "string"
+                        },
+                        "weight": {
+                          "type": "number",
+                          "default": 1.0,
+                          "minimum": 0,
+                          "exclusiveMinimum": true,
+                          "maximum": 1000000
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored experiment definition"
+          },
+          "400": {
+            "description": "Invalid definition"
+          },
+          "403": {
+            "description": "Admin role required"
+          },
+          "404": {
+            "description": "Character or persona version not found"
+          },
+          "409": {
+            "description": "Name already bound to a different definition"
+          }
+        }
+      }
+    },
     "/v1/characters/{characterId}/memories": {
       "get": {
         "tags": [
