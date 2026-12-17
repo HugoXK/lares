@@ -1726,6 +1726,7 @@ provenance, not deduplication.
 ```bash
 # One line per record: time, action, tenant, outcome, subject, inputs, trace.
 lares audit decisions
+lares audit decisions --action voice_exemplar_promoted --json
 lares audit decisions --action retrieval --since 2026-12-01
 lares audit decisions --tenant default --limit 50 --json
 # Every decision of one turn: binds through the turn's trace id, not the key.

@@ -2483,6 +2483,142 @@ def _drift(args: argparse.Namespace) -> int:
     return 0
 
 
+def _voice_promote(args: argparse.Namespace) -> int:
+    """Promote one approved assistant turn into a character's exemplar bank (#27).
+
+    Promotion is an operator act, so it is explicit on every axis that would
+    otherwise be guessed: the turn must belong to the named character, its
+    stored reply must still match the hash the record carries and must not
+    carry a canary marker, at least one scene tag must be given, and
+    ``--consent`` is required because the row becomes selectable in a prompt.
+    Nothing here re-selects or rewrites a turn; it copies the stored reply,
+    dates the row by the turn, and records one audited decision.
+    """
+
+    import hashlib
+
+    from .config import Config
+    from .decision import DecisionRecord, record_decision
+    from .factory import build_repository
+    from .observability import new_request_id
+    from .promptguard import redact_canaries
+    from .repository import ExemplarIdConflict, compute_style_vector
+    from .validation import MAX_TEXT
+
+    def fail(message: str, code: str) -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    scenes = [str(tag).strip() for tag in (args.scene or []) if str(tag).strip()]
+    if not scenes:
+        return fail("at least one --scene tag is required", "scene_required")
+    if not args.consent:
+        return fail(
+            "--consent is required: promotion asserts this turn may be reused",
+            "consent_required",
+        )
+
+    resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        character = repository.get_character(args.character, tenant_id=resolved)
+        if character is None:
+            return fail("character not found", "character_not_found")
+        record = repository.get_turn_record(
+            args.conversation, args.turn, tenant_id=resolved
+        )
+        if record is None:
+            return fail("turn record not found", "turn_not_found")
+        if record.get("character_id") != args.character:
+            return fail("turn belongs to another character", "character_mismatch")
+        # ``redacted`` only says the stored prompt had its per-turn canary
+        # marker replaced, which every normal turn does; the reply itself is
+        # what gets promoted, so the checks below look at the reply.
+        raw = str(record.get("output_text") or "")
+        if hashlib.sha256(raw.encode("utf-8")).hexdigest() != str(
+            record.get("output_hash") or ""
+        ):
+            return fail("turn output does not match its recorded hash", "output_tampered")
+        if redact_canaries(raw) != raw:
+            return fail("turn output carries a canary marker", "canary_leak")
+        text = raw.strip()
+        if not text:
+            return fail("turn has no assistant reply to promote", "empty_reply")
+        if len(text) > MAX_TEXT:
+            return fail("turn output exceeds the exemplar text cap", "text_too_long")
+        exemplar_id = args.exemplar_id or "ex_{}_{}".format(args.conversation, args.turn)
+        try:
+            saved = repository.save_exemplar(
+                {
+                    "id": exemplar_id,
+                    "character_id": args.character,
+                    "scene_tags": scenes,
+                    "text": text,
+                    "source": "approved",
+                    "consent": True,
+                    "style_json": compute_style_vector(text),
+                    "created_at": record.get("created_at"),
+                }
+            )
+        except ExemplarIdConflict:
+            # Ids are unique across the bank. The repository refuses an id
+            # owned by another character atomically, so a concurrent promoter
+            # cannot overwrite the other character's voice.
+            return fail("exemplar id belongs to another character", "exemplar_id_conflict")
+        decision = DecisionRecord.build(
+            tenant_id=str(character.get("tenant_id") or resolved or "default"),
+            actor=args.actor,
+            action="voice_exemplar_promoted",
+            subject=args.character,
+            inputs={
+                "character_id": args.character,
+                "conversation_id": args.conversation,
+                "turn": args.turn,
+                "exemplar_id": exemplar_id,
+                "scene_tags": scenes,
+            },
+            policy_version=config.policy_version,
+            model_version=config.model_name,
+            scores={
+                "tokens": float(len(text.split())),
+                "characters": float(len(text)),
+            },
+            outcome="promoted",
+            trace_id=new_request_id(),
+        )
+        decision_id = (
+            record_decision(repository, decision, session_id=args.conversation)
+            or decision.decision_id
+        )
+    finally:
+        repository.close()
+
+    if args.json:
+        print(
+            json.dumps(
+                {"exemplar": saved, "decision_id": decision_id},
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    print(
+        "promoted {} tags={} tokens={} decision={}".format(
+            _escape_terminal_text(saved["id"]),
+            ",".join(_escape_terminal_text(tag) for tag in saved["scene_tags"]),
+            len(str(saved["text"]).split()),
+            _escape_terminal_text(decision_id),
+        )
+    )
+    return 0
+
+
 def _voice(args: argparse.Namespace) -> int:
     """Inspect a character's style profile and selected exemplars (#27)."""
 
@@ -5358,6 +5494,28 @@ def build_parser() -> argparse.ArgumentParser:
     voice_exemplars.add_argument("--token-budget", type=int, default=256)
     voice_exemplars.add_argument("--tenant", default=None)
     voice_exemplars.add_argument("--json", action="store_true")
+    voice_promote = voice_sub.add_parser(
+        "promote",
+        help="promote one approved assistant turn into the exemplar bank",
+    )
+    voice_promote.add_argument("--character", required=True)
+    voice_promote.add_argument("--conversation", required=True)
+    voice_promote.add_argument("--turn", type=int, required=True)
+    voice_promote.add_argument(
+        "--scene", action="append", default=None,
+        help="scene tag this reply answers (repeatable)",
+    )
+    voice_promote.add_argument(
+        "--id", dest="exemplar_id", default=None,
+        help="exemplar id (default: ex_<conversation>_<turn>)",
+    )
+    voice_promote.add_argument(
+        "--consent", action="store_true",
+        help="attest that this turn is approved and consented for reuse",
+    )
+    voice_promote.add_argument("--actor", default="operator")
+    voice_promote.add_argument("--tenant", default=None)
+    voice_promote.add_argument("--json", action="store_true")
 
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
@@ -6108,6 +6266,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "voice":
         if args.action in ("profile", "exemplars"):
             return _voice(args)
+        if args.action == "promote":
+            return _voice_promote(args)
         _subparser(parser, "voice").print_help()
         return 2
 

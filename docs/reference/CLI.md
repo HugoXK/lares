@@ -679,6 +679,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares voice promote
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--conversation`
+- `--turn`
+- `--scene`: scene tag this reply answers (repeatable)
+- `--id`: exemplar id (default: ex_<conversation>_<turn>)
+- `--consent`: attest that this turn is approved and consented for reuse
+- `--actor`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit
