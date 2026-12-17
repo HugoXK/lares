@@ -180,6 +180,12 @@ reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
+**Style drift threshold.** Each character's persisted tracker under
+`persona_drift` carries its alarm `threshold` (default `2.0`; `PATCH
+/v1/characters/{id}` accepts `drift_threshold` from `0.1` to `20`). Changing
+it keeps the baseline, EWMA, samples and alarm latch intact, and `GET
+/v1/characters/{id}` returns the report as `drift`.
+
 ## 7. Failure modes
 
 - **Canon bloat**: too many fixed facts crowd the prompt. Keep canon small and
@@ -200,7 +206,7 @@ id into weighted spans without clocks or process state, so a conversation
 keeps its arm across restarts. `assignment_record` returns the exposure fields
 (`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
-`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation).
+`ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation). `record_persona_exposure` re-checks the stored definition, confirms the conversation belongs to the character and tenant, and returns the existing row on replay; `get_persona_exposure` and `list_persona_exposures` read the ledger.
 
 Operators can inspect the stored state, its decayed view, and the decoded
 recent event log with `GET /v1/relationships/{characterId}` or

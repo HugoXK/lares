@@ -210,10 +210,12 @@ from .persona import (
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    load_drift,
     relationship_trace_attributes,
     render_relationship_state,
     repair_spec,
     score_reply,
+    set_drift_threshold,
     validate_reply,
 )
 from .pii import detect as detect_pii
@@ -3731,7 +3733,7 @@ class App:
         character = self._require_character(character_id)
         payload = payload if isinstance(payload, dict) else {}
         fields = ("name", "description", "personality", "system_prompt",
-                  "greeting", "canon")
+                  "greeting", "canon", "drift_threshold")
         unknown = sorted(set(payload) - set(fields))
         if unknown:
             raise ApiError(400, "bad_request",
@@ -3769,6 +3771,12 @@ class App:
                 data["canon"] = requested
                 data.pop("canon_rules", None)
                 changed.append("canon")
+        if "drift_threshold" in payload:
+            try:
+                set_drift_threshold(card, payload.get("drift_threshold"))
+            except ValueError as error:
+                raise ApiError(400, "bad_request", str(error)) from error
+            changed.append("drift_threshold")
         spec = PersonaSpec.from_card(card)
         if not changed:
             return self.get_character(character_id)
@@ -3835,6 +3843,7 @@ class App:
             "rendered": spec.render_system_prompt(),
             "issues": spec.validate(),
         }
+        detail["drift"] = load_drift(character["card"]).report()
         return detail
 
     def _require_character(self, character_id: str) -> Dict[str, Any]:
@@ -9976,27 +9985,12 @@ class App:
         ]
         prior_rows = []
         if user_id:
-            # One character's rows are the same rows through every conversation
-            # with that character, so ask once per character: counting them per
-            # conversation made the cap scale with the user's conversation count.
-            character_ids = []
-            seen_characters = set()
-            for conversation in self.repo.list_conversations():
-                if conversation.get("user_id") != user_id:
-                    continue
-                character_id = str(conversation.get("character_id"))
-                if character_id in seen_characters:
-                    continue
-                seen_characters.add(character_id)
-                character_ids.append(character_id)
-            for character_id in character_ids:
-                prior_rows.extend(self.repo.list_proactive(character_id, 1000))
-            deduped = {}
-            for row in prior_rows:
-                if row.get("user_id") != user_id:
-                    continue
-                deduped.setdefault(str(row.get("id") or id(row)), row)
-            prior_rows = list(deduped.values())
+            # Ask the user-scoped table directly. Walking conversations made a
+            # deleted conversation silently reset the cap even while its stored
+            # send still counted.
+            prior_rows = self.repo.list_proactive_for_user(
+                user_id, since=day_start, until=day_end, limit=1000
+            )
         ledger.extend(
             restraint_entries(prior_rows, since=day_start, until=day_end)
         )

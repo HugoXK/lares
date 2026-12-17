@@ -14,6 +14,7 @@ from unittest import mock
 from lares import migrations, repository
 from lares.audit import GENESIS, verify_chain
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
+from lares.experiments import assign_arm, parse_experiment
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
 from lares.postgres import POSTGRES_SCHEMA, PostgresRepository
@@ -24,6 +25,7 @@ from lares.repository import (
     InMemoryRepository,
     PersonaExperimentConflict,
     PersonaExperimentNotFound,
+    PersonaExposureConflict,
     PersonaVersionNotFound,
     RelationshipAuditError,
     SqliteRepository,
@@ -2896,6 +2898,55 @@ class PersonaVersionContract:
             [r["name"] for r in self.repo.list_persona_experiments("chr_exp")],
             ["onboarding"])
 
+
+    def test_persona_exposure_is_deterministic_idempotent_and_scoped(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        experiment = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload={
+                "name": "onboarding", "arms": [
+                    {"name": "treatment",
+                     "persona_version_id": treatment["id"]},
+                    {"name": "control",
+                     "persona_version_id": control["id"]}]})
+        conversation = self.repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_exp", "user_id": "u1"})
+        kwargs = dict(character_id="chr_exp", name="onboarding",
+                      conversation_id=conversation["id"], tenant_id="t1")
+        exposure = self.repo.record_persona_exposure(**kwargs)
+        chosen = assign_arm(parse_experiment(experiment["definition"]),
+                            conversation["id"])
+        self.assertEqual(
+            (exposure["algorithm"], exposure["experiment_hash"],
+             exposure["arm"], exposure["persona_version_id"]),
+            ("sha256-weighted-v1", experiment["definition_hash"],
+             chosen.name, chosen.persona_version_id))
+        self.assertEqual(self.repo.record_persona_exposure(**kwargs), exposure)
+        self.assertEqual(self.repo.get_persona_exposure(
+            experiment["id"], conversation["id"]), exposure)
+        self.assertEqual(
+            self.repo.list_persona_exposures(experiment["id"]), [exposure])
+        self.assertIsNone(self.repo.get_persona_exposure(
+            experiment["id"], "conv_missing"))
+        with self.assertRaises(BadRequest):
+            self.repo.record_persona_exposure(**{**kwargs, "tenant_id": "t2"})
+        other = self.repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_other", "user_id": "u1"})
+        with self.assertRaises(BadRequest):
+            self.repo.record_persona_exposure(
+                **{**kwargs, "conversation_id": other["id"]})
+        with self.assertRaises(PersonaExperimentNotFound):
+            self.repo.record_persona_exposure(
+                **{**kwargs, "name": "missing"})
+        self.repo.hard_delete_user_data("u1")
+        self.assertIsNone(self.repo.get_persona_exposure(
+            experiment["id"], conversation["id"]))
+        self.assertEqual(self.repo.list_persona_exposures(experiment["id"]), [])
+        self.assertEqual(self.repo.list_persona_experiments("chr_exp"), [experiment])
+
+
     # --------------------------------------------------------- voice exemplars
     def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
                   consent=True, style=None):
@@ -3797,6 +3848,30 @@ class WorldFactContract:
         self.assertEqual(order, ["undated", "middle", "late"])
 
 
+class PersonaExposureIntegrityTests(unittest.TestCase):
+    def test_tampered_exposure_row_is_refused(self):
+        repo = InMemoryRepository()
+        control = repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        repo.save_persona_experiment(
+            character_id="chr_exp", payload={
+                "name": "onboarding", "arms": [
+                    {"name": "control",
+                     "persona_version_id": control["id"]},
+                    {"name": "treatment",
+                     "persona_version_id": treatment["id"]}]})
+        conversation = repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_exp", "user_id": "u1"})
+        kwargs = dict(character_id="chr_exp", name="onboarding",
+                      conversation_id=conversation["id"], tenant_id="t1")
+        exposure = repo.record_persona_exposure(**kwargs)
+        repo.persona_exposures[exposure["id"]]["arm"] = "tampered"
+        with self.assertRaises(PersonaExposureConflict):
+            repo.record_persona_exposure(**kwargs)
+
+
 class InMemoryRepositoryTests(
     RepositoryContract, DeliveryContract, ShareContract, SceneContract,
     PersonaVersionContract, WorldFactContract, unittest.TestCase,
@@ -3855,6 +3930,40 @@ class SqliteRepositoryTests(
 ):
     def make_repo(self):
         return SqliteRepository(":memory:")
+
+    def test_concurrent_exposure_recording_keeps_one_row(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        experiment = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload={
+                "name": "onboarding", "arms": [
+                    {"name": "control",
+                     "persona_version_id": control["id"]},
+                    {"name": "treatment",
+                     "persona_version_id": treatment["id"]}]})
+        conversation = self.repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_exp", "user_id": "u1"})
+        results, errors = [], []
+
+        def worker():
+            try:
+                results.append(self.repo.record_persona_exposure(
+                    character_id="chr_exp", name="onboarding",
+                    conversation_id=conversation["id"], tenant_id="t1"))
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len({row["id"] for row in results}), 1)
+        self.assertEqual(
+            len(self.repo.list_persona_exposures(experiment["id"])), 1)
 
     def faulty_connection(self, real, fail_on):
         class Faulty:
