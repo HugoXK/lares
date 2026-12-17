@@ -1656,6 +1656,13 @@ RELATIONSHIP_EVENT_TYPES = frozenset(
     {"promise_kept", "promise_broken", "vulnerability", "conflict", "repair",
      "boundary_violation", "milestone"}
 )
+#: Recorded by an explicit, confirmed reset; never accepted by ``apply_event``.
+RELATIONSHIP_RESET_EVENT = "reset"
+
+
+class RelationshipAuditError(RuntimeError):
+    """The reset audit callback failed, so the reset transaction was rolled back."""
+
 
 
 def _relationship_bound(value: Any) -> float:
@@ -1699,6 +1706,98 @@ class _RelationshipStore:
 
     def _lock_relationship(self, character_id: str, user_id: str) -> None:
         """Serialise concurrent applies; ``BEGIN IMMEDIATE`` covers SQLite."""
+
+    def _lock_existing_relationship(
+        self, character_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Lock only an existing row; Postgres overrides to avoid upserting."""
+
+        self._lock_relationship(character_id, user_id)
+        return self.get_relationship(character_id, user_id)
+
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+        audit: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Reset one relationship to neutral and append an auditable event.
+
+        Requires ``confirmed is True`` plus a non-empty actor and reason, and
+        returns ``None`` without writing when no relationship exists. The
+        state write, the reset event and any ``audit`` decision share one
+        locked transaction; ``audit`` receives the reset result and must
+        return a decision id or ``None``, which raises
+        :class:`RelationshipAuditError` and rolls the reset back. Existing
+        events remain append-only, and their delta is the negative of the
+        stored state so replaying the log lands back at neutral.
+        """
+
+        if confirmed is not True:
+            raise ValueError("relationship reset requires explicit confirmation")
+        clean_actor = str(actor or "").strip()
+        clean_reason = str(reason or "").strip()
+        if not clean_actor:
+            raise ValueError("relationship reset requires an actor")
+        if not clean_reason:
+            raise ValueError("relationship reset requires a reason")
+        stamp = time.time() if now is None else float(now)
+        if not math.isfinite(stamp):
+            raise ValueError("relationship reset time must be finite")
+        event_id = "rev_" + uuid.uuid4().hex[:16]
+        with self.transaction():
+            current = self._lock_existing_relationship(character_id, user_id)
+            if current is None:
+                return None
+            previous = copy.deepcopy(current)
+            delta = {
+                dimension: -float(current.get(dimension) or 0.0)
+                for dimension in RELATIONSHIP_DIMENSIONS
+            }
+            reset = _relationship_record(
+                {
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "updated_at": stamp,
+                }
+            )
+            self.save_relationship(reset)
+            self._insert_relationship_event(
+                {
+                    "id": event_id,
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "type": RELATIONSHIP_RESET_EVENT,
+                    "delta_json": json.dumps(
+                        delta, sort_keys=True, separators=(",", ":")
+                    ),
+                    "source_turn": 0,
+                    "conversation_id": None,
+                    "created_at": stamp,
+                }
+            )
+            result = {
+                "state": copy.deepcopy(reset),
+                "previous": previous,
+                "delta": delta,
+                "event_id": event_id,
+                "actor": clean_actor,
+                "reason": clean_reason,
+                "reset_at": stamp,
+            }
+            if audit is not None:
+                decision_id = audit(result)
+                if not isinstance(decision_id, str) or not decision_id.strip():
+                    raise RelationshipAuditError(
+                        "relationship reset could not be audited"
+                    )
+                result["decision_id"] = decision_id
+        return result
 
     def apply_event(
         self,
@@ -3022,6 +3121,16 @@ class Repository(Protocol):
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...
+    def reset_relationship(
+        self,
+        character_id: str,
+        user_id: str,
+        *,
+        confirmed: bool = False,
+        actor: str = "system",
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]: ...
     def decayed_relationship(
         self, character_id: str, user_id: str, now: float,
         half_life: float = RELATIONSHIP_HALF_LIFE,
@@ -4400,6 +4509,7 @@ class InMemoryRepository(
         return any(
             row["character_id"] == character_id
             and row["user_id"] == user_id
+            and row.get("type") != RELATIONSHIP_RESET_EVENT
             and row["source_turn"] == source_turn
             and row.get("conversation_id") == conversation_id
             for row in self.relationship_events.values()
@@ -6942,13 +7052,16 @@ class InMemoryRepository(
     def transaction(self) -> Iterator["InMemoryRepository"]:
         """Roll back the event and outbox journal.
 
-        ``events``, ``outbox`` rows and ``outbox_consumers`` offsets written
-        through this adapter are snapshotted (deep copy) and restored when the
-        block raises. The event list joined the journal with P01b-2b: a traced
-        turn writes its audit row and outbox pointer in one transaction, and an
-        adapter cannot claim that pair is atomic while only half of it rolls
-        back. Relationship rows and transition events share the journal too;
-        other InMemoryRepository writes remain outside it.
+        ``events``, ``outbox`` rows, ``outbox_consumers`` offsets and
+        relationship state/events written through this adapter are snapshotted
+        (deep copy) and restored when the block raises. The event list joined
+        the journal with P01b-2b: a traced turn writes its audit row and outbox
+        pointer in one transaction, and an adapter cannot claim that pair is
+        atomic while only half of it rolls back. Relationships joined for #29:
+        a reset writes state, reset event and audit decision in one transaction,
+        so a failed audit must not leave the first two behind. Other
+        InMemoryRepository writes (characters, conversations, memories, ...)
+        are still outside this journal.
         """
 
         with self._outbox_lock:
@@ -6962,8 +7075,8 @@ class InMemoryRepository(
             except BaseException:
                 self.events = events
                 self.outbox, self.outbox_consumers = outbox, offsets
-                self.relationships, self.relationship_events = (
-                    relationships, relationship_events)
+                self.relationships = relationships
+                self.relationship_events = relationship_events
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -8750,13 +8863,16 @@ class SqliteRepository(
     ) -> bool:
         sql = (
             "SELECT 1 FROM relationship_events WHERE character_id = ? "
-            "AND user_id = ? AND source_turn = ?"
+            "AND user_id = ? AND source_turn = ? AND type != ?"
         )
-        params: List[Any] = [character_id, user_id, source_turn]
+        params: List[Any] = [
+            character_id, user_id, source_turn, RELATIONSHIP_RESET_EVENT,
+        ]
         # #777: ``source_turn`` is the ordinal *inside a conversation*, so two
         # conversations of the same pair both reach turn 3. The replay key is
         # (character, user, conversation, turn); a NULL conversation id is its
-        # own bucket rather than "any conversation".
+        # own bucket rather than "any conversation". Reset events carry the
+        # sentinel turn 0 and are not replayable turn events (#29).
         if conversation_id is None:
             sql += " AND conversation_id IS NULL"
         else:

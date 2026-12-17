@@ -189,6 +189,17 @@ recent event log with `GET /v1/relationships/{characterId}` or
 
 `App.apply_relationship_event(...)` maps events to bounded deltas via `lares/relationship_policy.py`: harm lowers trust and raises tension, repair restores trust once inside 24 hours, benefits halve per type per day and harm is never discounted; duplicate turns and rapid repeats are skipped and audited.
 
+## Relationship reset
+
+User correction requires explicit confirmation: `App.reset_relationship(...)`
+demands `confirm="RESET"`, a reason, and actor, scoped to the caller's tenant.
+All adapters lock the row, clear the dimensions and legacy affinity fields in
+one transaction, and append a `reset` event negating the prior state so replay
+returns to neutral. The reset state, reset event and `relationship_reset`
+decision (visible via `lares audit decisions`) share that locked transaction:
+if the audit append fails the whole reset is rolled back and the request fails
+`503 audit_unavailable`.
+
 ## 8. Pinned persona versions
 
 New conversations pin the current `persona_versions` row; chat, streaming and
