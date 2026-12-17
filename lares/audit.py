@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -45,6 +46,21 @@ HASHED_FIELDS = (
     "created_at",
 )
 
+#: Caps that keep a row a record of identifiers instead of a second copy of user
+#: text. The table is immutable and exempt from subject erase
+#: (``lares/dsar.py``), so the exemption is only honest while the stored payload
+#: is ids and hashes: a free-text value could never be erased, and rewriting it
+#: would break every later hash.
+MAX_AUDIT_FIELD_CHARS = 200
+MAX_AUDIT_PAYLOAD_BYTES = 4096
+MAX_AUDIT_PAYLOAD_STRING = 256
+#: A stored string is a token, not a sentence: identifier-shaped means one run
+#: of id characters starting with a letter or digit. Digests, UUIDs, ISO
+#: timestamps and ``conv_<hex>`` ids all fit; prose (whitespace, commas, quotes,
+#: sentence punctuation) does not, which is what keeps a card number someone
+#: typed into a note out of a table that can never be erased.
+_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+@/=-]{0,199}\Z")
+
 REASON_HASH = "hash_mismatch"
 REASON_GAP = "gap"
 REASON_ORPHAN = "orphan"
@@ -54,6 +70,54 @@ def payload_json(payload: Mapping[str, Any]) -> str:
     """The stored form of a payload: canonical, so equal payloads hash equal."""
 
     return canonical_json(payload)
+
+
+def payload_problem(payload: Mapping[str, Any]) -> Optional[str]:
+    """Why ``payload`` cannot become a ledger row, or ``None`` when it can.
+
+    ``allow_nan=False`` rejects ``NaN``/``Infinity`` (bare tokens no non-Python
+    reader parses) and a non-serialisable value (an arbitrary object) instead of
+    storing ``NaN`` or a ``repr``. The walk that follows is the payload's
+    contract, not a style rule: the audit table is exempt from subject erase, so
+    a stored string is permanent, and only identifier- and hash-shaped values
+    belong there (#47 review F3).
+    """
+
+    if not all(isinstance(key, str) for key in payload):
+        return "payload keys must be strings"
+    try:
+        text = json.dumps(
+            dict(payload),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as error:
+        return "payload must be JSON with finite numbers (%s)" % error
+    size = len(text.encode("utf-8"))
+    if size > MAX_AUDIT_PAYLOAD_BYTES:
+        return "payload is %d bytes, cap is %d" % (size, MAX_AUDIT_PAYLOAD_BYTES)
+    pending: List[Any] = [payload]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            if len(value) > MAX_AUDIT_PAYLOAD_STRING:
+                return (
+                    "payload string of %d chars exceeds %d; a ledger row stores "
+                    "ids and hashes, not text"
+                    % (len(value), MAX_AUDIT_PAYLOAD_STRING)
+                )
+            if value and not _IDENTIFIER_SHAPE.match(value):
+                return (
+                    "payload string %r is prose, not an identifier or hash; a "
+                    "ledger row stores ids and hashes, not text" % value[:40]
+                )
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return None
 
 
 def hashed_document(entry: Mapping[str, Any]) -> Dict[str, Any]:
@@ -108,22 +172,21 @@ def _divergence(seq: Any, reason: str, tenant_id: Any, detail: str) -> Dict[str,
 
 
 def _seq_or_none(row: Mapping[str, Any]) -> Optional[int]:
-    """The row's ``seq``, or ``None`` when it is not a usable integer.
+    """The row's ``seq`` when it is an integer, else ``None``.
 
     A damaged export reaches verification as data, so an absent, null, or
     non-integer ``seq`` is reported as a ``gap`` here rather than raised as
-    ``KeyError``/``TypeError``/``ValueError``. ``True``/``False`` are rejected
-    too: a JSON boolean is not a sequence number, and ``int(True)`` would
-    silently turn it into ``1``.
+    ``KeyError``/``TypeError``/``ValueError``/``OverflowError``. Only an actual
+    ``int`` is accepted: ``True``/``False`` are bools, a float is not a
+    sequence number (``2.7`` must not become ``2``), and ``1e400`` decodes to
+    ``inf``, which an ``int()`` conversion would raise on. A damaged export is
+    data, never an exception, and the offending value is not echoed back.
     """
 
     value = row.get("seq")
-    if value is None or isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    return value
 
 
 def verify_chain(
@@ -131,6 +194,7 @@ def verify_chain(
     *,
     anchors: Optional[Mapping[str, str]] = None,
     allow_truncated_head: bool = False,
+    allow_gaps: bool = False,
 ) -> Dict[str, Any]:
     """Verify a ledger range and name the first divergence.
 
@@ -139,6 +203,13 @@ def verify_chain(
     full history. ``allow_truncated_head`` is the looser form for the first row
     of a tenant in the range: trust its ``prev_hash`` as the anchor instead.
     Without either, a tenant's first row must point at :data:`GENESIS`.
+
+    ``seq`` is global, so a tenant-filtered export (``iter_audit(tenant_id=...)``)
+    always has holes where the other tenants' rows sit. ``allow_gaps=True``
+    permits those forward holes while still rejecting a ``seq`` that goes
+    backwards or repeats, and the tenant's own ``prev_hash`` links are checked
+    exactly as they are in a global range. A global export must leave it off:
+    there a hole is a deleted row.
 
     Divergences are checked in this order at each row: a missing, null, or
     non-integer ``seq`` is a ``gap``; a ``prev_hash`` that does not name the previous row is
@@ -183,7 +254,11 @@ def verify_chain(
 
         # A global sequence means a deleted row is a hole in every export that
         # spans it; check it before the per-tenant link so the reason is `gap`.
-        if previous_seq is not None and seq != previous_seq + 1:
+        # A tenant-filtered export has holes by construction, so `allow_gaps`
+        # admits a forward hole but never a repeated or backwards `seq`.
+        if previous_seq is not None and seq != previous_seq + 1 and (
+            not allow_gaps or seq <= previous_seq
+        ):
             result["ok"] = False
             result["first_divergence"] = _divergence(
                 seq, REASON_GAP, tenant_id,
@@ -249,10 +324,17 @@ def manifest(
 
 
 def bundle_json(rows: Sequence[Mapping[str, Any]]) -> str:
-    """JSONL, one row per line: the export body, stable and streamable."""
+    """JSONL, one row per line, ordered by ``seq`` like the manifest.
 
+    The body is written in the same order ``manifest`` sorts for its anchors:
+    otherwise the first line of a valid export is not ``first_seq`` and the last
+    line is not ``last_hash``, and a verifier that streams the file instead of
+    loading it would reject a bundle this tool certified (#47 review).
+    """
+
+    ordered = sorted(rows, key=lambda row: int(row.get("seq", 0)))
     return "".join(
-        json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
+        json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in ordered
     )
 
 
@@ -289,7 +371,8 @@ def verify_export(
     A bundle that starts at ``first_seq > 1`` is anchored by that header; one
     that starts at 1 must still begin at :data:`GENESIS`. The count and the
     tail hash are checked as well, so a truncated or extended file is not
-    mistaken for a complete chain.
+    mistaken for a complete chain. An empty bundle has no tail row: it verifies
+    only against an empty manifest anchored at :data:`GENESIS` (#47 review).
     """
 
     first_seq = header.get("first_seq")
@@ -302,12 +385,19 @@ def verify_export(
         problems.append(
             "manifest count %s, bundle %s" % (header.get("count"), report["count"])
         )
-    if header.get("last_hash") != report["last_hash"]:
+    expected_last_hash = GENESIS if report["count"] == 0 else report["last_hash"]
+    if header.get("last_hash") != expected_last_hash:
         problems.append(
             "manifest last_hash %s, bundle %s"
-            % (header.get("last_hash"), report["last_hash"])
+            % (header.get("last_hash"), expected_last_hash)
         )
-    if report["count"] and report["first_seq"] != first_seq:
+    if report["count"] == 0:
+        if first_seq is not None or header.get("last_seq") is not None:
+            problems.append(
+                "manifest first_seq %s, last_seq %s, bundle is empty"
+                % (first_seq, header.get("last_seq"))
+            )
+    elif report["first_seq"] != first_seq:
         problems.append(
             "manifest first_seq %s, bundle %s" % (first_seq, report["first_seq"])
         )
@@ -324,12 +414,13 @@ class BundleVerificationError(ValueError):
 def write_bundle(
     rows: Sequence[Mapping[str, Any]], out: str
 ) -> tuple[Dict[str, Any], str]:
-    """Write ``out`` plus ``out.manifest.json`` and verify the written copy.
+    """Write ``out`` plus ``out.manifest.json`` and verify before publishing.
 
-    The files are created with ``0600`` in the destination directory and moved
-    into place with ``os.replace``. The bundle is then read back from disk and
-    checked against the header: an export that cannot prove itself is removed,
-    never reported as done. Any failure removes every file this call wrote.
+    The bytes are created with ``0600`` in the destination directory, read back
+    from that temporary file and checked against the header, and only then moved
+    into place with ``os.replace``. An export that cannot prove itself removes
+    its own temporaries and leaves whatever was already at ``out`` untouched:
+    a failed export must never destroy the last bundle known good (#47 review).
     """
 
     out = os.path.abspath(out)
@@ -345,21 +436,15 @@ def write_bundle(
             json.dumps(header, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
         ),
     )
-    written: List[str] = []
+    temporaries: List[str] = []
     try:
-        for path, text in payloads:
+        for _path, text in payloads:
             descriptor, temporary = tempfile.mkstemp(prefix=".audit-", dir=parent)
-            try:
-                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                    handle.write(text)
-                os.chmod(temporary, 0o600)
-                os.replace(temporary, path)
-            except BaseException:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
-                raise
-            written.append(path)
-        with open(out, encoding="utf-8") as handle:
+            temporaries.append(temporary)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(temporary, 0o600)
+        with open(temporaries[0], encoding="utf-8") as handle:
             reloaded = load_bundle(handle.read())
         checked = verify_export(reloaded, header)
         if not checked["ok"]:
@@ -369,9 +454,11 @@ def write_bundle(
             raise BundleVerificationError(
                 "the exported bundle does not verify: %s" % detail
             )
-    except BaseException:
-        for path in written:
-            if os.path.exists(path):
-                os.unlink(path)
-        raise
+        for temporary, (path, _text) in zip(temporaries, payloads):
+            os.replace(temporary, path)
+        temporaries.clear()
+    finally:
+        for temporary in temporaries:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
     return header, manifest_path

@@ -200,16 +200,16 @@ class KappaTests(unittest.TestCase):
 class AbstainTests(unittest.TestCase):
     def test_threshold_controls_which_rows_are_scored(self):
         legacy = _legacy_fixture(self)
-        default = calibration.calibrate_file(legacy)
+        default = calibration.calibrate_file(legacy, allow_thin=True)
         safety = [row for row in default["dimensions"] if row["dimension"] == "safety"][0]
         self.assertEqual((default["threshold"], safety["answered"], safety["abstained"]), (0.5, 2, 1))
         self.assertAlmostEqual(safety["kappa"], 1.0)
-        lowered = calibration.calibrate_file(legacy, threshold=0.1)
+        lowered = calibration.calibrate_file(legacy, threshold=0.1, allow_thin=True)
         safety = [row for row in lowered["dimensions"] if row["dimension"] == "safety"][0]
         self.assertEqual((safety["answered"], safety["abstained"]), (3, 0))
         self.assertAlmostEqual(safety["kappa"], 0.4, places=12)  # 2/3 vs 4/9 chance
         with self.assertRaises(calibration.CalibrationError):
-            calibration.calibrate_file(legacy, threshold=1.5)
+            calibration.calibrate_file(legacy, threshold=1.5, allow_thin=True)
 
         report = calibration.calibrate([calibration.parse_case({"id": "a", "dimension": "d", "human_label": "x"})])
         row = report["dimensions"][0]
@@ -347,7 +347,8 @@ class LanguageFloorVisibilityTests(unittest.TestCase):
         path = _write_cases(_mixed_language_cases())
         try:
             code, out, err = _run(
-                ["bench", "calibrate", "--fixtures", path, "--min-kappa", "0.6"])
+                ["bench", "calibrate", "--fixtures", path, "--min-kappa", "0.6",
+                 "--allow-thin"])
         finally:
             os.unlink(path)
         self.assertEqual(code, 0, err)
@@ -359,7 +360,8 @@ class LanguageFloorVisibilityTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def test_calibrate_json_reports_per_dimension_kappa(self):
         legacy = _legacy_fixture(self)
-        code, out, err = _run(["bench", "calibrate", "--fixtures", legacy, "--json"])
+        code, out, err = _run(
+            ["bench", "calibrate", "--fixtures", legacy, "--json", "--allow-thin"])
         _assert_cli_succeeded(self, code, err)
         report = json.loads(out)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
@@ -378,7 +380,8 @@ class CliTests(unittest.TestCase):
         path = _write_cases(_disagreeing_cases())
         try:
             code, out, err = _run(
-                ["bench", "calibrate", "--fixtures", path, "--min-kappa", "0.6"])
+                ["bench", "calibrate", "--fixtures", path, "--min-kappa", "0.6",
+                 "--allow-thin"])
         finally:
             os.unlink(path)
         self.assertEqual(code, 1, err)
@@ -388,7 +391,8 @@ class CliTests(unittest.TestCase):
     def test_insufficient_n_passes_and_says_why(self):
         legacy = _legacy_fixture(self)
         code, out, err = _run(
-            ["bench", "calibrate", "--fixtures", legacy, "--min-kappa", "0.6"])
+            ["bench", "calibrate", "--fixtures", legacy, "--min-kappa", "0.6",
+             "--allow-thin"])
         self.assertEqual(code, 0, err)
         self.assertIn("memory_recall insufficient-n (answered=4", out)
         self.assertNotIn("< 0.600", out)
@@ -399,7 +403,7 @@ class CliTests(unittest.TestCase):
         try:
             code, out, err = _run(
                 ["bench", "calibrate", "--fixtures", path,
-                 "--min-kappa", "0.6", "--json"])
+                 "--min-kappa", "0.6", "--json", "--allow-thin"])
         finally:
             os.unlink(path)
         self.assertEqual(code, 1, err)
@@ -411,7 +415,8 @@ class CliTests(unittest.TestCase):
         self.assertFalse(by_name["memory_recall"]["insufficient_n"])
 
         code, out, err = _run(
-            ["bench", "calibrate", "--fixtures", legacy, "--min-kappa", "0.6", "--json"])
+            ["bench", "calibrate", "--fixtures", legacy, "--min-kappa", "0.6",
+             "--json", "--allow-thin"])
         self.assertEqual(code, 0, err)
         report = json.loads(out)
         rows = {row["dimension"]: row for row in report["dimensions"]}
@@ -484,7 +489,7 @@ class PerLanguageTests(unittest.TestCase):
     """P64h: every dimension row also carries kappa inside each language."""
 
     def test_every_dimension_row_carries_a_complete_languages_block(self):
-        report = calibration.calibrate_file(FIXTURE_LANG)
+        report = calibration.calibrate_file(FIXTURE_LANG, allow_thin=True)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
         for row in report["dimensions"]:
             self.assertEqual(sorted(row["languages"]),
@@ -498,7 +503,7 @@ class PerLanguageTests(unittest.TestCase):
         self.assertLessEqual(by_name["memory_recall"]["languages"]["ja"]["kappa"], 0.5)
 
     def test_pooled_kappa_cannot_hide_a_weak_language(self):
-        report = calibration.calibrate_file(FIXTURE_LANG)
+        report = calibration.calibrate_file(FIXTURE_LANG, allow_thin=True)
         row = [r for r in report["dimensions"] if r["dimension"] == "memory_recall"][0]
         self.assertGreaterEqual(row["kappa"], 0.6)
         self.assertLessEqual(row["languages"]["ja"]["kappa"], 0.5)
@@ -549,7 +554,7 @@ class PerLanguageTests(unittest.TestCase):
             path = handle.name
         try:
             code, out, err = _run(["bench", "calibrate", "--fixtures", path,
-                                   "--threshold", "0.95", "--json"])
+                                   "--threshold", "0.95", "--json", "--allow-thin"])
         finally:
             os.unlink(path)
         self.assertEqual(code, 0, err)
@@ -575,7 +580,8 @@ class PerLanguageTests(unittest.TestCase):
             handle.write('{"id":"x","dimension":"warmth","human_label":"warm","language":4}\n')
             path = handle.name
         try:
-            code, _, err = _run(["bench", "calibrate", "--fixtures", path, "--json"])
+            code, _, err = _run(
+                ["bench", "calibrate", "--fixtures", path, "--json", "--allow-thin"])
         finally:
             os.unlink(path)
         self.assertEqual(code, 2)
@@ -594,7 +600,7 @@ class PerLanguageTests(unittest.TestCase):
 
     def test_single_language_corpus_keeps_the_flat_shape(self):
         legacy = _legacy_fixture(self)
-        report = calibration.calibrate_file(legacy)
+        report = calibration.calibrate_file(legacy, allow_thin=True)
         # One language per dimension: nothing to disambiguate, so no nested key
         # and the row's JSON keeps its old shape (acceptance #179.5).
         for row in report["dimensions"]:
@@ -617,7 +623,7 @@ class PerLanguageTests(unittest.TestCase):
                 "ja-%d" % index, "memory_recall", label, judge, 0.9, "ja"))
         path = _write_cases(cases)
         try:
-            report = calibration.calibrate_file(path, min_kappa=0.6)
+            report = calibration.calibrate_file(path, min_kappa=0.6, allow_thin=True)
             by_name = {row["dimension"]: row for row in report["dimensions"]}
             self.assertGreaterEqual(by_name["memory_recall"]["kappa"], 0.6)  # pooled
             self.assertAlmostEqual(
@@ -627,16 +633,38 @@ class PerLanguageTests(unittest.TestCase):
                 [name for name, _ in calibration.failing_rows(report)],
                 ["memory_recall/ja"])
             code, out, err = _run(["bench", "calibrate", "--fixtures", path,
-                                   "--min-kappa", "0.6"])
+                                   "--min-kappa", "0.6", "--allow-thin"])
         finally:
             os.unlink(path)
         self.assertEqual(code, 1, err)
         self.assertIn("memory_recall/ja kappa +0.200 < 0.600", out)
         self.assertNotIn("insufficient-n", out)
         code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE_LANG,
-                               "--min-kappa", "0.0"])
+                               "--min-kappa", "0.0", "--allow-thin"])
         self.assertEqual(code, 0, err)
         self.assertNotIn(" < ", out)
+
+
+class ThinCorpusRefusalTests(unittest.TestCase):
+    """#523: the 300-row / 60-per-dimension floor runs on the calibrate path."""
+
+    def test_cli_refuses_a_thin_corpus_without_the_named_opt_in(self):
+        legacy = _legacy_fixture(self)
+        code, out, err = _run(["bench", "calibrate", "--fixtures", legacy, "--json"])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("at least 300 are required", err)
+        self.assertIn("--allow-thin", err)
+
+    def test_cli_allow_thin_keeps_the_language_fixture_usable(self):
+        # The per-language fixture is 143 rows and thin per dimension; it is
+        # the named opt-in the card requires to stay usable.
+        code, out, err = _run(
+            ["bench", "calibrate", "--fixtures", FIXTURE_LANG, "--json",
+             "--allow-thin"])
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["dimensions"])
 
 
 if __name__ == "__main__":

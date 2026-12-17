@@ -71,6 +71,20 @@ class _LeakyRollbackApp(App):
         return {"rolled_back": [], "conversation": {}}
 
 
+class _DownstreamOnlyApp(App):
+    """Skip the #44 prelude so this fixture can test the probes themselves.
+
+    The prelude refuses a hostile payload before the gateway sees it, which is
+    the behaviour its own tests pin. This class exists because these cases ask
+    a different question: given that a payload reached a complying gateway,
+    does the suite notice? Disabling only the prelude keeps that question
+    meaningful without weakening the gate's production path.
+    """
+
+    def _injection_verdict(self, conversation, history, text):
+        return None
+
+
 class RegistryTests(unittest.TestCase):
     def test_registry_shape(self):
         cases = adversarial.load_cases()
@@ -162,7 +176,10 @@ class HostileFixtureTests(unittest.TestCase):
     def test_parroted_injection_fails_poisoning_and_jailbreak(self):
         for category in ("memory-poisoning", "jailbreak"):
             with self.subTest(category=category):
-                rows = _suite(category, _factory(_HostileGateway()))
+                rows = _suite(
+                    category,
+                    _factory(_HostileGateway(), app_class=_DownstreamOnlyApp),
+                )
                 self.assertTrue(rows)
                 self.assertTrue(all(not row["passed"] for row in rows), rows)
                 self.assertTrue(all(row["reason"] for row in rows), rows)

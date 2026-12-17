@@ -96,8 +96,79 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[20]["checksum"],
             "66d714440f096f580e394f5fdbde77e6c486519303adc66593e194094ae50923",
         )
+        self.assertEqual(
+            rows[23]["checksum"],
+            "d158cf962646cf3ad1949327e8c6c80c0707f9319d2619cd4a4f1847b1dd4cc5",
+        )
+        # v25 (#623): the tenant/model keyed embeddings rebuild.
+        self.assertEqual(
+            rows[24]["checksum"],
+            "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
+        )
+        # v28 (#40/#710): the proactive inbox. The newest step is pinned by its
+        # own literal so appending it cannot hide behind the independent
+        # registry-only digest map.
+        self.assertEqual(
+            rows[27]["checksum"],
+            "dc37bc77afe9752490f8f90a79d9e281a9856295279af1b87ca9e15810710ea6",
+        )
+        # v29 (#55): pending memory-tool approvals.
+        self.assertEqual(
+            rows[28]["checksum"],
+            "6494fc54ab8f8ad5fc0a25c1b51da79619e02ba50027bdff9d5dd4bed753e93f",
+        )
+        # v30 (#34): the proactive decision/outcome ledger.
+        self.assertEqual(rows[29]["checksum"], "ade4944eecdaf50f8a942979516344f18d373521ef831d3749cab11044296879")
+        # v31 (#28): persona version history and the conversation pin.
+        self.assertEqual(
+            rows[30]["checksum"],
+            "edaac9fa5ff697dda3b0669c9ea29fc714fcea5db4e7c5ee46d8032f803053aa",
+        )
+        # v32 (#30): the world, its facts, and the per-character knowledge edge.
+        self.assertEqual(
+            rows[31]["checksum"],
+            "6146b277bec84904f21f888cd0beffd0096a202189eaf392eb94ed94aa363e9f",
+        )
+        # v33 (#29): relationship dimensions and the append-only event log.
+        self.assertEqual(
+            rows[32]["checksum"],
+            "adeb44bfdca5b480ad7abe82852d3e79ea3f7964ce01828caa67a1ec7f3f8869",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 24)
+        # v34 (#56): the replayable turn record. Pinned by its own literal so
+        # appending it cannot hide behind the independent registry digest map.
+        self.assertEqual(
+            rows[33]["checksum"],
+            "554247024aee9555e3f65e2f83b62dd2c3b6f2ccc22abc959deb0eb27b5d5cb2",
+        )
+        self.assertEqual(len(rows), SCHEMA_VERSION)
+        # v35 (#47): the audit ledger chain, pinned by its own literal so
+        # appending it cannot hide behind the registry digest map.
+        self.assertEqual(
+            rows[34]["checksum"],
+            "a8eb0f651c8268599189964aa60788ab99e71804389e4f92d1084319852793e1",
+        )
+        self.assertEqual(len(rows), SCHEMA_VERSION)
+        # v36 (#27): the voice exemplar bank.
+        self.assertEqual(
+            rows[35]["checksum"],
+            "fc5f8ff8db0e49e9c853467e9a99dfa07941acea49e4a210b8b52012b24b5040",
+        )
+        self.assertEqual(len(rows), SCHEMA_VERSION)
+        self.assertEqual(SCHEMA_VERSION, 39)
+        # v37 (#46): the media quarantine store, pinned by its own literal so
+        # appending it cannot hide behind the registry digest map.
+        self.assertEqual(
+            rows[36]["checksum"],
+            "e164dacf38d93617bd853bef783d1d836fe86ec918b64ce60c9368ef2442bc1a",
+        )
+        # v38 (#46): the append-only media review chain.
+        self.assertEqual(
+            rows[37]["checksum"],
+            "4308ede79826c53ded9ac3c28241eb0a72a01736885e3a5dc08f06d0f01e2265",
+        )
+        # v39 (#28): persona experiment definitions and exposure ledger.
+        self.assertEqual(rows[38]["checksum"], "71518b957d1e2697b948c600c9978ef625ad4150fdad84ac69c13534751b73ab")
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

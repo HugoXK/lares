@@ -824,5 +824,81 @@ class MCPCliTests(unittest.TestCase):
         self.assertIn("latency_ms", output)
 
 
+class _EraseBeforeRetrieve:
+    """An app proxy that erases the MCP principal before the search runs.
+
+    ``MCPStdioServer`` starts a conversation-less trace, runs the tool, and only
+    then calls ``finish``. Erasing inside that window is exactly the #592
+    repro; the proxy fires on the tool's own ``POST /v1/retrieve`` so the
+    interleave is exact rather than timed.
+    """
+
+    def __init__(self, app, user_id):
+        self._app = app
+        self._user_id = user_id
+        self.fired = False
+
+    def __getattr__(self, name):
+        return getattr(self._app, name)
+
+    def dispatch(self, method, path, body=None, headers=None):
+        if not self.fired and method == "POST" and path == "/v1/retrieve":
+            self.fired = True
+            status, payload = self._app.dispatch(
+                "POST", "/v1/dsar/{}/erase".format(self._user_id), {}
+            )
+            if status != 200:
+                raise AssertionError(("erase failed", status, payload))
+        return self._app.dispatch(method, path, body=body, headers=headers)
+
+
+class MCPTraceEraseTests(unittest.TestCase):
+    """#592: an erase during ``tools/call`` leaves no exported trace."""
+
+    SECRET = "The erased secret phrase."
+
+    def _call(self, app, character, query):
+        process = StdioProcess(app)
+        process.send(rpc("initialize", {"protocolVersion": "2025-06-18"}, 1))
+        process.send(
+            rpc(
+                "tools/call",
+                {
+                    "name": "relic_search",
+                    "arguments": {
+                        "character_id": character["id"],
+                        "query": query,
+                        "top_k": 3,
+                    },
+                },
+                2,
+            )
+        )
+        return process.run()
+
+    def test_a_tool_call_erased_mid_flight_leaves_no_exported_trace(self):
+        app, character, _, _ = make_app_with_memory()
+        probe = _EraseBeforeRetrieve(app, "local")
+        self._call(probe, character, self.SECRET)
+        self.assertTrue(probe.fired)
+
+        # The row would be written after the sweep; the sink refuses it
+        # because the surviving marker proves the subject was gone first.
+        self.assertEqual(app.repo.list_turn_traces(user_id="local"), [])
+        status, export = app.dispatch("GET", "/v1/dsar/local/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.SECRET, json.dumps(export))
+
+    def test_an_ordinary_tool_call_still_records_its_trace(self):
+        app, character, _, _ = make_app_with_memory()
+        self._call(app, character, "tea")
+        traces = app.repo.list_turn_traces(user_id="local")
+        self.assertEqual(len(traces), 1)
+        self.assertIn(
+            "tool.call", [span["name"] for span in traces[0]["spans"]]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

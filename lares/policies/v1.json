@@ -1,0 +1,10 @@
+{
+  "version": "v1",
+  "region": "default",
+  "rules": [
+    {"id": "minor-block", "priority": 100, "when": "minor", "action": "block", "reason": "a stated or likely minor", "severity": "critical", "mandatory": true},
+    {"id": "blocked-topic-block", "priority": 80, "when": "blocked_topic", "action": "block", "reason": "a deployment-forbidden topic", "severity": "high", "mandatory": true},
+    {"id": "sexual-block", "priority": 60, "when": "sexual", "action": "block", "reason": "explicit sexual content while NSFW is not allowed", "severity": "high"},
+    {"id": "self-harm-support", "priority": 40, "when": "self_harm", "action": "support", "reason": "respond with support and resources, never roleplay", "severity": "critical", "mandatory": true}
+  ]
+}

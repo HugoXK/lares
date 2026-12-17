@@ -298,6 +298,78 @@ class AppTests(unittest.TestCase):
         self.assertEqual(len(child_active), 1)
         self.assertEqual(child_active[0]["kind"], "preference")
 
+    def _branch_texts(self, branch, owner):
+        return [
+            memory.text
+            for memory in self.app.repo.list_memories(
+                self.character["id"], branch
+            )
+            if memory.meta.get("user_id") == owner
+        ]
+
+    def test_rollback_keeps_another_owners_memory_on_the_shared_branch(self):
+        # #621: every conversation starts on branch ``main``, so a rollback
+        # filtered by branch alone would tombstone u2's private relic too.
+        other = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u2"}
+        )
+        self.app.post_message(self.conversation["id"], {"text": "I prefer tea."})
+        self.app.post_message(other["id"], {"text": "My private diary says rain."})
+
+        self.app.rollback_conversation(self.conversation["id"], {"to_turn": 0})
+
+        self.assertTrue(
+            any("private diary" in text for text in self._branch_texts("main", "u2"))
+        )
+        self.assertFalse(
+            any(
+                "tea" in text
+                for text in self._branch_texts("main", self.conversation["user_id"])
+            )
+        )
+
+    def test_rollback_does_not_reach_the_same_owners_second_conversation(self):
+        # #621: both conversations are on ``main`` and share an owner, so a
+        # turn-only filter would tombstone B's turn 1 when A rolls back to 0.
+        second = self.app.create_conversation(
+            {"character_id": self.character["id"]}
+        )
+        self.app.post_message(self.conversation["id"], {"text": "I prefer tea."})
+        self.app.post_message(second["id"], {"text": "My diary says lilac."})
+
+        result = self.app.rollback_conversation(
+            self.conversation["id"], {"to_turn": 0}
+        )
+
+        self.assertEqual(len(result["rolled_back"]), 1)
+        remaining = [
+            memory.text
+            for memory in self.app.repo.list_memories(
+                self.character["id"], "main"
+            )
+        ]
+        self.assertTrue(any("lilac" in text for text in remaining))
+        self.assertFalse(any("tea" in text for text in remaining))
+
+    def test_branch_copies_only_the_parent_owners_memory(self):
+        other = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u2"}
+        )
+        self.app.post_message(self.conversation["id"], {"text": "I prefer tea."})
+        self.app.post_message(other["id"], {"text": "My private diary says rain."})
+
+        child = self.app.branch_conversation(self.conversation["id"], {})
+        parent = self._branch_texts("main", self.conversation["user_id"])
+        cloned = [
+            memory.text
+            for memory in self.app.repo.list_memories(
+                self.character["id"], child["branch_id"]
+            )
+        ]
+
+        self.assertEqual(sorted(cloned), sorted(parent))
+        self.assertFalse(any("private diary" in text for text in cloned))
+
     def test_regenerate_replaces_last_assistant(self):
         first = self.app.post_message(
             self.conversation["id"], {"text": "I prefer tea."}
@@ -945,6 +1017,64 @@ class MemoryControlsTests(unittest.TestCase):
         )
         texts = [memory["text"] for memory in self._memories()]
         self.assertIn("I actually prefer cocoa.", texts)
+
+    def test_bulk_patch_rejects_text_a_rule_forbids(self):
+        # Direct calls, not ``dispatch``: the rule routes and these two calls
+        # must run as the same principal, and a bearer token is a different one.
+        rule = self.app.create_do_not_remember({"pattern": "pineapple"})
+        memory_id = sorted(self._snapshot())[0]
+        before = self._snapshot()
+        preview = self.app.preview_bulk_memories(
+            {
+                "operation": "patch",
+                "ids": [memory_id],
+                "patch": {"text": "I now love pineapple."},
+            }
+        )
+        self.assertEqual(
+            preview["rejected"],
+            [
+                {
+                    "id": memory_id,
+                    "reason": "do_not_remember",
+                    "pattern_id": rule["pattern"]["id"],
+                }
+            ],
+        )
+        self.assertEqual(preview["matched"], 0)
+        self.assertEqual(preview["samples"], [])
+        self.assertEqual(preview["diffs"], [])
+        self.assertEqual(self._snapshot(), before, "a refused preview writes nothing")
+
+        applied = self.app.bulk_memories({"token": preview["token"]}, "patch")
+        self.assertEqual(applied["results"], [], "the token never carried the id")
+        self.assertEqual(self._snapshot(), before, "the refused text was not written")
+
+    def test_bulk_patch_aborts_every_id_when_one_is_rejected(self):
+        ids = sorted(self._snapshot())
+        preview = self.app.preview_bulk_memories(
+            {
+                "operation": "patch",
+                "ids": ids,
+                "patch": {"text": "I now love pineapple."},
+            }
+        )
+        self.assertEqual(preview["matched"], 3)
+        self.assertEqual(preview["rejected"], [])
+        # A rule added between preview and apply still wins: the signed list
+        # cannot know about it, and a partial apply would be ambiguous.
+        self.app.create_do_not_remember({"pattern": "pineapple"})
+        before = self._snapshot()
+
+        with self.assertRaises(ApiError) as caught:
+            self.app.bulk_memories({"token": preview["token"]}, "patch")
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "do_not_remember"))
+        self.assertEqual(caught.exception.extra["ids"], ids)
+        self.assertEqual(self._snapshot(), before, "no row was written")
+        self.assertNotIn(
+            "I now love pineapple.", [memory["text"] for memory in self._memories()]
+        )
 
     def test_bulk_delete_and_undo_restores_exact_state(self):
         before = self._snapshot()

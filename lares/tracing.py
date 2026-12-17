@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .otlp import should_export, should_sample
+from .pii import redact as redact_pii
+from .promptguard import redact_canaries
 
 TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SPAN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -50,6 +52,12 @@ _PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:\+?\d[\d ()-]{8,}\d)(?![A-Za-z0-9_])"
 )
 _EXTRA_REDACTIONS: Tuple["re.Pattern[str]", ...] = ()
+# A digest is an integrity handle, not prose. Lowercase hex cannot spell a
+# phone number, an address or a name, but the CN mobile rule reads eleven
+# digits inside one as a number and splices a token into the hash, so a stored
+# digest stops being the digest of anything (#790). Values of this exact shape
+# are stored verbatim.
+_HEX_DIGEST_RE = re.compile(r"[0-9a-f]{32,128}")
 
 
 def configure_redaction(patterns: Sequence[str] = ()) -> None:
@@ -189,12 +197,24 @@ def capture_trace(collector: Optional["TraceCollector"]) -> Iterator[Optional["T
 def redact_text(value: str) -> str:
     """Default PII redaction for anything that enters a span."""
 
-    text = str(value)
+    # Canaries run before PII rules: random hex can contain a digit run the CN
+    # phone rule matches, and splicing it breaks the ``CANARY-`` match so most
+    # of the marker would survive into a trace preview.
+    text = redact_canaries(str(value))
+    if _HEX_DIGEST_RE.fullmatch(text):
+        # #790: a digest that reaches a span must keep its bytes, or the hash
+        # check in ``lares audit`` reports a correct turn as tampered with.
+        return text
     text = _BEARER_RE.sub("Bearer [redacted]", text)
     text = _API_KEY_RE.sub("[redacted-key]", text)
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
     text = _PHONE_RE.sub("[number]", text)
+    # The ad-hoc rules above predate the policy. Keep their tokens for
+    # compatibility, then run the versioned detector for the classes they do
+    # not cover (card, government id, IBAN) and let the trace surface keep the
+    # last four characters.
+    text = redact_pii(text, "traces")[0]
     for pattern in _EXTRA_REDACTIONS:
         text = pattern.sub("[redacted]", text)
     return text
@@ -229,6 +249,11 @@ def redact_identifier(value: str) -> str:
     text = _API_KEY_RE.sub("[redacted-key]", text)
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
+    # The new classes are not phone-shaped: a gov id, a card and an IBAN all
+    # match their own rules, so running the policy here costs an opaque handle
+    # nothing and stops ``{"card_id": "4111 1111 1111 1111"}`` from being
+    # stored raw under the natural key spelling (#48, CR at 9701b989).
+    text = redact_pii(text, "traces", exclude=("phone",))[0]
     # Operator/tenant patterns apply to identifiers too: an id can carry a
     # national id or card fragment, and skipping the configured rules here
     # silently exported it. The one rule still skipped is the phone matcher,
@@ -450,6 +475,14 @@ class TraceCollector:
         self.preview_chars = max(0, int(preview_chars))
         self.prompt_hash: Optional[str] = None
         self.prompt_preview: Optional[str] = None
+        # P53b (#56): the replay store needs the exact message list, not only
+        # its digest. These fields live on the collector in memory and are
+        # never serialised into ``turn_traces``; ``enabled`` only controls the
+        # trace row, so a deployment that turned tracing off still records
+        # replayable turns.
+        self.replay_prompt: Optional[List[Dict[str, str]]] = None
+        self.replay_params: Dict[str, Any] = {}
+        self.replay_usage: Dict[str, Any] = {}
         self.status = "ok"
         self.created_at = float(self._clock())
         self._spans: List[Dict[str, Any]] = []
@@ -516,13 +549,48 @@ class TraceCollector:
             self._stack.pop()
             self._close(span)
 
-    def set_prompt(self, messages: Sequence[Mapping[str, Any]]) -> None:
+    def set_prompt(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        model: Optional[str] = None,
+    ) -> None:
+        """Remember the exact prompt for replay; keep only a digest in the trace.
+
+        Every leaf assembly lands here, so the last call wins: a fallback or a
+        fixture re-assembly describes the prompt that actually produced the
+        reply. The trace keeps the first digest and preview, as before.
+        """
+
+        self.replay_prompt = [
+            {"role": str(item.get("role") or ""), "content": str(item.get("content") or "")}
+            for item in messages
+        ]
+        self.replay_params = dict(params or {})
+        if model:
+            self.replay_params.setdefault("model", str(model))
         if not self.enabled or self.prompt_hash is not None:
             return
         self.prompt_hash = prompt_digest(messages)
         self.prompt_preview = (
             prompt_preview(messages, self.preview_chars) if self.preview_chars else ""
         )
+
+    def record_usage(self, model: str, usage: Optional[Mapping[str, Any]]) -> None:
+        """Accumulate the usage of this turn's successful leaf calls (#56).
+
+        A continuation or a fallback answers from more than one call; the
+        replay record keeps the summed tokens and the model that answered last
+        instead of pretending the turn was one request.
+        """
+
+        self.replay_usage["model"] = str(model)
+        self.replay_usage["calls"] = int(self.replay_usage.get("calls", 0)) + 1
+        for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens"):
+            value = (usage or {}).get(key)
+            if value is not None:
+                self.replay_usage[key] = int(self.replay_usage.get(key, 0)) + int(value)
 
     def _close(self, span: Dict[str, Any]) -> None:
         span["ended_at"] = float(self._clock())
@@ -535,15 +603,31 @@ class TraceCollector:
         self._count_span(span)
 
     def _count_span(self, span: Mapping[str, Any]) -> None:
-        if self.metrics is not None:
-            self.metrics.inc(
-                "lares_trace_spans_total",
-                labels={"name": str(span.get("name") or "unknown")},
-            )
+        self._inc(
+            "lares_trace_spans_total",
+            labels={"name": str(span.get("name") or "unknown")},
+        )
 
     def _drop(self, reason: str) -> None:
-        if self.metrics is not None:
-            self.metrics.inc("lares_trace_dropped_total", labels={"reason": reason})
+        self._inc("lares_trace_dropped_total", labels={"reason": reason})
+
+    def _inc(self, name: str, *, labels: Dict[str, str]) -> None:
+        """Count without letting a broken counter break the trace (#593).
+
+        A counter is a diagnostic, never a gate. ``finish`` is reachable from
+        request paths that do not guard it, so a metrics object that raises
+        must not turn a limit trim into a lost row or a completed turn into a
+        refused trace.
+        """
+
+        if self.metrics is None:
+            return
+        try:
+            self.metrics.inc(name, labels=labels)
+        except Exception:
+            # The counter is the only channel, so a failing one cannot be
+            # reported; swallowing it keeps the trace itself correct.
+            pass
 
     def _enforce_limits(self) -> None:
         # Keep errors and slow spans first; drop the shortest plain spans.
@@ -607,6 +691,11 @@ class TraceCollector:
         leaving ``prompt_preview`` -- which quotes the erased prompt -- behind
         for ``dsar_export`` to return. A refused trace is counted and neither
         stored nor exported.
+
+        A conversation-less trace (#592) always goes through that same store
+        sink: it has no conversation row to check, so the store anchors it to
+        ``user_id`` and the surviving ``dsar.erased`` marker. That covers MCP
+        tool calls (``conversation_id=None``) without a per-route check.
         """
 
         if not self.enabled:
@@ -642,17 +731,25 @@ class TraceCollector:
                     None,
                 )
                 if require_existing_conversation and guarded is not None:
-                    if self.conversation_id is None:
-                        result = self._write_merged(record)
-                    else:
-                        result = guarded(record)
-                        if result is None:
-                            # The conversation this turn belongs to is gone, so
-                            # the trace is the erased turn's last copy: drop it
-                            # before the store and the exporter see it, exactly
-                            # as ``_append_message`` refuses the settlement.
-                            self._drop("conversation_erased")
-                            return None
+                    result = guarded(record)
+                    if result is None:
+                        # The conversation this turn belongs to is gone, so
+                        # the trace is the erased turn's last copy: drop it
+                        # before the store and the exporter see it, exactly
+                        # as ``_append_message`` refuses the settlement.
+                        self._drop("conversation_erased")
+                        return None
+                elif guarded is not None and self.conversation_id is None:
+                    # #592: a conversation-less trace has no conversation row
+                    # to check, so the store's sink guards it through its
+                    # ``user_id`` and the surviving ``dsar.erased`` marker.
+                    # Going through the sink here (rather than writing
+                    # unguarded and asking each caller to opt in) is what
+                    # makes every conversation-less caller covered.
+                    result = guarded(record)
+                    if result is None:
+                        self._drop("user_erased")
+                        return None
                 else:
                     result = self._write_merged(record)
             else:
@@ -746,10 +843,15 @@ def start_turn_trace(
     )
 
 
-def record_prompt(messages: Sequence[Mapping[str, Any]]) -> None:
+def record_prompt(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    params: Optional[Mapping[str, Any]] = None,
+    model: Optional[str] = None,
+) -> None:
     collector = current_collector()
     if collector is not None:
-        collector.set_prompt(messages)
+        collector.set_prompt(messages, params=params, model=model)
 
 
 def render_trace(trace: Mapping[str, Any], *, as_json: bool = False) -> str:

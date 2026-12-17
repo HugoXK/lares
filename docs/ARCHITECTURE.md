@@ -95,8 +95,8 @@ compilation, or the safety markers; those stay in `lares/memory.py`,
 
 Reference: SQLite via `SqliteRepository`, schema version 8 (the outbox tables
 `outbox`/`outbox_consumers` became a versioned step in #105). The Postgres
-adapter keeps its own migration list at version 7 and creates the same outbox
-tables through idempotent DDL at connect time.
+adapter keeps its own migration list; its own v8 step creates the same outbox
+tables with `CREATE TABLE IF NOT EXISTS` semantics.
 
 Tables: `characters`, `conversations`, `messages`, `memories`, `relationships`,
 `lar_state`, `events`, `proactive_events`, `subscriptions`, `transactions`,
@@ -107,9 +107,11 @@ Production:
 
 - Postgres for users, tenants, characters, conversations, subscriptions.
 - pgvector (or Milvus) for embeddings; `memory_embeddings` is the portable
-  seam today (see `lares/embeddings.py`). The Postgres adapter probes for the
-  `vector` extension once per open and reports `json`/`pgvector` through
-  `embedding_index_mode()`; the JSON path stays the default without it.
+  seam today (see `lares/embeddings.py`). It is keyed by
+  `(tenant_id, memory_id, model)`, so two models coexist as separate rows. The
+  Postgres adapter probes for the `vector` extension once per open and reports
+  `json`/`pgvector` through `embedding_index_mode()`; the JSON path stays the
+  default without it.
 - `memory_edges` for temporal/causal/contradiction links.
 - Redis for hot retrieval, rate limits, and idempotency.
 - Object storage for audio and avatars.

@@ -37,6 +37,7 @@ from .errors import LaresError
 from .factory import build_app
 from .jobs import emit_queue_metrics
 from .observability import (
+    REQUEST_LATENCY_BUCKETS,
     Metrics,
     Timer,
     configure_logging,
@@ -79,6 +80,11 @@ QUEUE_METRICS_TTL = 1.0
 SSE_REPLAY_MAX_FRAMES = 1024
 SSE_REPLAY_MAX_TURNS = 64
 SSE_REPLAY_TTL = 300.0
+# #681 P07d-4: a provider can think for longer than a proxy's idle timeout, and
+# a silent socket looks dead. An SSE comment is invisible to EventSource and to
+# the console's frame parser, but it is traffic: send one while a stream waits.
+SSE_KEEPALIVE_SECONDS = 15.0
+SSE_KEEPALIVE_FRAME = b": keepalive\n\n"
 access_logger = logging.getLogger("lares.access")
 
 WEB_DIR = Path(__file__).resolve().with_name("web")
@@ -310,11 +316,17 @@ class StreamReplay:
         max_turns: int = SSE_REPLAY_MAX_TURNS,
         ttl: float = SSE_REPLAY_TTL,
         clock: Optional[Any] = None,
+        store: Optional[Any] = None,
     ) -> None:
         self.max_frames = max(1, int(max_frames))
         self.max_turns = max(1, int(max_turns))
         self.ttl = max(0.0, float(ttl))
         self._clock = clock or time.time
+        # #625 P07c-1: when the repository exposes the shared frame port, the
+        # local window is a hot cache and every frame is also written through.
+        # A replica that never saw the turn can then answer a resume from the
+        # same database; without a store the window stays exactly process-local.
+        self.store = store
         self._lock = threading.Lock()
         self._turns: "OrderedDict[Tuple[str, str], Dict[str, Any]]" = OrderedDict()
         # Turn ids that aged out, with the last seq they reached. Without them
@@ -341,6 +353,7 @@ class StreamReplay:
             while len(self._turns) > self.max_turns:
                 evicted, turn = self._turns.popitem(last=False)
                 self._remember(evicted, turn["last_seq"])
+        self._store_write(tenant_id, turn_id, 0, "__open__", {})
 
     def append(
         self, tenant_id: str, turn_id: str, event: str, payload: Any
@@ -362,27 +375,103 @@ class StreamReplay:
                 turn["done"] = payload
             turn["touched"] = self._clock()
             self._turns.move_to_end(key)
-            return seq
+        self._store_write(tenant_id, turn_id, seq, event, payload)
+        return seq
+
+    def _store_write(
+        self,
+        tenant_id: str,
+        turn_id: str,
+        seq: int,
+        event: str,
+        payload: Any,
+    ) -> None:
+        """Write through to the shared window; the stream never blocks on it.
+
+        The local window already holds the frame, so a journal failure degrades
+        cross-replica resume to a 404 instead of failing a live stream. The
+        per-turn cap and TTL are applied to the shared rows on the same call.
+        """
+
+        store = self.store
+        if store is None:
+            return
+        now = self._clock()
+        try:
+            if seq == 0 and self.ttl > 0:
+                store.prune_stream_frames(now - self.ttl)
+            store.append_stream_frame(
+                tenant_id, turn_id, seq, event, payload, now
+            )
+            store.prune_stream_frames(
+                now - self.ttl, tenant_id=tenant_id, turn_id=turn_id,
+                keep=self.max_frames,
+            )
+        except Exception:
+            # The frame is still served from the local window. A gap in the
+            # shared copy is reported by the next cross-replica resume, never
+            # hidden behind a fabricated success.
+            return
 
     def resume(self, tenant_id: str, turn_id: str, after_seq: int) -> Dict[str, Any]:
-        """Frames after ``after_seq``, or why the gap cannot be filled."""
+        """Frames after ``after_seq``, or why the gap cannot be filled.
+
+        The local window wins when it knows the turn: it holds the frames this
+        process wrote, including a turn whose shared copy has already been
+        pruned. Otherwise the shared window is asked, so a client that moved to
+        another replica still gets the same frames or the same ``stream_gap``.
+        """
 
         key = (tenant_id, turn_id)
         with self._lock:
             self._expire()
             turn = self._turns.get(key)
-            if turn is None:
-                if key in self._gone:
-                    return {"status": "evicted", "last_seq": self._gone[key]}
-                return {"status": "unknown", "last_seq": None}
-            frames = [frame for frame in turn["frames"] if frame[0] > after_seq]
-            if frames and frames[0][0] != after_seq + 1:
-                # The head was trimmed, so seq+1..N is not contiguous with what
-                # is held: replaying it would hand over a stream with a hole.
-                return {"status": "evicted", "last_seq": turn["last_seq"]}
-            turn["touched"] = self._clock()
-            self._turns.move_to_end(key)
-            return {"status": "frames", "frames": frames, "last_seq": turn["last_seq"]}
+            if turn is not None:
+                frames = [frame for frame in turn["frames"] if frame[0] > after_seq]
+                if frames and frames[0][0] != after_seq + 1:
+                    # The head was trimmed, so seq+1..N is not contiguous with
+                    # what is held: replaying it would hand over a hole.
+                    return {"status": "evicted", "last_seq": turn["last_seq"]}
+                turn["touched"] = self._clock()
+                self._turns.move_to_end(key)
+                return {
+                    "status": "frames",
+                    "frames": frames,
+                    "last_seq": turn["last_seq"],
+                }
+            if key in self._gone:
+                return {"status": "evicted", "last_seq": self._gone[key]}
+        shared = self._resume_shared(tenant_id, turn_id, after_seq)
+        return shared if shared is not None else {"status": "unknown", "last_seq": None}
+
+    def _resume_shared(
+        self, tenant_id: str, turn_id: str, after_seq: int
+    ) -> Optional[Dict[str, Any]]:
+        """Answer a resume from the database copy, or ``None`` when absent."""
+
+        store = self.store
+        if store is None:
+            return None
+        try:
+            rows = store.list_stream_frames(tenant_id, turn_id, 0)
+        except Exception:
+            return None
+        if not rows:
+            return None
+        last_seq = max(int(row["seq"]) for row in rows)
+        frames = [row for row in rows if int(row["seq"]) > after_seq]
+        if frames and int(frames[0]["seq"]) != (after_seq + 1):
+            return {"status": "evicted", "last_seq": last_seq}
+        if not frames and after_seq < last_seq:
+            return {"status": "evicted", "last_seq": last_seq}
+        return {
+            "status": "frames",
+            "frames": [
+                (int(row["seq"]), row["event"], row["payload"])
+                for row in frames
+            ],
+            "last_seq": last_seq,
+        }
 
     def drop(self, tenant_id: str, conversation_id: str) -> int:
         """Forget every turn of one conversation, live or tombstoned (#545).
@@ -408,6 +497,14 @@ class StreamReplay:
                 ]:
                     del store[key]
                     removed += 1
+        if self.store is not None:
+            try:
+                self.store.drop_stream_frames(tenant_id, conversation_id)
+            except Exception:
+                # The erase itself must not fail because the replay journal is
+                # down; the DSAR path still removed the conversation and the
+                # in-process frames, and the next prune ages the rows out.
+                pass
         return removed
 
     def _expire(self) -> None:
@@ -557,10 +654,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_text(204, "", origin=origin)
             return
 
+        route = route_template(parsed.path)
+        method = (
+            self.command
+            if self.command
+            in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+            else "other"
+        )
         timer = Timer(
             self.server.metrics,
             "lares_request_duration_seconds",
-            {"method": self.command, "path": route_template(parsed.path)},
+            {"method": method, "path": route},
         )
         status = 500
         started = time.perf_counter()
@@ -569,10 +673,25 @@ class _Handler(BaseHTTPRequestHandler):
                 status = self._dispatch(parsed, origin, wants_stream, request_id)
             finally:
                 self._http_status = status
+                elapsed = time.perf_counter() - started
+                self.server.metrics.histogram(
+                    "lares_request_latency_seconds",
+                    elapsed,
+                    REQUEST_LATENCY_BUCKETS,
+                    labels={"method": method, "route": route},
+                )
                 self.server.metrics.inc(
                     "lares_requests_total",
-                    labels={"method": self.command, "status": str(status)},
+                    labels={"method": method, "status": str(status)},
                 )
+                if status >= 400:
+                    self.server.metrics.inc(
+                        "lares_request_errors_total",
+                        labels={
+                            "route": route,
+                            "status_class": f"{status // 100}xx",
+                        },
+                    )
                 access_logger.info(
                     "request",
                     extra={
@@ -580,9 +699,7 @@ class _Handler(BaseHTTPRequestHandler):
                             "method": self.command,
                             "path": parsed.path,
                             "status": status,
-                            "duration_ms": round(
-                                (time.perf_counter() - started) * 1000, 3
-                            ),
+                            "duration_ms": round(elapsed * 1000, 3),
                             "remote": self.client_address[0]
                             if self.client_address
                             else "-",
@@ -745,6 +862,9 @@ class _Handler(BaseHTTPRequestHandler):
             )
             outcome = reservation["outcome"]
             if outcome in ("method_conflict", "path_conflict", "body_conflict"):
+                # #625 P07c-3: a reused key with a different request is a
+                # conflict, distinct from the ordinary replay below.
+                self.server.metrics.inc("lares_idempotency_conflicts_total")
                 message = (
                     "Idempotency-Key was reused with a different body"
                     if outcome == "body_conflict"
@@ -758,6 +878,9 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return 409
             if outcome == "in_flight":
+                # Another owner holds an unexpired lease: also not a replay,
+                # and the client is expected to retry after ``Retry-After``.
+                self.server.metrics.inc("lares_idempotency_conflicts_total")
                 self._send_json(
                     409,
                     {
@@ -779,6 +902,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return 409
             if outcome == "replay":
+                self.server.metrics.inc("lares_idempotency_replays_total")
                 row = reservation["row"]
                 stored = dict(row.get("response_headers") or {})
                 content_type = stored.pop("Content-Type", None)
@@ -1009,6 +1133,9 @@ class _Handler(BaseHTTPRequestHandler):
             window = {"status": "unknown"}
         else:
             window = self.server.stream_replay.resume(tenant_id, turn_id, seq)
+        self.server.metrics.inc("lares_stream_resumes_total")
+        if window["status"] == "evicted":
+            self.server.metrics.inc("lares_stream_gaps_total")
         if window["status"] == "unknown":
             self._send_json(
                 404,
@@ -1122,30 +1249,36 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
+        lock = self._sse_guard()
+
+        def write(raw: str) -> None:
+            encoded = raw.encode("utf-8")
+            with lock:
+                self.wfile.write(encoded)
+                self.wfile.flush()
+
+        stop, heartbeat = self._start_sse_keepalive()
         try:
             for frame in handle.events:
-                self.wfile.write(frame.encode("utf-8"))
-                self.wfile.flush()
+                write(frame)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except LaresError as error:
             # A failure after the headers cannot change the status; report it
             # as an SSE error frame and close the stream cleanly.
             try:
-                self.wfile.write(
-                    (
-                        "data: "
-                        + json.dumps(
-                            error.to_payload(), default=_project_unserializable
-                        )
-                        + "\n\n"
-                    ).encode("utf-8")
+                write(
+                    "data: "
+                    + json.dumps(
+                        error.to_payload(), default=_project_unserializable
+                    )
+                    + "\n\n"
                 )
-                self.wfile.write(DONE_FRAME.encode("utf-8"))
-                self.wfile.flush()
+                write(DONE_FRAME)
             except (BrokenPipeError, ConnectionResetError):
                 pass
         finally:
+            self._stop_sse_keepalive(stop, heartbeat)
             close = getattr(handle.events, "close", None)
             if close is not None:
                 close()
@@ -1260,10 +1393,11 @@ class _Handler(BaseHTTPRequestHandler):
             )
             self._sse(event, data, frame_id=f"{turn_id}:{seq}" if seq else None)
 
+        if turn_id:
+            replay.open(tenant_id, turn_id)
+        emit("meta", handle.meta)
+        stop, heartbeat = self._start_sse_keepalive()
         try:
-            if turn_id:
-                replay.open(tenant_id, turn_id)
-            emit("meta", handle.meta)
             for frame in handle.events:
                 event = frame.get("event")
                 if event == "chunk":
@@ -1271,6 +1405,7 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     emit(str(event), frame.get("payload") or {})
         finally:
+            self._stop_sse_keepalive(stop, heartbeat)
             # A client that vanishes mid-stream leaves the generator suspended
             # at a yield. Close it here so the partial attempt is billed instead
             # of waiting for GC to finalize the frame.
@@ -1278,6 +1413,52 @@ class _Handler(BaseHTTPRequestHandler):
             if close is not None:
                 close()
             self.server.app.clear_principal()
+
+    def _sse_guard(self) -> threading.Lock:
+        """The lock that serialises SSE writes and the keepalive thread."""
+
+        lock = getattr(self, "_sse_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._sse_lock = lock
+        return lock
+
+    def _start_sse_keepalive(
+        self,
+    ) -> Tuple[threading.Event, threading.Thread]:
+        """Send an SSE comment while the frame loop is blocked on the model.
+
+        A provider that takes 20 seconds to emit its first token otherwise
+        leaves the socket silent long enough for a proxy to close it, which the
+        client can only read as a dead stream. Comments are ignored by every
+        SSE parser, so this adds liveness without inventing a frame.
+        """
+
+        stop = threading.Event()
+        lock = self._sse_guard()
+
+        def beat() -> None:
+            while not stop.wait(SSE_KEEPALIVE_SECONDS):
+                try:
+                    with lock:
+                        self.wfile.write(SSE_KEEPALIVE_FRAME)
+                        self.wfile.flush()
+                except OSError:
+                    # The peer is gone. The frame loop will notice on its next
+                    # write; there is nothing useful to raise from this thread.
+                    return
+
+        thread = threading.Thread(
+            target=beat, name="lares-sse-keepalive", daemon=True
+        )
+        thread.start()
+        return stop, thread
+
+    def _stop_sse_keepalive(
+        self, stop: threading.Event, thread: threading.Thread
+    ) -> None:
+        stop.set()
+        thread.join(timeout=1.0)
 
     def _sse(
         self,
@@ -1301,8 +1482,15 @@ class _Handler(BaseHTTPRequestHandler):
             + json.dumps(data, ensure_ascii=False, default=_project_unserializable)
             + "\n\n"
         )
-        self.wfile.write(frame.encode("utf-8"))
-        self.wfile.flush()
+        encoded = frame.encode("utf-8")
+        lock = getattr(self, "_sse_lock", None)
+        if lock is None:
+            self.wfile.write(encoded)
+            self.wfile.flush()
+            return
+        with lock:
+            self.wfile.write(encoded)
+            self.wfile.flush()
 
     def _common_headers(
         self,
@@ -1474,8 +1662,16 @@ class LaresServer(ThreadingHTTPServer):
         self.config = config or Config()
         self.verbose = verbose
         # #519: the SSE replay window. Per-server, not module-global, so two
-        # servers in one process (and two tests) never share frames.
-        self.stream_replay = StreamReplay()
+        # servers in one process (and two tests) never share frames. #625:
+        # the repository is the shared copy, so a second replica can answer a
+        # resume; an adapter without the stream port leaves it process-local.
+        repository = getattr(app, "repo", None)
+        shared = (
+            repository
+            if hasattr(repository, "append_stream_frame")
+            else None
+        )
+        self.stream_replay = StreamReplay(store=shared)
         # #545: erasing a subject removes the conversations their turns belong
         # to, so the window subscribes to that event. The seam sits on the
         # ``App`` side (``conversation_erase_hooks``) because ``service`` must

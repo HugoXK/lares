@@ -22,7 +22,12 @@ ERASE_COVERED: Dict[str, str] = {
     "memory_embeddings": "embeddings",
     "conversations": "conversations",
     "messages": "messages",
+    # #33 P30a: a scene belongs to its conversation; erase selects it through
+    # the conversation ids it removes.
+    "scenes": "scenes",
     "relationships": "relationships",
+    # #29: one erase counter covers the state row and its deltas.
+    "relationship_events": "relationships",
     "transactions": "transactions",
     "moderation_logs": "moderation",
     "blocks": "blocks",
@@ -35,8 +40,20 @@ ERASE_COVERED: Dict[str, str] = {
     "usage_records": "usage",
     "jobs": "jobs",
     "turn_traces": "traces",
+    "turn_records": "turn_records",
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
+    "proactive_deliveries": "proactive_deliveries",
+    # #710: an inbox row is the subject's own delivery state over a proactive
+    # decision, selected by user_id, so the erase removes it like the prefs.
+    "inbox_items": "inbox_items",
+    # #34 / P31a: a ledger row records a judgement about one subject, so it
+    # belongs to the proactive erase class. ``proactive_outcomes`` carries no
+    # user column of its own: it is keyed by ``decision_id`` and is erased
+    # through the decision that owns it (see the erase subquery in
+    # ``repository.erase_user_data``).
+    "proactive_decisions": "proactive",
+    "proactive_outcomes": "proactive",
     "webhook_events": "webhook_events",
     # #53: deliveries made for the subject's events are selected by the same
     # event ownership predicate and deleted with those events.
@@ -45,12 +62,28 @@ ERASE_COVERED: Dict[str, str] = {
     "episodes": "episodes",
     "episode_memories": "episode_memories",
     "memory_patterns": "patterns",
+    # P52 (#55): a pending tool approval can quote the memory it proposes, so
+    # it carries the subject's words even before any relic exists.
+    "memory_approvals": "approvals",
     # #462: the erase statement removes the subject's own grants and every
     # grant pointing at a relic it deletes, before the relic goes.
     # #464: export lists them too, as ids and directions rather than text: a
     # grant is a permission, and the relic it points at is already under
     # ``memories``.
     "memory_shares": "shares",
+    # #625 P07c-1: the shared SSE replay window holds reply frames for a turn.
+    # Selection is through the erased conversation ids (``turn_id`` starts with
+    # ``<conversation>:``), so an erase removes the bytes, not just the lookup.
+    "stream_frames": "stream_frames",
+    # #46: the asset row holds the bytes and the scan evidence; deleting the
+    # row deletes the media. Selection is the uploader's ``user_id``, not the
+    # tenant, so a tenant's other members keep their own uploads.
+    "media_assets": "media_assets",
+    # #46: a decision is about the uploader's asset. Erase removes the chain
+    # before the asset it points at; the reviewer is staff, not the subject.
+    "media_reviews": "media_reviews",
+    # #28: experiment exposure rows name a conversation and go with it.
+    "persona_exposures": "conversations",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -62,6 +95,14 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
     "rate_limit_buckets": (
         "refilling token counters over caller-chosen bucket keys; the row holds "
         "counts with no subject content, and erase has no per-subject row (#234)"
+    ),
+    # #67: a global operator switch. No subject owns a flag, so there is no row
+    # an erase could name; deleting it would silently reset a fleet-wide setting
+    # that the operator deliberately made.
+    "feature_flags": (
+        "global operator switches keyed by flag name; the row belongs to no "
+        "subject, and its last editor is an admin, so erase has nothing to "
+        "redact (#67)"
     ),
     "concurrency_leases": (
         "slot bookkeeping for concurrent requests (tenant, slot, holder, "
@@ -84,7 +125,30 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "card content keyed by character_id and carrying no user_id, the same "
         "class as characters; a subject erase has no row to select (#31)"
     ),
+    # #28: immutable spec history keyed by character_id; like ``characters`` it
+    # carries no user column, and a subject erase selects the character, not
+    # the versions derived from it.
+    "persona_versions": (
+        "character-owned immutable spec history; no user_id column and a "
+        "subject erase has no row to select (#28)"
+    ),
+    "persona_experiments": (
+        "character-owned immutable experiment definitions; no user_id column "
+        "and a subject erase has no row to select (#28)"
+    ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    # #27 P24a: exemplar text is keyed by character_id and carries no user_id,
+    # the same class as characters/lore; a subject erase has no row to select.
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; the row carries "
+        "no user column, so a subject erase has no row to select (#27 P24a)"
+    ),
+    # #30: a world is tenant content shared by every character in a scene, and
+    # a knowledge edge is keyed by character, not by a subject; neither has a
+    # user_id, so an erase has no row to select (a world section is follow-up).
+    "worlds": "tenant-owned world name; no user column to erase (#30)",
+    "world_facts": "world truth keyed by world_id, not by a subject (#30)",
+    "character_knowledge": "per-character knows edge; no user_id to select (#30)",
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
@@ -124,16 +188,24 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "memories": "memories",
     "conversations": "conversations",
     "relationships": "relationships",
+    # #29: events are returned inside the relationship they belong to.
+    "relationship_events": "relationships",
     "transactions": "transactions",
     "moderation_logs": "moderation",
     "events": "events",
     "outbox": "outbox",
     "subscriptions": "subscriptions",
     "proactive_events": "proactive",
+    # #34 / P31a: the judgement about the subject and its outcome are the
+    # subject's own data, so both ride in the same ``proactive`` section that
+    # already carries the events; the outcome is returned under its decision.
+    "proactive_decisions": "proactive",
+    "proactive_outcomes": "proactive",
     "usage_records": "usage",
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
     "memory_patterns": "patterns",
+    "memory_approvals": "approvals",
     # #464: grants over relics are listed as ids and directions, never as text;
     # the relic each one points at is already under ``memories``.
     "memory_shares": "shares",
@@ -147,6 +219,35 @@ EXPORT_SECTION_CAP = 1000
 # table -> one-line reason it is not in the export envelope.
 EXPORT_EXEMPTIONS: Dict[str, str] = {
     "messages": "nested under conversations: each conversation carries its own messages",
+    # #33 P30a: a scene groups a conversation's transcript; exporting it would
+    # duplicate rows the conversation section already carries.
+    "scenes": (
+        "scene bookkeeping (conversation, world, turn policy); its transcript is "
+        "already exported under conversations (#33 P30a)"
+    ),
+    # P53a: the replay record derives from the messages and retrieval snapshot
+    # already exported, and its prompt can quote a shared relic, so a second
+    # copy would leak another person's memory (#56).
+    "turn_records": (
+        "derived from the exported messages and retrieval snapshot; a second "
+        "copy would leak a shared relic quoted in the prompt (#56)"
+    ),
+    # #625: a replay frame duplicates a message the same envelope already
+    # carries; exporting it again would publish the same text twice.
+    "stream_frames": (
+        "transient replay frames of messages the conversation section already "
+        "carries; exporting them again would duplicate the same text (#625)"
+    ),
+    # #46: bytes are not JSON. Erase removes the asset and its decision chain;
+    # a download section belongs with the media API (follow-up on the card).
+    "media_assets": (
+        "raw image/audio bytes and their moderation decision; erase deletes "
+        "them, but the JSON envelope does not carry binary payloads (#46)"
+    ),
+    "media_reviews": (
+        "review decisions reference the asset; the asset and its chain are "
+        "erased together, and the owner reads them through the audit CLI (#46)"
+    ),
     # #234: counters and lease slots carry no subject content to return.
     "rate_limit_buckets": (
         "refilling counters over caller-chosen bucket keys; nothing here is a "
@@ -155,6 +256,14 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "concurrency_leases": (
         "in-flight slot bookkeeping (tenant, slot, holder, expiry); it carries "
         "no subject content to return (#234)"
+    ),
+    # #67: an operator's switch, not a subject record. A flag names no person:
+    # ``updated_by`` is an admin's id, and returning it in someone's export would
+    # disclose an operator's action to a subject who is not the operator.
+    "feature_flags": (
+        "global operator switches (name, enabled, updated_at, updated_by); a "
+        "flag belongs to no subject, and its last editor is an admin rather "
+        "than the person asking for their data (#67)"
     ),
     # #508: which process holds a named loop, not what a subject said.
     "leases": (
@@ -195,11 +304,42 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "are control state rather than conversation content, so export omits "
         "them until `/v1/proactive/why` can name them (#38 P35a-3)"
     ),
+    "proactive_deliveries": (
+        "delivery bookkeeping (decision, channel, state, timing), not content; "
+        "the envelope already returns the decision it points at (#35 P32a)"
+    ),
+    "inbox_items": (
+        "read/dismissed/snoozed state over a proactive decision: erase clears "
+        "the subject's rows, and the row carries no text of its own, so export "
+        "omits it until the decision itself has a section (#710)"
+    ),
     "characters": (
         "tenant-owned persona definition; no user linkage, so there is nothing "
         "to return for one subject"
     ),
+    # #28: derived from the character card, not from a subject, and immutable.
+    "persona_versions": (
+        "immutable character-owned spec history; it has no user linkage, so "
+        "there is nothing to return for one subject (#28)"
+    ),
+    "persona_experiments": (
+        "immutable character-owned experiment definitions; no user linkage, "
+        "so there is nothing to return for one subject (#28)"
+    ),
+    "persona_exposures": (
+        "per-conversation arm assignment erased with the conversation; it "
+        "carries ids and hashes, not subject content (#28)"
+    ),
+    # #30: world data is shared scene material, not one subject's record. No
+    # world export API exists yet; `lares world show` is the follow-up.
+    "worlds": "tenant-owned world name; belongs to no single subject (#30)",
+    "world_facts": "world truth read by a whole scene, not one subject (#30)",
+    "character_knowledge": "a character's secret edges; exporting them would leak scene secrets (#30)",
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; there is no user "
+        "linkage to export for one subject (#27 P24a)"
+    ),
     # #58 / #397: derived scheduling state; nothing to return for a subject.
     "queue_tenants": (
         "per-tenant deficit counters that only order claims; they hold no "
@@ -267,14 +407,39 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
         "webhook_events: erase overwrites the payload with a stub; the envelope "
         "has no section for delivery bookkeeping (#120 G2)"
     ),
+    "turn_records": (
+        "turn_records: derived from the exported messages and retrieval "
+        "snapshot; its prompt can quote a relic the subject does not own (#56)"
+    ),
+    "media_assets": (
+        "media_assets: erase deletes the bytes and the decision chain; the JSON "
+        "envelope does not carry binary payloads (#46)"
+    ),
+    "media_reviews": (
+        "media_reviews: erase deletes the chain with the asset; decisions are "
+        "audit evidence, retrievable through ``lares audit media`` (#46)"
+    ),
     "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
     "messages": "carried by conversations: every conversation embeds its messages",
+    "scenes": (
+        "scenes: erase clears them with the conversation they belong to; the "
+        "transcript is already in the conversations section (#33 P30a)"
+    ),
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
     "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
     "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
     "proactive_prefs": (
         "proactive_prefs: erase clears the per-user controls; no list or export "
         "API exists yet, so there is no section to return (#38 P35a-3)"
+    ),
+    "proactive_deliveries": (
+        "proactive_deliveries: erase clears the subject's receipts; the visible "
+        "content and its decision are carried by their own sections (#35 P32a)"
+    ),
+    "inbox_items": (
+        "inbox_items: erase clears the subject's rows by user_id; a row is "
+        "read/dismissed/snoozed state over a proactive decision, and no export "
+        "section returns inbox bookkeeping (#710)"
     ),
     "webhook_deliveries": (
         "webhook_deliveries: erase deletes the subject's deliveries with their "
@@ -292,6 +457,11 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "episode_memories": (
         "episode_memories: erase clears them with the episodes they belong to; "
         "the ids alone are not a subject record (#14 P12a)"    ),
+    "stream_frames": (
+        "stream_frames: erase removes the replay bytes with the conversation "
+        "they belong to; a frame duplicates a message the envelope already "
+        "carries (#625 P07c-1)"
+    ),
 }
 
 # #120 G2: the one payload an erased webhook delivery keeps. It names no field,

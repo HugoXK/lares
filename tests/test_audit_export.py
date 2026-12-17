@@ -70,6 +70,25 @@ class VerifyExportTests(unittest.TestCase):
         rows = build(3)
         self.assertTrue(audit.verify_export(rows, audit.manifest(rows))["ok"])
 
+    def test_an_empty_bundle_verifies_against_the_empty_manifest(self):
+        header = audit.manifest([], generated_at=1.0)
+        report = audit.verify_export([], header)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["count"], 0)
+        self.assertTrue(report["manifest_ok"])
+        self.assertEqual(report["problems"], [])
+
+    def test_an_empty_bundle_rejects_non_empty_anchors_tail_or_rows(self):
+        header = audit.manifest([], generated_at=1.0)
+        for changed in (
+            {"first_seq": 1},
+            {"last_seq": 3},
+            {"last_hash": "f" * 64},
+        ):
+            report = audit.verify_export([], dict(header, **changed))
+            self.assertFalse(report["ok"], changed)
+        self.assertFalse(audit.verify_export(build(1), header)["ok"])
+
     def test_a_mid_chain_bundle_uses_the_manifest_anchor(self):
         rows = build(4)[2:]
         self.assertFalse(verify_chain(rows)["ok"])
@@ -118,6 +137,24 @@ class WriteBundleTests(unittest.TestCase):
         self.assertEqual(stored, header)
         self.assertTrue(audit.verify_export(reloaded, stored)["ok"])
 
+    def test_an_empty_export_writes_an_empty_bundle_and_manifest(self):
+        header, manifest_path = audit.write_bundle([], self.out)
+        self.assertEqual(
+            (header["first_seq"], header["last_seq"], header["last_hash"],
+             header["count"]),
+            (None, None, GENESIS, 0),
+        )
+        for path in (self.out, manifest_path):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(self.out, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "")
+        with open(manifest_path, encoding="utf-8") as handle:
+            stored = json.load(handle)
+        self.assertEqual(stored, header)
+        with open(self.out, encoding="utf-8") as handle:
+            reloaded = audit.load_bundle(handle.read())
+        self.assertTrue(audit.verify_export(reloaded, stored)["ok"])
+
     def test_a_bundle_that_does_not_verify_is_removed(self):
         broken = {
             "first_seq": 1,
@@ -131,6 +168,44 @@ class WriteBundleTests(unittest.TestCase):
                 audit.write_bundle(build(3), self.out)
         self.assertFalse(os.path.exists(self.out))
         self.assertFalse(os.path.exists(self.out + ".manifest.json"))
+
+    def test_the_body_is_ordered_like_the_manifest(self):
+        # #47 review: the body was written in caller order while the manifest
+        # was sorted by `seq`, so `head -1`/`tail -1` of a valid export could be
+        # the opposite of `first_seq`/`last_hash`.
+        rows = build(3)
+        header, _ = audit.write_bundle(list(reversed(rows)), self.out)
+        with open(self.out, encoding="utf-8") as handle:
+            lines = [json.loads(line) for line in handle if line.strip()]
+        self.assertEqual([line["seq"] for line in lines], [1, 2, 3])
+        self.assertEqual(lines[0]["seq"], header["first_seq"])
+        self.assertEqual(lines[-1]["hash"], header["last_hash"])
+
+    def test_a_failed_export_leaves_the_previous_bundle_intact(self):
+        # #47 review: `os.replace` ran before verification and the error path
+        # unlinked every path it had written, so a failing run destroyed the
+        # bundle already at `out` and left nothing behind.
+        rows = build(3)
+        audit.write_bundle(rows, self.out)
+        with open(self.out, encoding="utf-8") as handle:
+            before = handle.read()
+        broken = {
+            "first_seq": 1,
+            "last_seq": 3,
+            "last_hash": "f" * 64,
+            "count": 3,
+            "generated_at": 1.0,
+        }
+        with mock.patch.object(audit, "manifest", return_value=broken):
+            with self.assertRaises(audit.BundleVerificationError):
+                audit.write_bundle(rows, self.out)
+        with open(self.out, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertTrue(os.path.exists(self.out + ".manifest.json"))
+        self.assertEqual(
+            [name for name in os.listdir(self.dir) if name.startswith(".audit-")],
+            [],
+        )
 
     def test_a_missing_directory_is_an_error_and_writes_nothing(self):
         out = os.path.join(self.dir, "missing", "bundle.jsonl")

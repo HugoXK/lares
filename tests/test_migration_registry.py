@@ -16,7 +16,7 @@ from lares.migrations import (
     pending_migrations,
     validate_steps,
 )
-from lares.postgres import POSTGRES_MIGRATION_STEPS
+from lares.postgres import POSTGRES_MIGRATION_STEPS, POSTGRES_SCHEMA
 from lares.repository import MIGRATION_STEPS, SqliteRepository, migration_checksum
 
 # #224 hashes the SQL each step executes into ``schema_migrations``. Moving the
@@ -47,12 +47,27 @@ PINNED_DIGESTS = {
     21: "66d714440f096f580e394f5fdbde77e6c486519303adc66593e194094ae50923",
     22: "900bd529e3350afbe242a9873465827d98a491ea60b609609eaa33cc2ea3925f",
     23: "60901e8c79232f41f6fc86b9801fd851368e5243994f5d48520e11dc9c3a4beb",
-    24: "a8eb0f651c8268599189964aa60788ab99e71804389e4f92d1084319852793e1",
+    24: "d158cf962646cf3ad1949327e8c6c80c0707f9319d2619cd4a4f1847b1dd4cc5",
+    25: "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
+    26: "cf9e262982530d50daeb5209b8944cd6e5e8eaa37896f237b59d3c5801b04a17",
+    27: "362190b1451243bcf6c71c8560244bbe5c3d392fc1317c138dceee4406c17ac9",
+    28: "dc37bc77afe9752490f8f90a79d9e281a9856295279af1b87ca9e15810710ea6",
+    29: "6494fc54ab8f8ad5fc0a25c1b51da79619e02ba50027bdff9d5dd4bed753e93f",
+    30: "ade4944eecdaf50f8a942979516344f18d373521ef831d3749cab11044296879",
+    31: "edaac9fa5ff697dda3b0669c9ea29fc714fcea5db4e7c5ee46d8032f803053aa",
+    32: "6146b277bec84904f21f888cd0beffd0096a202189eaf392eb94ed94aa363e9f",
+    33: "adeb44bfdca5b480ad7abe82852d3e79ea3f7964ce01828caa67a1ec7f3f8869",
+    34: "554247024aee9555e3f65e2f83b62dd2c3b6f2ccc22abc959deb0eb27b5d5cb2",
+    35: "a8eb0f651c8268599189964aa60788ab99e71804389e4f92d1084319852793e1",
+    36: "fc5f8ff8db0e49e9c853467e9a99dfa07941acea49e4a210b8b52012b24b5040",
+    37: "e164dacf38d93617bd853bef783d1d836fe86ec918b64ce60c9368ef2442bc1a",
+    38: "4308ede79826c53ded9ac3c28241eb0a72a01736885e3a5dc08f06d0f01e2265",
+    39: "71518b957d1e2697b948c600c9978ef625ad4150fdad84ac69c13534751b73ab",
 }
 
-# The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
-# a step only runs there when it carries its own text. Pinned for the same
-# reason as the SQLite digests, against the pre-#232 adapter.
+# The Postgres ladder is not a textual clone: v1 has no counterpart, so a step
+# only runs there when it carries its own text. Pinned for the same reason as
+# the SQLite digests, against the pre-#232 adapter.
 PINNED_POSTGRES_DIGESTS = {
     2: "7d40e6cd73c2fda9ed2b5dda0c9a568cfbabf6fedeab85931ff4221d815d9e05",
     3: "f585087c0cd6445c4ea85c3198ac5e6ad714ec45fed79fd619a802187812f81f",
@@ -60,6 +75,7 @@ PINNED_POSTGRES_DIGESTS = {
     5: "60c45caf7d5a43c1a5aa64537c57a9484a14f89ce20c644529bdefeff57f8bd3",
     6: "9c0416375e6603bc0c1465c19509ed86caf5e5974a26ddee13edec3459087458",
     7: "89bcb3f98caeb0c66ef41b3dc6aedd818957056b7039c18ac94d1ec64e9d32f3",
+    8: "a2060702faa34c535f9f2f08fdccf55a17fe0fdf0573c094cacc496afb99e2a6",
     9: "2133797d3ae74b1fc77117f1487e47801e8e2d3c007c5923a8bbeb061b98e732",
     10: "6bd6cdb5cf8555acfbc77ff649ac48b026922350206694d96a1fa9ad08748b00",
     11: "39d3e95ecfd9c243dd4a6fd0f68e03e837855b64ec22ec3709dd4281707e9e64",
@@ -75,7 +91,22 @@ PINNED_POSTGRES_DIGESTS = {
     21: "81541d490f4b5e3159fbb6cbee6b0ef3b12de2cd5ec3decde5b181b5607e89b1",
     22: "04577b3cacdd8ab1c0143e9b0a41528185b8a33f16273940314b1d87d7a39d70",
     23: "a35bed33a9b313857fe0502be746f0fc130e4332596f7f6db81b8c910bbe8bf1",
-    24: "9b690a65eafdc17e50bc27ea54994dea8e93e3be66a50a955afb6ab8f99e3a68",
+    24: "d158cf962646cf3ad1949327e8c6c80c0707f9319d2619cd4a4f1847b1dd4cc5",
+    25: "e8751d9dd34dde339cc0aaea47bfa9a0ba8e4b490989c21dc3d1fbb880d4aa88",
+    26: "40850ece40800a873ea9c68b5dd416708eb7ce228cc2ff8856545239f9fc5051",
+    27: "f4c8da23269cc7f22bf0f4d0a13c7cd4c4d5eebb59268bd6bec90a7acadd9c15",
+    28: "81eeca519f84308aa3285de82fa7c631f93511cde88a2a04a6d62c6d8c4a9d6e",
+    29: "f21a4ecdd33495fb9dcf758019d9fe87db8d5798b9392d17a9f9c145aaacc387",
+    30: "afd56a5770456586fbff00bc470defa9280a3651ec91d0d26cf18994c78e8f40",
+    31: "178d0bf2a594dcb439b0be74d6d4965d0e7285e8869bd3cefb953171b5d439d7",
+    32: "96fd4d8028079e3b2cd53c1b061bc77936d2d22a381a20c1906519edc64a710e",
+    33: "19a41736871e1ac97ee56beeceb838890289dd9875ba3bef68eaa70b9f2de075",
+    34: "4075f6142ccd2ecd6b4cc69b3a77aee22d48e94b163da42c4726e8e9c77fbf6e",
+    35: "9b690a65eafdc17e50bc27ea54994dea8e93e3be66a50a955afb6ab8f99e3a68",
+    36: "79a9f9b4226008f7a856adf1d1f5a0dfed6313dfa461ec48d38382d204705eb3",
+    37: "a1bfb8704176e4d1910826545c865ff7010d46eacaf8fee64b98b3995c6425b7",
+    38: "51ec98bc4c5d37c9d314865a4e3c7b0659c21aa674f0fe8c3bdabc501fb67d70",
+    39: "78b791a4e43b858d7f1effe67dbf212a5f8e120ae87c8059d04de14414bdd762",
 }
 
 
@@ -129,8 +160,12 @@ class RegistryShapeTests(unittest.TestCase):
     def test_postgres_ladder_skips_the_sqlite_only_steps(self):
         self.assertEqual(
             [step.version for step in STEPS if step.postgres_statements],
-            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
-            "v1 (core schema) and v8 (outbox) have no Postgres step",
+            [
+                2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+                39,
+            ],
+            "v1 (core schema) has no Postgres step",
         )
 
     def test_pending_comes_from_the_registry(self):
@@ -152,7 +187,22 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 21, "name": "outbox tenant indexes"},
                 {"version": 22, "name": "api key expiry"},
                 {"version": 23, "name": "named leases"},
-                {"version": 24, "name": "audit ledger"},
+                {"version": 24, "name": "feature flag overrides"},
+                {"version": 25, "name": "tenant and model keyed embeddings"},
+                {"version": 26, "name": "proactive delivery ledger"},
+                {"version": 27, "name": "multi-character scenes"},
+                {"version": 28, "name": "proactive inbox items"},
+                {"version": 29, "name": "memory write approvals"},
+                {"version": 30, "name": "proactive decision and outcome ledger"},
+                {"version": 31, "name": "immutable persona versions and conversation pinning"},
+                {"version": 32, "name": "world facts and character knowledge"},
+                {"version": 33, "name": "relationship state and append-only events"},
+                {"version": 34, "name": "replayable turn records"},
+                {"version": 35, "name": "audit ledger"},
+                {"version": 36, "name": "voice exemplars"},
+                {"version": 37, "name": "media quarantine store"},
+                {"version": 38, "name": "media review chain"},
+                {"version": 39, "name": "persona experiments and exposure ledger"},
             ],
         )
         self.assertEqual(pending_migrations(()), [
@@ -477,6 +527,72 @@ class MemoryTrustStepTests(unittest.TestCase):
         self.assertLessEqual(
             {"scope", "scope_id", "source_trust", "provenance_ref"}, columns
         )
+
+    def test_baseline_adds_the_conversation_column_before_indexing_it(self):
+        """#29: ``POSTGRES_SCHEMA`` replays on every open, before ``_migrate``.
+
+        A database that predates the column would die inside ``__init__``:
+        Postgres resolves an index's columns before it consults ``IF NOT
+        EXISTS``, so the add has to be ordered ahead of the index.
+        """
+
+        statements = [" ".join(sql.split()) for sql in POSTGRES_SCHEMA]
+        alter = next(
+            i
+            for i, sql in enumerate(statements)
+            if sql.startswith("ALTER TABLE relationship_events")
+        )
+        index = next(
+            i
+            for i, sql in enumerate(statements)
+            if "idx_relationship_events_turn" in sql
+        )
+        self.assertLess(alter, index)
+
+    def test_step_33_upgrades_a_legacy_relationship_event_table(self):
+        """A deployed database predates the conversation-scoped replay key.
+
+        The step's ``CREATE TABLE IF NOT EXISTS`` is a no-op on the old table,
+        so without the guarded ``ALTER TABLE`` the four-column index would name
+        a column that does not exist and the upgrade would abort (#29).
+        """
+
+        conn = sqlite3.connect(self.path)
+        self.addCleanup(conn.close)
+        conn.executescript(
+            "CREATE TABLE relationships (character_id TEXT NOT NULL, "
+            "user_id TEXT NOT NULL, affinity DOUBLE PRECISION NOT NULL, "
+            "level INTEGER NOT NULL, interactions INTEGER NOT NULL, "
+            "last_interaction_at DOUBLE PRECISION, "
+            "PRIMARY KEY (character_id, user_id));"
+            "CREATE TABLE relationship_events (id TEXT PRIMARY KEY, "
+            "character_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+            "type TEXT NOT NULL, delta_json TEXT NOT NULL, "
+            "source_turn INTEGER NOT NULL, created_at REAL NOT NULL);"
+            "CREATE UNIQUE INDEX idx_relationship_events_turn "
+            "ON relationship_events(character_id, user_id, source_turn);"
+        )
+        step = next(item for item in migrations.STEPS if item.version == 33)
+        adapter = SqliteMigrationConnection(conn.execute, conn.executescript)
+        step.up(adapter)
+        step.up(adapter)
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(relationship_events)")
+        }
+        self.assertIn("conversation_id", columns)
+        self.assertEqual(
+            [row[2] for row in conn.execute(
+                "PRAGMA index_info(idx_relationship_events_turn)"
+            )],
+            ["character_id", "user_id", "conversation_id", "source_turn"],
+        )
+        insert = (
+            "INSERT INTO relationship_events (id, character_id, user_id, type, "
+            "delta_json, source_turn, conversation_id, created_at) "
+            "VALUES (?, 'c1', 'u1', ?, '{}', 3, ?, 1.0)"
+        )
+        conn.execute(insert, ("ev_a", "promise_kept", "conv-a"))
+        conn.execute(insert, ("ev_b", "conflict", "conv-b"))
 
     def test_columns_exist_and_the_backfill_derives_them_from_meta(self):
         repo = SqliteRepository(self.path)

@@ -29,6 +29,7 @@ from .crypto import CryptoError, tenant_name
 KEY_DIR_ENV = "LARES_KEY_DIR"
 KEY_SUFFIX = ".key"
 KEY_BYTES = 32
+SHRED_SUFFIX = ".shredding"
 
 
 class KeyringError(CryptoError):
@@ -56,6 +57,24 @@ class KeyMaterial:
             len(self.key),
             self.path,
         )
+
+
+@dataclass(frozen=True)
+class ShredHandle:
+    """A key moved out of the live path but not yet deleted.
+
+    Shredding crosses two systems — the filesystem and the audit store — so the
+    key is first renamed to ``<tenant>.key.shredding``. The caller records the
+    event, then calls ``finish_shred``; if the event write fails it calls
+    ``restore_shred`` and the live key is back. A crash between the two steps
+    leaves a ``.shredding`` file that is no longer loadable by tenant and is
+    reported by ``Keyring.list_staged``.
+    """
+
+    tenant_id: str
+    key_id: str
+    path: str
+    staged_path: str
 
 
 class Keyring:
@@ -136,6 +155,90 @@ class Keyring:
                 % (tenant_id, KEY_BYTES, len(key))
             )
         return KeyMaterial(tenant_id=tenant_id, key_id=key_id, key=key, path=path)
+
+    def stage_shred(self, tenant_id: str) -> ShredHandle:
+        """Move a live key out of the loadable path, keeping it recoverable.
+
+        The caller records the shred and then calls ``finish_shred``. If the
+        record fails, ``restore_shred`` puts the key back. Refusing to overwrite
+        an existing ``.shredding`` file matters: a leftover is either a crashed
+        shred or a key whose event was never written, and neither is safe to
+        destroy silently.
+        """
+
+        material = self.load(tenant_id)
+        staged = material.path + SHRED_SUFFIX
+        if os.path.lexists(staged):
+            raise KeyringError(
+                "tenant %r already has a staged shred: %s" % (tenant_id, staged)
+            )
+        try:
+            os.replace(material.path, staged)
+        except OSError as error:
+            raise KeyringError("cannot stage key for tenant %r: %s" % (tenant_id, error))
+        return ShredHandle(
+            tenant_id=tenant_id,
+            key_id=material.key_id,
+            path=material.path,
+            staged_path=staged,
+        )
+
+    def finish_shred(self, handle: ShredHandle) -> None:
+        """Delete a staged key once its shred event is durable."""
+
+        try:
+            os.unlink(handle.staged_path)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise KeyringError(
+                "cannot delete staged key for tenant %r: %s"
+                % (handle.tenant_id, error)
+            )
+
+    def restore_shred(self, handle: ShredHandle) -> None:
+        """Put a staged key back after the shred event could not be written.
+
+        A live key that reappeared at ``handle.path`` after the stage is a new
+        key, not this one: replacing it would destroy material nobody decided
+        to shred. Refusing leaves both files on disk for reconciliation.
+        """
+
+        if os.path.lexists(handle.path):
+            raise KeyringError(
+                "cannot restore staged key for tenant %r: a live key reappeared "
+                "at %s" % (handle.tenant_id, handle.path)
+            )
+        try:
+            os.replace(handle.staged_path, handle.path)
+        except OSError as error:
+            raise KeyringError(
+                "cannot restore staged key for tenant %r: %s"
+                % (handle.tenant_id, error)
+            )
+
+    def shred(self, tenant_id: str) -> str:
+        """Delete one tenant's key and return its key id.
+
+        This is the filesystem half only. Callers that need the recorded fact
+        use :func:`lares.tenant_keys.shred_tenant`, which stages the file, writes
+        the event, and only then deletes it.
+        """
+
+        handle = self.stage_shred(tenant_id)
+        self.finish_shred(handle)
+        return handle.key_id
+
+    def list_staged(self) -> list[str]:
+        """Tenants with a staged shred left behind, likely by a crash."""
+
+        directory = self._directory()
+        suffix = KEY_SUFFIX + SHRED_SUFFIX
+        return sorted(
+            entry[: -len(suffix)]
+            for entry in os.listdir(directory)
+            if entry.endswith(suffix) and entry[: -len(suffix)]
+        )
 
     def list_tenants(self) -> list[str]:
         """Tenant ids that have a key-shaped filename; ``load`` validates one."""
