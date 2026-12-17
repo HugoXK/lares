@@ -194,6 +194,7 @@ def _seed(repo, tag: str):
             "created_at": 1.0,
         }
     )
+    repo.join_scene("scene-" + tag, character, "lead", 1.0)
     repo.append_message(
         {
             "id": "msg-" + tag,
@@ -1549,6 +1550,9 @@ class PostgresEraseStatementsTests(unittest.TestCase):
 
     def test_scenes_are_named_by_a_delete(self):
         self.assertIn("scenes", _postgres_erase_tables())
+
+    def test_scene_members_are_named_by_a_delete(self):
+        self.assertIn("scene_members", _postgres_erase_tables())
 
     def test_inbox_items_are_named_by_a_delete(self):
         self.assertIn("inbox_items", _postgres_erase_tables())

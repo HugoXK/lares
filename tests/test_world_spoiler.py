@@ -10,6 +10,7 @@ import unittest
 
 from lares.app import ApiError, App
 from lares.decision import DECISION_EVENT_TYPE
+from lares.errors import LaresError
 
 SECRET_TEXT = "The duke is dead."
 FACTION_TEXT = "The guild paid the toll."
@@ -215,6 +216,8 @@ class DecisionTests(unittest.TestCase):
         done = [frame for frame in frames if frame["event"] == "done"][0]["payload"]
         self.assertEqual(done["stored"], False)
         self.assertEqual(len(done["world_spoiler"]), 1)
+        self.assertEqual(done["reply"], "")
+        self.assertNotIn("duke", json.dumps(frames, ensure_ascii=False))
         self.assertEqual(decisions(app)[0]["outcome"], "blocked")
         roles = [row["role"] for row in app.repo.list_messages(conversation["id"])]
         self.assertNotIn("assistant", roles)
@@ -235,7 +238,87 @@ class DecisionTests(unittest.TestCase):
         self.assertIn("market", written)
         self.assertNotIn("duke", written)
         self.assertNotIn("lamps", written)
+        done = [frame for frame in frames if frame["event"] == "done"][0]["payload"]
+        self.assertEqual(done["reply"], "The market was busy. ")
+        self.assertNotIn("duke", json.dumps(frames, ensure_ascii=False))
         self.assertEqual(len(decisions(app)), 1)
+
+    def test_a_finalisation_only_hit_never_repeats_the_fact_in_done(self):
+        # A fact the scanner did not see (the hidden set can grow while a turn
+        # streams) is still caught by the authoritative finalisation scan; the
+        # terminal payload must not repeat it.
+        app, _character, conversation = boot("They found the duke dead this morning.")
+        app._stream_spoiler_scanner = lambda _character_id: None
+        frames = list(
+            app.stream_message(conversation["id"], {"text": "What happened?"}).events
+        )
+        done = [frame for frame in frames if frame["event"] == "done"][0]["payload"]
+        self.assertEqual(done["stored"], False)
+        self.assertEqual(len(done["world_spoiler"]), 1)
+        self.assertEqual(done["reply"], "")
+        self.assertNotIn("duke", json.dumps(done, ensure_ascii=False))
+
+
+
+class _FailingGateway(_Gateway):
+    def stream_reply(self, spec, memories, user_text, history=()):
+        yield "They found the duke dead this morning."
+        raise ApiError(502, "model_error", "provider stream failed")
+
+
+def compat_body(conversation):
+    return {
+        "model": "companion",
+        "messages": [{"role": "user", "content": "What happened?"}],
+        "metadata": {"conversation_id": conversation["id"]},
+        "stream": True,
+    }
+
+
+class _ChunkedGateway(_Gateway):
+    def stream_reply(self, spec, memories, user_text, history=()):
+        yield "They found the duke dead "
+        yield "this morning."
+
+
+class CompatStreamTests(unittest.TestCase):
+    def test_a_blocked_reply_is_refused_before_the_first_delta(self):
+        app, character, conversation = boot("They found the duke dead this morning.")
+        app.openai_models["companion"] = character["id"]
+        with self.assertRaises(LaresError) as caught:
+            app.open_chat_completions_stream(compat_body(conversation), {})
+        error = caught.exception
+        self.assertEqual((error.status, error.code), (422, "world_spoiler"))
+        self.assertNotIn("duke", json.dumps(error.extra, ensure_ascii=False))
+        roles = [row["role"] for row in app.repo.list_messages(conversation["id"])]
+        self.assertNotIn("assistant", roles)
+        self.assertEqual(decisions(app)[0]["outcome"], "blocked")
+
+    def test_a_provider_error_settlement_keeps_the_502(self):
+        app, character, conversation = boot("unused")
+        app.gateway = _FailingGateway("unused")
+        app.openai_models["companion"] = character["id"]
+        with self.assertRaises(LaresError) as caught:
+            app.open_chat_completions_stream(compat_body(conversation), {})
+        self.assertEqual((caught.exception.status, caught.exception.code), (502, "model_error"))
+        self.assertEqual(decisions(app)[0]["outcome"], "blocked")
+
+    def test_an_aborted_settlement_keeps_the_abort(self):
+        app, character, conversation = boot("unused")
+        app.gateway = _ChunkedGateway("unused")
+        app.openai_models["companion"] = character["id"]
+        checks = []
+
+        def abort_check():
+            checks.append(1)
+            return len(checks) >= 2
+
+        handle = app.open_chat_completions_stream(
+            compat_body(conversation), {}, abort_check=abort_check
+        )
+        self.assertTrue(handle.meta["aborted"])
+        self.assertEqual(list(handle.events), [])
+        self.assertEqual(decisions(app)[0]["outcome"], "blocked")
 
 
 if __name__ == "__main__":

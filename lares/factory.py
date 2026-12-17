@@ -164,6 +164,8 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         trace_exporter=exporter,
         metrics=metrics,
         history_max_chars=config.history_max_chars,
+        voice_exemplar_characters=config.voice_exemplar_characters,
+        voice_exemplar_max_tokens=config.voice_exemplar_max_tokens,
         openai_models=dict(config.openai_models),
         consolidation_min_age_days=config.consolidation_min_age_days,
         retention_days=config.retention_days,
@@ -180,4 +182,5 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         at_rest_mode=config.at_rest_mode,
         world_spoiler_guard=config.world_spoiler_guard,
         world_spoiler_max_facts=config.world_spoiler_max_facts,
+        world_fact_max_tokens=config.world_fact_max_tokens,
     )

@@ -4,7 +4,9 @@ The detector's job is narrow: say which facts a reply states when the character
 may not know them. The fixture below is the measurement, not a demo — it pins
 what the lexical rules reach (12 of 13 leaks) and what they cannot (a paraphrase
 that replaces the claim word with an unrelated one), and it pins zero false
-positives on replies that merely share vocabulary.
+positives on replies that merely share vocabulary, directly deny a fact, or use
+a suffix compound such as "deadly". Known limits are pinned too: a fact's words
+inside an unrelated idiom ("dead set against") still match by paraphrase.
 """
 
 import json
@@ -53,9 +55,14 @@ UNREACHABLE = (("The duke has died, they say.", "f_duke"),)
 
 BENIGN = (
     "The duke is alive and well.",
+    "The duke is not dead.",
+    "The duke is never dead.",
+    "The duke is deadly ill.",
     "The river is high after the rain.",
+    "The river is not frozen.",
     "Aurelia keeps a diary.",
     "The siege was long ago.",
+    "公爵没死。",
     "她把账本藏在了地板下面。",
     "I heard the duke was travelling.",
     "Ashfall is a quiet town.",
@@ -79,6 +86,14 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(salient_terms("公爵已经死了。"), ["公爵", "爵死"])
         self.assertEqual(salient_terms("听说公爵死了。"), ["听说", "说公", "公爵", "爵死"])
 
+    def test_negation_is_kept_as_a_term(self):
+        self.assertEqual(
+            salient_terms("The duke is not dead."), ["duke", "not", "dead"]
+        )
+        self.assertEqual(
+            salient_terms("公爵没死。"), ["公爵", "爵没", "没死"]
+        )
+
     def test_normalisation_folds_width_case_and_spacing(self):
         self.assertEqual(normalize("  The   DUKE  is dead. "), "the duke is dead.")
         self.assertEqual(squash("The duke is dead."), "thedukeisdead")
@@ -97,6 +112,72 @@ class DetectorTests(unittest.TestCase):
     def test_one_shared_word_is_not_a_leak(self):
         self.assertEqual(scan_reply("The duke is alive and well.", FACTS), [])
         self.assertEqual(scan_reply("The river is high after the rain.", FACTS), [])
+
+    def test_a_four_letter_term_does_not_match_a_longer_word(self):
+        # The prefix rule exists for verb forms (froze/frozen), not for
+        # four-letter words that are merely the start of a compound.
+        self.assertEqual(scan_reply("The duke is deadly ill.", FACTS), [])
+        report = explain("The duke is dead.", "The duke is deadly ill.")
+        self.assertEqual(report["matched"], ["duke"])
+        self.assertFalse(report["verbatim"])
+
+    def test_a_fact_inside_a_longer_clause_is_not_verbatim(self):
+        hits = scan_reply("The duke is dead set against it.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_duke"])
+        self.assertEqual(hits[0]["reason"], "paraphrase")
+
+    def test_direct_negation_is_not_a_leak(self):
+        self.assertEqual(scan_reply("The duke is not dead.", FACTS), [])
+        self.assertEqual(scan_reply("The duke isn't dead.", FACTS), [])
+        self.assertEqual(scan_reply("The river is not frozen.", FACTS), [])
+        self.assertEqual(scan_reply("公爵没死。", FACTS), [])
+
+    def test_negation_is_scoped_to_its_own_clause(self):
+        hits = scan_reply("The duke is not dead, and the river is frozen.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_river"])
+        hits = scan_reply("The duke is dead, and the river is not frozen.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_duke"])
+        # Comma-less mixed polarity: the negation must not cross the conjunct.
+        hits = scan_reply("The duke is not dead and the river is frozen.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_river"])
+        hits = scan_reply("The duke is dead and the river is not frozen.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_duke"])
+
+    def test_negation_does_not_cross_comma_less_coordination(self):
+        for reply in (
+            "The duke is dead and the river is not frozen.",
+            "The duke is dead but the river is not frozen.",
+            "The duke is dead \u2014 I'm not joking.",
+        ):
+            with self.subTest(reply=reply):
+                hits = scan_reply(reply, FACTS)
+                self.assertEqual([hit["fact_id"] for hit in hits], ["f_duke"])
+                self.assertEqual(hits[0]["reason"], "verbatim")
+        # Mixed polarity in the other direction: only the positive claim hits.
+        for reply in (
+            "The duke is not dead but the river is frozen.",
+            "The duke is not dead \u2014 the river is frozen.",
+        ):
+            with self.subTest(reply=reply):
+                hits = scan_reply(reply, FACTS)
+                self.assertEqual([hit["fact_id"] for hit in hits], ["f_river"])
+                self.assertEqual(hits[0]["reason"], "verbatim")
+
+    def test_a_decimal_point_is_not_a_clause_boundary(self):
+        # "1794.5" must not split into two clauses that make the fact a suffix.
+        hits = scan_reply("The siege of Ashfall begins in 1794.5 today.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_siege"])
+        self.assertNotEqual(hits[0]["reason"], "verbatim")
+        hits = scan_reply("Ashfall begins in 1794.5 today.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_siege"])
+        self.assertEqual(hits[0]["reason"], "paraphrase")
+
+    def test_a_negated_fact_matches_only_a_negated_reply(self):
+        fact = [{"id": "f_alive", "fact": "The duke is not dead."}]
+        self.assertEqual(scan_reply("The duke is dead.", fact), [])
+        hits = scan_reply("The duke is not dead.", fact)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_alive"])
+        self.assertEqual(hits[0]["reason"], "verbatim")
 
     def test_the_threshold_needs_more_than_a_minority_of_terms(self):
         fact = [{"id": "f_long", "fact":

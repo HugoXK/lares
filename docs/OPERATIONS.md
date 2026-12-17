@@ -24,7 +24,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_SCOPE_WEIGHTS` | unset | JSON object of retrieval scope -> weight, merged over `conversation 1.0, character 1.0, user_profile 0.8, world 0.6`. Every key must be a scope and every weight must satisfy `0 < w <= 1`; anything else raises at startup, so a typo cannot silently rank with the defaults. The ceiling is deliberate: a weight is relative emphasis between scopes, not an absolute score, so raising one scope above 1.0 would mean nothing while making the other three look de-emphasised; lower the scopes you want to demote instead. `App(scope_weights=...)` wins over the variable for that app and is fixed for its lifetime; without it the variable is re-read on each retrieval, so an operator can change the knob without a restart (an invalid value then raises on the read rather than at startup). Ties at equal fused rank, score and creation time fall back to the fixed order conversation > character > user_profile > world, and only then to the memory id. |
 | `LARES_RERANK` | `off` | `off` or `lexical`; reranks only the fused top 20 with a 0.25s budget and falls back to fusion order on any failure |
 | `LARES_MMR_LAMBDA` | unset | `off` or a number in `[0, 1]`; greedy MMR over the fused top 32, where `1` is pure relevance and `0` pure diversity |
-| `LARES_WORLD_SPOILER_GUARD` | `block` | output-side knowledge guard (#30). `off` never reads the hidden world facts, `audit` records a `world_spoiler` decision and delivers, `block` withholds a reply that states a fact this character may not know (`422 world_spoiler`, fact ids only). Any other value raises at startup, so a typo cannot silently disable the guard. Inert — no read, no scan, no decision — when the tenant has no hidden facts. The scan is lexical: a paraphrase that replaces every content word with a synonym is not caught. On the streaming path `block` also scans every delta and stops the wire, but text already emitted cannot be un-sent, so the turn is left unstored and the `done` frame reports the hits. |
+| `LARES_WORLD_SPOILER_GUARD` | `block` | output-side knowledge guard (#30). `off` never reads the hidden world facts, `audit` records a `world_spoiler` decision and delivers, `block` withholds a reply that states a fact this character may not know (`422 world_spoiler`, fact ids only). Any other value raises at startup, so a typo cannot silently disable the guard. Inert — no read, no scan, no decision — when the tenant has no hidden facts. The scan is lexical: a paraphrase that replaces every content word with a synonym is not caught. On the native SSE streaming path `block` also scans every delta and stops the wire before a leaking delta is emitted, but text already emitted cannot be un-sent, so the turn is left unstored, the `done` frame reports the hits and its `reply` carries only the clean prefix that reached the wire. The OpenAI-compatible stream buffers the whole reply and refuses a blocked one (422 `world_spoiler`) before its first delta. |
 | `LARES_WORLD_SPOILER_MAX_FACTS` | `500` | upper bound on the hidden facts one reply is scanned against; must be at least `1`. A truncation is recorded as `hidden_count` vs `scanned_count` in the decision, never silent. |
 | `LARES_LOG_LEVEL` | `INFO` | log level |
 | `LARES_LOG_JSON` | `true` | JSON logs |
@@ -79,6 +79,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_VOICE_EXEMPLAR_CHARACTERS` | unset | character ids reviewed for prompt voice exemplars; empty is prompt-only |
+| `LARES_VOICE_EXEMPLAR_MAX_TOKENS` | `256` | cap for the rendered exemplar blocks of one turn |
+| `LARES_WORLD_FACT_MAX_TOKENS` | `512` | token budget for a turn's world-knowledge section; `0` keeps the section off |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
@@ -358,6 +361,11 @@ stored only as a scrypt digest; after the deadline auth answers `401 key_expired
 (distinct from `invalid_key` and `key_revoked`). `lares keys rotate --prefix <p>
 --overlap 3600` stores the replacement first, then keeps the predecessor valid
 for one hour (`--overlap 0` revokes immediately).
+
+`world:read` is the scope for `GET /v1/worlds/:worldId/facts` (#30): a key that
+may chat does not inherit the operator's view of a world bible, whose rows
+include `private` and `secret` fact text. A session principal needs the `admin`
+role for the same route, and a world in another tenant answers `404`.
 
 **Who may mint keys: the CLI, and that is admin by construction.** There is no
 separate admin principal in v1 — `lares keys …` runs in the operator's own shell
@@ -950,6 +958,29 @@ serialised. Call sites do not change: every existing `log_event(...)` is
 covered. `lares.tracing` applies the `traces` policy to span names and
 attributes, on top of the older secret/e-mail/phone rules, so a span attribute
 keeps at most the last four characters of a card, government id, or IBAN.
+
+`lares audit pii` is a **post-hoc scanner, not a guarantee**. It runs the same
+detectors over data that was already emitted and prints residual counts per
+class; the exit status is `1` when anything remains.
+
+```sh
+# Scan a JSONL access/application log (stdin is the default).
+lares audit pii --surface logs --input /var/log/lares.jsonl --since 2026-12-01
+
+# Scan stored turn traces (span attributes and prompt previews).
+lares audit pii --surface traces --since 2026-12-01 --json
+
+# Re-measure the committed corpora: recall per class and false-positive rate.
+lares audit pii --corpus
+```
+
+The scanner never prints the matched value or the field that contained it, only
+the class and a count, so an audit run does not become a new place PII is
+printed. The committed corpora are
+`tests/fixtures/pii_positive.jsonl` (per-class recall) and
+`tests/fixtures/pii_benign.jsonl` (order numbers, fictional 555 numbers,
+timestamps, ISO dates, and near-miss checksums); `--corpus` fails below 95%
+recall for any class or at 2% false positives or above.
 
 Detection is regular-expression and checksum work only: no model call, no
 network, and no new dependency. It is layered detection, not a guarantee.
@@ -1669,6 +1700,22 @@ lares audit turn conv_abc:3
 lares audit turn conv_abc:3 --tenant acme --json
 ```
 
+### Persona
+
+`lares audit persona --turn <id> [--tenant T] [--json]` explains the canon
+gate for one turn from its stored trace: the rules evaluated, the rules hash,
+each candidate's outcome, violations and severities, regeneration attempts,
+and whether a greeting fallback was used. Only rule ids, hashes and counts are
+printed; reply text never appears. Traces predating `canon.evaluate` spans are
+marked `[legacy trace: violated rules only]` rather than claiming full rule
+coverage. `--tenant` defaults to `LARES_TENANT_ID` then `default`; a missing
+turn and another tenant's turn both exit `2` with the same message.
+
+```bash
+lares audit persona --turn conv_abc:3
+lares audit persona --turn conv_abc:3 --tenant acme --json
+```
+
 ### Cache
 
 `lares audit cache [--tenant T] [--json]` prints the embedding and retrieval
@@ -1688,11 +1735,9 @@ lares audit cache --tenant acme --json
 
 `decision.recorded` events are the audit trail the application logs are not: one
 13-field record per consequential action, appended to the existing `events`
-journal, so no table and no `SCHEMA_VERSION` bump are involved. Three actions
-are written today — `memory_write` (the write really happened; recorded after the
-rows are saved), `retrieval` (which memories the model was allowed to see), and
-`safety_refusal` (a message the policy blocked, recorded before the 403 leaves
-the service).
+journal, so no table and no `SCHEMA_VERSION` bump are involved. Actions
+include `memory_write`, `retrieval`, and `safety_refusal`; `voice_exemplars`
+records which consented exemplars an opted-in turn may see, and at what cost.
 
 Each record carries `tenant_id`, `actor`, `action`, `subject`, `inputs_hash`,
 `policy_version`, `model_version`, `scores`, `outcome`, `trace_id`,
@@ -1706,7 +1751,9 @@ provenance, not deduplication.
 ```bash
 # One line per record: time, action, tenant, outcome, subject, inputs, trace.
 lares audit decisions
+lares audit decisions --action voice_exemplar_promoted --json
 lares audit decisions --action retrieval --since 2026-12-01
+lares audit decisions --action voice_exemplars --json
 lares audit decisions --tenant default --limit 50 --json
 # Every decision of one turn: binds through the turn's trace id, not the key.
 lares audit decisions --turn conv_abc:3
@@ -1718,6 +1765,28 @@ rows (5000) and the footer reports how many were scanned, so a capped scan is
 visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
+
+### Audit chain verification and export
+
+`lares audit verify [--from N] [--to N] [--json]` walks the audit ledger over a
+global sequence range and checks each tenant's hash chain. Exit `0` means the
+requested range verifies, `1` means the chain is broken or the requested first
+row is missing (`first_divergence` names `gap`, `orphan`, or `hash_mismatch`),
+and `2` is a usage error (`--from` below 1 or `--to` before `--from`). `--json`
+prints one report object: `ok`, `count`, `first_seq`, `last_seq`, `last_hash`,
+`tenants`, and `first_divergence`.
+
+`lares audit export [--from N] [--to N] --out PATH [--json]` writes JSONL rows
+to `PATH` plus an adjacent `PATH.manifest.json`, both mode `0600`. The manifest
+pins `first_seq`, `last_seq`, `last_hash`, and `count`; a mid-chain bundle
+starts at a non-genesis `first_seq` and carries that anchor in place of the
+full history, so verification checks the bundle against the manifest rather
+than expecting `GENESIS`. A deletion at the requested `--from` boundary is
+rejected with exit `1` before any output is created, and a bundle that does not
+verify is removed rather than left behind. Write failures exit `2`. Rows after
+the last returned row (a truncated tail) cannot be detected from the range
+alone without an external anchor; signed anchors remain the separate #47
+follow-up.
 
 ### Persona version operations
 
@@ -1732,6 +1801,174 @@ refuses a character outside it with `character_not_found`; without either the
 character's own tenant is used and recorded on the decision. Rollback never
 rewrites history; ongoing conversations keep their pins until explicitly
 upgraded.
+
+### Drift alarm bench (P23c)
+
+`lares bench drift` injects out-of-character turns into a character's own voice
+and reports alarm latency, recall against the card's three-turn window, false
+alarms over scored quiet turns (stable turns after the baseline), and the creep
+the alarm misses. Offline, model-free.
+
+### World knowledge inspection
+
+`lares world show --world <id> [--character <id>] [--as-of EPOCH] [--tenant
+TENANT] [--json]` prints one world and its facts in timeline order, with each
+fact's `visibility` and `valid_from`/`valid_to`. With `--character` it also
+resolves that character's knowledge at `--as-of` (default: now) through the
+same `can_know` rule the prompt guard uses, and prints the `character_knowledge`
+edge — `knows` or `revoked`, with its `source` — beside the verdict. A world in
+another tenant is reported as `world_not_found` and an unknown character as
+`character_not_found` (exit `2`), so an id can neither probe across tenants nor
+read as "knows nothing".
+
+The output carries the fact text itself, including `private` and `secret` rows:
+it is an operator read of the local store, so do not pipe it into shared logs or
+tickets.
+
+### Voice profile and exemplars
+
+`lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
+prints the seven-feature vector over consented exemplars (card voice fields
+when empty) and, with `--reply`, the `score_style` similarity and top
+mismatches. `lares voice exemplars --character <id> --scene <tag> [--k N]
+[--token-budget N] [--tenant T] [--json]` lists consented picks with reason,
+cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
+exit `2` `character_not_found` otherwise, escape control characters, and read
+only.
+
+### Persona experiments
+
+Admins define immutable A/B definitions with `POST /v1/characters/:id/experiments`
+(2-20 weighted arms naming versions owned by that character) and list them with
+`GET` at the same path. Identical replays return the stored row; changing arms or
+salt under an existing name is a 409. The first definition appends one
+`persona_experiment_created` `decision.recorded` event, visible through
+`lares audit decisions --action persona_experiment_created`. Start a
+conversation with `"experiment": "<name>"` to pin its assigned arm version and
+record one exposure plus a `persona_exposure_recorded` decision record; admins
+read the ledger through `GET /v1/characters/:id/experiments/:name/exposures`.
+
+## Multi-character scenes (P30a, #33)
+
+A scene is a conversation with a cast. `scenes` holds the conversation, an
+optional world id and a `round_robin` or `user_directed` policy; `scene_members`
+holds the cast in join order. Both tables arrive through the forward-only
+migration and are mirrored by the SQLite, Postgres and in-memory adapters.
+
+`POST /v1/scenes/{sceneId}/turns` takes `text` and, for a `user_directed` scene,
+an explicit `character_id`:
+
+```
+$ curl -s -X POST localhost:8787/v1/scenes/scene_1/turns \
+    -H 'authorization: Bearer ...' -H 'content-type: application/json' \
+    -d '{"text": "Good evening."}' | jq '{speaker, participants, turn_policy}'
+{
+  "speaker": {"character_id": "lar_a", "name": "Aurelia", "role": "lead"},
+  "participants": [
+    {"character_id": "lar_a", "name": "Aurelia", "role": "lead"},
+    {"character_id": "lar_b", "name": "Bram", "role": "cast"}
+  ],
+  "turn_policy": "round_robin"
+}
+```
+
+`round_robin` starts after the most recent assistant speaker named by
+`meta.speaker`; if that member is no longer in the cast, it restarts at the
+first current member. A later joiner is appended in join order. `user_directed`
+requires `character_id` and refuses an outsider with 400. Every stored message
+carries `meta.speaker`, so attribution survives a restart and the next
+deterministic turn is unchanged.
+
+Only the speaker's persona and memory scope are retrieved and written; another
+cast member's retrieval does not see the private relic, which the contract test
+asserts by running two characters through retrieve. The scene's
+`conversation_id` is the shared transcript, so the existing conversation export
+still carries it and the DSAR erase drops scenes and cast rows with the
+conversation.
+
+## Tamper-evident audit ledger
+
+`audit_ledger` (schema v24) is an append-only hash chain over security-relevant
+events. It is not a second event log: the events and moderation rows remain the
+records operators query, and the ledger is the evidence that a record was not
+deleted or edited afterwards.
+
+A row is `(seq, tenant_id, event_type, actor, payload_json, prev_hash, hash,
+created_at)`. `seq` is global and adapter-native, while each tenant has its own
+chain: `prev_hash` is that tenant's previous `hash`, or `GENESIS` for its first
+row. The hash binds `prev_hash` and the canonical JSON of the other fields, so
+changing a payload, actor, or timestamp changes the hash and every later hash
+that follows it.
+
+Three existing security paths are chained:
+
+| event_type | Source | Actor | Payload |
+| --- | --- | --- | --- |
+| `auth.failure` | a `401` from `_authenticate` | `anonymous` | `code` only |
+| `moderation.decision` | every `append_moderation` caller: report, block, output screening, self-harm support | the report's `reporter_id` (identifier-shaped, otherwise a `sha256:` digest) | `moderation_id`, `action`, `content_type`, `content_id`, `labels` |
+| `billing.webhook` | the stored `billing.webhook` event | the provider, e.g. `stripe` | `record_id`, provider `event_id`, type, `duplicate` |
+
+The projections are allowlists. Message text, request bodies, headers, tokens,
+and the free-text moderation `reason` never enter the ledger. An authentication
+failure has no verified tenant, so it is chained under the explicit
+`unauthenticated` sentinel rather than guessed from the rejected token.
+
+Every projected string is identifier-shaped or a digest. Identifier-shaped means
+one run of `[A-Za-z0-9._:+-]` starting with a letter or digit: digests, UUIDs,
+timestamps, opaque ids and already-tokenized `sha256:<hex>` values pass unchanged.
+Anything else -- caller `reporter_id` prose or a display name, an email address
+or URL in a `label`, free-text `content_id`, a provider field containing spaces
+-- is stored as `sha256:<hex>` of its UTF-8 text. The raw value stays in the
+erasable `moderation_logs` row (or webhook event) and only the id or digest
+reaches the immortal ledger; an already-hashed token is never hashed twice.
+The repository rejects a non-identifier `actor` as a second line of defence, so
+no caller can write prose into that column by bypassing the projection.
+
+Moderation and block writes commit together with their ledger row, as do a
+payment webhook's subscription/transaction state, its `billing.webhook` event
+and the ledger row, and a traced event's event, outbox pointer and ledger row.
+Either both halves land or neither does: SQLite and Postgres reuse the caller's
+transaction for the audit append, and the in-memory adapter snapshots the same
+collections. The `401` path is the exception by design: the request is already
+refused, so a broken ledger is logged at error level and the denial is still
+returned.
+
+The `401` path also has an accepted cost: every failed authentication appends
+one `auth.failure` row to the shared `unauthenticated` chain, with no sampling
+or in-process rate limit. An unauthenticated attacker can therefore grow that
+chain and contend for the global `seq`; operators should rate-limit `401`
+responses at the gateway. Dropping rows would lose evidence of a probe, so
+sampling or partitioning the unauthenticated chain is a follow-up on #47.
+
+```bash
+# Verify the whole chain, or a range. Exit 0 is clean, 1 is broken, 2 is usage.
+lares audit verify
+lares audit verify --from 1200 --to 1300 --json
+
+# Write JSONL rows plus `<path>.manifest.json`; both are 0600.
+lares audit export --out /secure/audit-2026-12-08.jsonl
+lares audit export --from 1200 --to 1300 --out /secure/audit-range.jsonl --json
+```
+
+`verify` reports the first divergence as `seq`, `reason`, and detail. The
+reasons are ordered and precise: `gap` (a sequence number is missing), `orphan`
+(the row's `prev_hash` does not name the previous row in its tenant chain), and
+`hash_mismatch` (the stored row no longer hashes to its `hash`). A range that
+starts at `--from > 1` is anchored by its first row; a whole-chain check starts
+at `GENESIS`.
+
+`export` re-reads the file it wrote and verifies that copy before printing
+success. A bundle that does not verify is removed, including its manifest. The
+manifest (`first_seq`, `last_seq`, `last_hash`, `count`, `generated_at`) lets an
+auditor re-verify a mid-chain range from the files alone, without the service or
+its database.
+
+Retention never prunes the ledger: `prune_events` is pinned by a test to leave
+it untouched. The DSAR inventory records `audit_ledger` as a reasoned erase and
+export exemption (append-only evidence carrying ids and hashes, not subject
+text). Signed daily anchors, external object-store copies, monthly
+partitioning, and the nightly verification job are follow-ups on #47, not part
+of this slice.
 
 ## Evidence bundles
 
@@ -2137,6 +2374,9 @@ lares audit memory --user u1 --json
 
 # Labelled-set gate: topic precision, undo, and pattern accuracy.
 lares bench --suite controls
+
+# Memory suite: seeded recall/abstention world; --report archives the JSON.
+lares bench memory --seed 7 --report /tmp/mem.json
 ```
 
 `memory_patterns` is a tenant/user row with a unique `(tenant_id, user_id,
@@ -2397,7 +2637,15 @@ the same care as the token store.
 `trust`, `intimacy`, `tension`, and legacy affinity fields plus a deterministic
 `decayed` view computed at the server clock `as_of` and the newest decoded
 events (`events_total` counts the full log, `limit` defaults to 20 and is bounded
-to 0–200).
+to 0–200). The same read model is available to operators offline:
+
+```sh
+lares relationships show --character <id> [--user keeper] [--limit 20]
+lares relationships show --character <id> --now 1700000000 --json
+```
+
+`--tenant` verifies that the character belongs to the named tenant. The CLI
+reads without writing a relationship row; `--json` emits the exact API payload.
 
 ## Data subject requests (DSAR)
 
