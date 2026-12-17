@@ -137,6 +137,40 @@ Character summary
 
 **Responses**: `200`, `404`
 
+## PATCH /v1/characters/{characterId}
+
+Edit a Lar
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`, `422`
+
+## GET /v1/characters/{characterId}/experiments
+
+List persona experiments
+
+Admin-only. One character's immutable experiment definitions in creation order.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
+
+## POST /v1/characters/{characterId}/experiments
+
+Define a persona experiment
+
+Admin-only. Idempotent for an identical definition; changing arms or salt under the same name answers 409. Every arm names a persona version owned by the character.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `201`, `400`, `403`, `404`, `409`
+
 ## GET /v1/characters/{characterId}/memories
 
 List relics
@@ -162,6 +196,18 @@ Write one relic with turn provenance
 - `characterId` in `path` (required)
 
 **Responses**: `201`, `400`, `404`
+
+## POST /v1/characters/{characterId}/persona/upgrade
+
+Preview or apply a bulk persona upgrade
+
+Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`
 
 ## GET /v1/conversations
 
@@ -710,4 +756,14 @@ Forget a relic as an agent tool
 Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.
 
 **Responses**: `200`, `400`, `403`
+
+## GET /v1/worlds/{worldId}/facts
+
+One world's facts for the caller's tenant (operator read)
+
+**Parameters**
+
+- `worldId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
 

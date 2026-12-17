@@ -207,6 +207,13 @@ class Config:
     #: One token budget for the whole turn (persona/canon, relics, history and
     #: the user turn). ``None`` keeps the legacy ``history_max_chars`` cap.
     context_budget_tokens: Optional[int] = None
+    #: #27 P24c: characters opted into prompt exemplar injection; empty keeps
+    #: every prompt prompt-only. Rollout is an explicit per-character review.
+    voice_exemplar_characters: Tuple[str, ...] = ()
+    voice_exemplar_max_tokens: int = 256
+    #: Token budget one turn's world-knowledge section may spend (#30 P27b).
+    #: ``0`` keeps the section off; the default fits a few dozen short facts.
+    world_fact_max_tokens: int = 512
     openai_models: Tuple[Tuple[str, str], ...] = ()
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
@@ -347,6 +354,11 @@ class Config:
             otlp_headers=_env_headers("LARES_OTLP_HEADERS"),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
             context_budget_tokens=_env_int("LARES_CONTEXT_BUDGET_TOKENS", 0) or None,
+            voice_exemplar_characters=_env_list("LARES_VOICE_EXEMPLAR_CHARACTERS"),
+            voice_exemplar_max_tokens=max(
+                0, _env_int("LARES_VOICE_EXEMPLAR_MAX_TOKENS", 256)
+            ),
+            world_fact_max_tokens=_env_int("LARES_WORLD_FACT_MAX_TOKENS", 512),
             openai_models=_env_str_map("LARES_OPENAI_MODELS"),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(
