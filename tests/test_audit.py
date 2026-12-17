@@ -1,5 +1,6 @@
 """P44 (#47): the pure audit hash chain and its verification reasons."""
 
+import hashlib
 import json
 import unittest
 
@@ -7,6 +8,9 @@ from lares.audit import (
     GENESIS,
     MAX_AUDIT_PAYLOAD_BYTES,
     entry_hash,
+    is_ledger_token,
+    ledger_token,
+    ledger_token_or_none,
     make_entry,
     payload_json,
     payload_problem,
@@ -348,6 +352,47 @@ class PayloadContractTests(unittest.TestCase):
 
     def test_a_non_string_key_is_refused(self):
         self.assertIn("keys must be strings", payload_problem({1: "a"}))
+
+    def test_an_email_or_url_is_refused_as_a_payload_string(self):
+        for value in ("alice@example.com", "https://example.com/a?b=c", "a=b"):
+            with self.subTest(value=value):
+                self.assertFalse(is_ledger_token(value))
+                problem = payload_problem({"value": value})
+                self.assertIsNotNone(problem)
+                self.assertIn("prose", problem)
+
+    def test_ledger_token_keeps_identifiers_and_existing_digests(self):
+        digest = "sha256:" + "a" * 64
+        for value in (
+            "user_1",
+            "conv_ab12:3",
+            "2026-12-14T06:08:58Z",
+            "harassment",
+            "system:canon",
+            digest,
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(is_ledger_token(value))
+                self.assertEqual(ledger_token(value), value)
+
+    def test_ledger_token_hashes_prose_email_and_url(self):
+        for value in (
+            "Alice Smith, alice@example.com",
+            "alice@example.com",
+            "https://example.com/u/1",
+            "the user said hello",
+        ):
+            with self.subTest(value=value):
+                expected = "sha256:" + hashlib.sha256(
+                    value.encode("utf-8")
+                ).hexdigest()
+                self.assertFalse(is_ledger_token(value))
+                self.assertEqual(ledger_token(value), expected)
+
+    def test_ledger_token_or_none_only_keeps_missing_fields_null(self):
+        self.assertIsNone(ledger_token_or_none(None))
+        self.assertEqual(ledger_token_or_none("msg_1"), "msg_1")
+        self.assertTrue(ledger_token_or_none("two words").startswith("sha256:"))
 
 
 if __name__ == "__main__":

@@ -3449,6 +3449,72 @@
           }
         }
       }
+    },
+    "/v1/scenes/{sceneId}/turns": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Run a scene turn",
+        "description": "Selects the next speaker with the scene turn policy and runs one turn. The reply carries the selected speaker, the participant list and the scene turn policy; the shared transcript stores the speaker on every message.",
+        "parameters": [
+          {
+            "name": "sceneId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "character_id": {
+                    "type": "string",
+                    "description": "Required by a user_directed scene; must be a member of the cast. A non-string value is a 400."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Scene reply with speaker, participants and turn policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SceneTurnReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request: missing or non-string text, non-string character_id, unknown turn policy, empty cast, a character outside the cast, or a user_directed scene without character_id (bad_request)"
+          },
+          "402": {
+            "description": "Budget exhausted (quota_exceeded)"
+          },
+          "403": {
+            "description": "Policy blocked, including residency_mismatch"
+          },
+          "404": {
+            "description": "Scene not found in this tenant, or the selected speaker is not a character in this tenant (not_found)"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3855,6 +3921,99 @@
           },
           "turn": {
             "type": "integer"
+          }
+        }
+      },
+      "SceneParticipant": {
+        "type": "object",
+        "description": "One cast member shown on a scene turn.",
+        "required": [
+          "character_id",
+          "name",
+          "role"
+        ],
+        "properties": {
+          "character_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "SceneTurnReply": {
+        "type": "object",
+        "description": "A scene turn reply with the selected speaker, the scene cast and the turn policy that selected the speaker.",
+        "required": [
+          "reply",
+          "engine",
+          "citations",
+          "grounding",
+          "speaker",
+          "participants",
+          "turn_policy"
+        ],
+        "properties": {
+          "reply": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          },
+          "grounding": {
+            "$ref": "#/components/schemas/Grounding"
+          },
+          "memories_used": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "memory_written": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "critic": {
+            "type": "object",
+            "nullable": true
+          },
+          "relationship": {
+            "type": "object",
+            "nullable": true
+          },
+          "extraction": {
+            "type": "object",
+            "nullable": true
+          },
+          "turn": {
+            "type": "integer"
+          },
+          "speaker": {
+            "$ref": "#/components/schemas/SceneParticipant"
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SceneParticipant"
+            }
+          },
+          "turn_policy": {
+            "type": "string",
+            "enum": [
+              "round_robin",
+              "user_directed"
+            ]
           }
         }
       },

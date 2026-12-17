@@ -39,6 +39,7 @@ from urllib.parse import urlsplit
 from .audit import (
     GENESIS,
     MAX_AUDIT_FIELD_CHARS,
+    is_ledger_token,
     make_entry,
     payload_problem,
 )
@@ -3021,6 +3022,10 @@ def _audit_entry_value(
                 "audit entry %s is %d chars, cap is %d"
                 % (name, len(value), MAX_AUDIT_FIELD_CHARS)
             )
+    if not is_ledger_token(actor):
+        raise BadRequest(
+            "audit entry actor must be an identifier or hash, not prose"
+        )
     if not isinstance(payload, Mapping):
         raise BadRequest("audit entry payload must be an object")
     problem = payload_problem(payload)
@@ -3441,6 +3446,14 @@ class Repository(Protocol):
         self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
     ) -> bool: ...
     def world_facts_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
+    def world_facts_hidden_for(
         self,
         character_id: str,
         as_of: float,
@@ -4987,6 +5000,33 @@ class InMemoryRepository(
                 and _fact_known(fact, bool(
                     (edge := self.character_knowledge.get((character_id, fact["id"])))
                     and edge["knows"]), moment)]
+        return _timeline_order(rows)
+
+    def world_facts_hidden_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """The complement of :meth:`world_facts_for` (#30 P27e).
+
+        The output guard needs the facts a character may *not* know, and it
+        must never be the set-difference of two queries computed elsewhere:
+        the same rule, applied to the same rows, is what keeps the two sides
+        from drifting apart.
+        """
+
+        moment = float(as_of)
+        rows = []
+        for fact in self.world_facts.values():
+            if not self._world_visible(fact, tenant_id, world_id):
+                continue
+            edge = self.character_knowledge.get((character_id, fact["id"]))
+            if _fact_known(fact, bool(edge and edge["knows"]), moment):
+                continue
+            rows.append(copy.deepcopy(fact))
         return _timeline_order(rows)
 
     def save_state(self, state: LarState) -> None:
@@ -7474,24 +7514,48 @@ class InMemoryRepository(
         pointer in one transaction, and an adapter cannot claim that pair is
         atomic while only half of it rolls back. Relationships joined for #29:
         a reset writes state, reset event and audit decision in one transaction,
-        so a failed audit must not leave the first two behind. Other
-        InMemoryRepository writes (characters, conversations, memories, ...)
-        are still outside this journal.
+        so a failed audit must not leave the first two behind. Moderation,
+        blocks, subscriptions, transactions, webhook events/deliveries, jobs
+        and the audit ledger joined for #47 review F3: a moderation or block
+        write, a payment webhook and its ledger row, and a traced event's audit
+        row are each one unit on this adapter too. Other InMemoryRepository
+        writes (characters, conversations, memories, ...) are still outside
+        this journal.
         """
 
         with self._outbox_lock:
-            events = copy.deepcopy(self.events)
-            outbox = copy.deepcopy(self.outbox)
-            offsets = copy.deepcopy(self.outbox_consumers)
-            relationships = copy.deepcopy(self.relationships)
-            relationship_events = copy.deepcopy(self.relationship_events)
+            with self._list_lock:
+                events = copy.deepcopy(self.events)
+                outbox = copy.deepcopy(self.outbox)
+                offsets = copy.deepcopy(self.outbox_consumers)
+                relationships = copy.deepcopy(self.relationships)
+                relationship_events = copy.deepcopy(self.relationship_events)
+                moderation = copy.deepcopy(self.moderation)
+                blocks = copy.copy(self.blocks)
+                subscriptions = copy.deepcopy(self.subscriptions)
+                transactions = copy.deepcopy(self.transactions)
+                webhook_events = copy.deepcopy(self.webhook_events)
+                webhook_deliveries = copy.deepcopy(self.webhook_deliveries)
+                jobs = copy.deepcopy(self.jobs)
+            with self._audit_lock:
+                audit_ledger = copy.deepcopy(self.audit_ledger)
             try:
                 yield self
             except BaseException:
-                self.events = events
-                self.outbox, self.outbox_consumers = outbox, offsets
-                self.relationships = relationships
-                self.relationship_events = relationship_events
+                with self._list_lock:
+                    self.events = events
+                    self.outbox, self.outbox_consumers = outbox, offsets
+                    self.relationships = relationships
+                    self.relationship_events = relationship_events
+                    self.moderation = moderation
+                    self.blocks = blocks
+                    self.subscriptions = subscriptions
+                    self.transactions = transactions
+                    self.webhook_events = webhook_events
+                    self.webhook_deliveries = webhook_deliveries
+                    self.jobs = jobs
+                with self._audit_lock:
+                    self.audit_ledger = audit_ledger
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -9538,6 +9602,42 @@ class SqliteRepository(
             [dict(row) for row in self._fetchall(sql, tuple(params))]
         )
 
+    def world_facts_hidden_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """The complement of :meth:`world_facts_for` (#30 P27e).
+
+        The predicate is applied in Python through the shared ``_fact_known``
+        rule rather than negated in SQL: without an edge ``k.knows`` is NULL,
+        ``NOT (NULL)`` is NULL, and a negated query would silently drop exactly
+        the rows a guard must see.
+        """
+
+        sql = (
+            "SELECT f.*, k.knows AS edge_knows FROM world_facts f "
+            "JOIN worlds w ON w.id = f.world_id "
+            "LEFT JOIN character_knowledge k "
+            "ON k.fact_id = f.id AND k.character_id = ? "
+            "WHERE w.tenant_id = ?"
+        )
+        params: List[Any] = [character_id, tenant_id]
+        if world_id is not None:
+            sql, params = sql + " AND f.world_id = ?", params + [world_id]
+        moment = float(as_of)
+        rows = []
+        for row in self._fetchall(sql, tuple(params)):
+            fact = dict(row)
+            edge = fact.pop("edge_knows", None)
+            if _fact_known(fact, bool(edge), moment):
+                continue
+            rows.append(fact)
+        return _timeline_order(rows)
+
     # ------------------------------------------------------------------- state
     def save_state(self, state: LarState) -> None:
         self._execute(
@@ -9595,40 +9695,68 @@ class SqliteRepository(
 
     def append_audit(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         tenant_id, event_type, actor, payload = _audit_entry_value(entry)
-        with self.transaction():
-            self._audit_serialize(tenant_id)
-            tail = self._fetchone(
-                "SELECT hash FROM audit_ledger WHERE tenant_id = ? "
-                "ORDER BY seq DESC LIMIT 1",
-                (tenant_id,),
-            )
-            next_row = self._fetchone(
-                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM audit_ledger"
-            )
-            row = make_entry(
-                seq=int(next_row["next_seq"]),
-                tenant_id=tenant_id,
-                event_type=event_type,
-                actor=actor,
-                payload=payload,
-                prev_hash=(str(tail["hash"]) if tail is not None else GENESIS),
-                created_at=entry.get("created_at"),
-            )
-            self._execute(
-                "INSERT INTO audit_ledger "
-                "(seq, tenant_id, event_type, actor, payload_json, prev_hash, "
-                "hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    row["seq"],
-                    row["tenant_id"],
-                    row["event_type"],
-                    row["actor"],
-                    row["payload_json"],
-                    row["prev_hash"],
-                    row["hash"],
-                    row["created_at"],
-                ),
-            )
+        # ``_transaction_depth`` is shared by the repository, so the check must
+        # be inside the adapter lock (a second thread has to wait for the
+        # first transaction instead of mistaking it for its own nesting).
+        with self._lock:
+            if self._transaction_depth:
+                return self._append_audit_row(
+                    tenant_id, event_type, actor, payload, entry
+                )
+            with self.transaction():
+                return self._append_audit_row(
+                    tenant_id, event_type, actor, payload, entry
+                )
+
+    def _append_audit_row(
+        self,
+        tenant_id: str,
+        event_type: str,
+        actor: str,
+        payload: Mapping[str, Any],
+        entry: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Insert one ledger row inside the caller's transaction.
+
+        ``append_audit`` joins an existing transaction so a moderation, block,
+        payment or traced-event write and its evidence commit or roll back
+        together (#47 review F3). The adapter's own transaction supplies the
+        serialisation of ``seq`` allocation and the tenant tail read.
+        """
+
+        self._audit_serialize(tenant_id)
+        tail = self._fetchone(
+            "SELECT hash FROM audit_ledger WHERE tenant_id = ? "
+            "ORDER BY seq DESC LIMIT 1",
+            (tenant_id,),
+        )
+        next_row = self._fetchone(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM audit_ledger"
+        )
+        row = make_entry(
+            seq=int(next_row["next_seq"]),
+            tenant_id=tenant_id,
+            event_type=event_type,
+            actor=actor,
+            payload=payload,
+            prev_hash=(str(tail["hash"]) if tail is not None else GENESIS),
+            created_at=entry.get("created_at"),
+        )
+        self._execute(
+            "INSERT INTO audit_ledger "
+            "(seq, tenant_id, event_type, actor, payload_json, prev_hash, "
+            "hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["seq"],
+                row["tenant_id"],
+                row["event_type"],
+                row["actor"],
+                row["payload_json"],
+                row["prev_hash"],
+                row["hash"],
+                row["created_at"],
+            ),
+        )
         return row
 
     def iter_audit(
@@ -12258,7 +12386,7 @@ class SqliteRepository(
     ) -> bool:
         now = time.time()
         with self._lock:
-            cursor = self._connection.execute(
+            cursor = self._sqlite_run(
                 "INSERT INTO webhook_events "
                 "(id, provider, event_id, tenant_id, type, payload, status, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -12274,7 +12402,6 @@ class SqliteRepository(
                     now,
                 ),
             )
-            self._connection.commit()
             return cursor.rowcount > 0
 
     def list_webhook_events(
