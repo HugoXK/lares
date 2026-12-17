@@ -261,6 +261,77 @@ def _bench_signing_key() -> Optional[str]:
     return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
 
 
+def _bench_memory(args: Optional[argparse.Namespace]) -> int:
+    """``bench memory`` and ``bench --suite memory`` share one path.
+
+    ``--min-recall`` wins over ``LARES_BENCH_MIN``, which wins over the suite's
+    own default; the floor takes the same values ``--min-recall`` does, so an
+    unreachable floor is a red run rather than a usage error. ``--report PATH``
+    writes the JSON that ``--json`` prints, so a run can be archived and
+    compared byte for byte.
+    """
+
+    import json
+
+    from .memorybench import DEFAULT_SEED, format_memory, run_memory_suite
+
+    min_recall = getattr(args, "min_recall", None)
+    if min_recall is not None:
+        try:
+            min_recall = float(min_recall)
+        except ValueError:
+            print("error: --min-recall must be a number", file=sys.stderr)
+            return 2
+    else:
+        raw_floor = (os.environ.get("LARES_BENCH_MIN") or "").strip()
+        if raw_floor:
+            try:
+                min_recall = float(raw_floor)
+            except ValueError:
+                print("error: LARES_BENCH_MIN must be a number", file=sys.stderr)
+                return 2
+    seed, holdout = DEFAULT_SEED, None
+    raw_seed = getattr(args, "seed", None)
+    if raw_seed is not None:
+        try:
+            seed = int(raw_seed)
+        except ValueError:
+            print("error: --seed must be an integer", file=sys.stderr)
+            return 2
+    raw_holdout = getattr(args, "holdout", None)
+    if raw_holdout is not None:
+        if raw_seed is None:
+            print("error: --holdout requires --seed", file=sys.stderr)
+            return 2
+        try:
+            holdout = float(raw_holdout)
+        except ValueError:
+            holdout = None
+        if holdout is None or not 0.0 < holdout < 1.0:
+            print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
+            return 2
+    path = getattr(args, "report_path", None)
+    if path:
+        parent = os.path.dirname(os.path.abspath(path))
+        if not os.path.isdir(parent):
+            print(f"error: report directory does not exist: {parent}", file=sys.stderr)
+            return 2
+    report = run_memory_suite(seed=seed, min_recall=min_recall, holdout=holdout)
+    payload = json.dumps(report, indent=2, sort_keys=True)
+    if path:
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
+        except OSError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+    if getattr(args, "json", False):
+        print(payload)
+    else:
+        print(format_memory(report))
+    return 0 if report["passed"] else 1
+
+
 def bench(args: Optional[argparse.Namespace] = None) -> int:
     """Run CompanionBench, or calibrate judge labels against human labels."""
 
@@ -269,6 +340,8 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     if cases_path and suite != "adversarial":
         print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
         return 2
+    if getattr(args, "mode", None) == "memory":
+        return _bench_memory(args)
     if getattr(args, "mode", None) == "security":
         from .redteam import DEFAULT_FIXTURE, format_redteam, run_redteam
 
@@ -333,43 +406,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         return 0 if report["passed"] else 1
 
     if suite == "memory":
-        from .memorybench import DEFAULT_SEED, format_memory, run_memory_suite
-
-        min_recall = getattr(args, "min_recall", None)
-        if min_recall is not None:
-            try:
-                min_recall = float(min_recall)
-            except ValueError:
-                print("error: --min-recall must be a number", file=sys.stderr)
-                return 2
-        seed, holdout = DEFAULT_SEED, None
-        raw_seed = getattr(args, "seed", None)
-        if raw_seed is not None:
-            try:
-                seed = int(raw_seed)
-            except ValueError:
-                print("error: --seed must be an integer", file=sys.stderr)
-                return 2
-        raw_holdout = getattr(args, "holdout", None)
-        if raw_holdout is not None:
-            if raw_seed is None:
-                print("error: --holdout requires --seed", file=sys.stderr)
-                return 2
-            try:
-                holdout = float(raw_holdout)
-            except ValueError:
-                holdout = None
-            if holdout is None or not 0.0 < holdout < 1.0:
-                print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
-                return 2
-        report = run_memory_suite(seed=seed, min_recall=min_recall, holdout=holdout)
-        if getattr(args, "json", False):
-            import json
-
-            print(json.dumps(report, indent=2, sort_keys=True))
-        else:
-            print(format_memory(report))
-        return 0 if report["passed"] else 1
+        return _bench_memory(args)
 
     if suite == "controls":
         from .controls import format_controls, run_controls_suite
@@ -2274,6 +2311,57 @@ def _audit_writes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _relationships(args: argparse.Namespace) -> int:
+    """Show one relationship's state, decayed view, and readable history (#29)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .relationships import (
+        RelationshipQueryError,
+        as_json,
+        check_event_limit,
+        format_relationship,
+        relationship_view,
+    )
+
+    def fail(message: str, code: str = "not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    if args.action != "show":
+        print(
+            "usage: lares relationships show --character <id> [--user <id>]",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        limit = check_event_limit(args.limit)
+    except RelationshipQueryError as error:
+        return fail(str(error), "bad_request")
+    repository = build_repository(Config.from_env())
+    try:
+        if repository.get_character(args.character, tenant_id=args.tenant) is None:
+            return fail("character not found")
+        view = relationship_view(
+            repository,
+            args.character,
+            args.user,
+            now=time.time() if args.now is None else args.now,
+            limit=limit,
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(as_json(view))
+    else:
+        print(format_relationship(view))
+    return 0
+
+
 def _drift(args: argparse.Namespace) -> int:
     """Print the persisted style baseline, z-scores and drift alarm."""
 
@@ -2757,6 +2845,32 @@ def _audit_turn(args: argparse.Namespace) -> int:
 
 
 
+def _audit_persona(args: argparse.Namespace) -> int:
+    """Print canon rules, violations, and repair attempts for one turn (#25).
+
+    Tenant-scoped so foreign and missing turns fail alike; reply text never
+    enters the report.
+    """
+
+    from .config import Config
+    from .factory import build_repository
+    from .persona_report import build_persona_report, render_persona_report
+
+    tenant = (args.tenant or os.environ.get("LARES_TENANT_ID") or "default").strip() or "default"
+    repository = build_repository(Config.from_env())
+    try:
+        trace = repository.get_turn_trace(args.turn, tenant_id=tenant)
+    finally:
+        repository.close()
+    if trace is None:
+        print(f"error: turn not found in tenant {tenant}", file=sys.stderr)
+        return 2
+    report = build_persona_report(trace)
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)
+          if args.json else render_persona_report(report))
+    return 0
+
+
 def _audit_tools(args: argparse.Namespace) -> int:
     """Print the agent tool calls recorded for one turn.
 
@@ -3161,6 +3275,91 @@ def _persona(args: argparse.Namespace) -> int:
             print(f"decision: {decision_id}")
             return 0
         return 2
+    finally:
+        repository.close()
+
+
+def _world(args: argparse.Namespace) -> int:
+    """Show one world, its facts, and who may know them (#30 P27c)."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    def fail(message: str, code: str) -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    tenant = args.tenant or os.environ.get("LARES_TENANT_ID") or "default"
+    as_of = time.time() if args.as_of is None else float(args.as_of)
+    if not float("-inf") < as_of < float("inf"):
+        # ``nan`` makes every window comparison false, which would read as
+        # "knows everything"; refuse it instead of printing a wrong verdict.
+        return fail("--as-of must be a finite epoch", "bad_as_of")
+    repository = build_repository(Config.from_env())
+    try:
+        world = repository.get_world(args.world_id, tenant_id=tenant)
+        if world is None:
+            # A world in another tenant is indistinguishable from one that
+            # never existed, so the id cannot probe across tenants.
+            return fail("world not found", "world_not_found")
+        edges: Dict[str, Dict[str, Any]] = {}
+        if args.character:
+            if repository.get_character(args.character, tenant_id=tenant) is None:
+                return fail("character not found", "character_not_found")
+            edges = {
+                str(row["fact_id"]): row
+                for row in repository.list_character_knowledge(args.character)
+            }
+        facts: List[Dict[str, Any]] = []
+        for row in repository.list_world_facts(args.world_id, tenant_id=tenant):
+            item: Dict[str, Any] = {
+                "id": row["id"],
+                "fact": row["fact"],
+                "visibility": row["visibility"],
+                "valid_from": row.get("valid_from"),
+                "valid_to": row.get("valid_to"),
+            }
+            if args.character:
+                edge = edges.get(str(row["id"]))
+                item["may_know"] = repository.can_know(
+                    args.character, row["id"], as_of, tenant_id=tenant
+                )
+                item["edge"] = (
+                    None if edge is None
+                    else {"knows": bool(edge["knows"]), "source": edge["source"]}
+                )
+            facts.append(item)
+        document = {
+            "world": world,
+            "tenant_id": tenant,
+            "as_of": as_of,
+            "character_id": args.character,
+            "facts": facts,
+        }
+        if args.json:
+            print(json.dumps(document, ensure_ascii=False, sort_keys=True))
+            return 0
+        print("world {}  tenant={}  name={}".format(
+            world["id"], tenant, world["name"]))
+        print("facts: {}  as_of={}".format(len(facts), as_of))
+        for item in facts:
+            window = "{}..{}".format(
+                "-" if item["valid_from"] is None else item["valid_from"],
+                "-" if item["valid_to"] is None else item["valid_to"],
+            )
+            line = "{}  {:<8} {}".format(item["id"], item["visibility"], window)
+            if args.character:
+                edge = item["edge"]
+                line += "  may_know={}".format("yes" if item["may_know"] else "no")
+                if edge is not None:
+                    line += "  edge={} source={}".format(
+                        "knows" if edge["knows"] else "revoked", edge["source"])
+            print("{}  {}".format(line, item["fact"]))
+        return 0
     finally:
         repository.close()
 
@@ -3630,6 +3829,49 @@ def _audit_memory(args: argparse.Namespace) -> int:
 
 
 _MEDIA_EVENT_TYPES = ("media.uploaded", "media.scanned", "media.reviewed")
+
+
+def _audit_relationship(args: argparse.Namespace) -> int:
+    """Render one relationship's event log, state curve, and decay."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .relationship_report import (
+        RelationshipAuditError,
+        build_relationship_audit,
+        render_relationship_audit,
+    )
+    from .repository import RELATIONSHIP_HALF_LIFE
+
+    def fail(message: str, code: str = "bad_request") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+    repository = build_repository(Config.from_env())
+    try:
+        character = repository.get_character(args.character, tenant_id=resolved)
+        if character is None:
+            return fail("character not found", "character_not_found")
+        try:
+            report = build_relationship_audit(
+                repository, args.character, args.user,
+                tenant_id=character.get("tenant_id") or resolved or "default",
+                now=time.time() if args.now is None else args.now,
+                limit=args.limit,
+                half_life=(RELATIONSHIP_HALF_LIFE if args.half_life is None
+                           else args.half_life),
+            )
+        except RelationshipAuditError as error:
+            return fail(str(error))
+    finally:
+        repository.close()
+    print(render_relationship_audit(report, as_json=args.json))
+    return 0
 
 
 def _audit_media(args: argparse.Namespace) -> int:
@@ -4185,6 +4427,7 @@ def build_parser() -> argparse.ArgumentParser:
             "gate",
             "security",
             "recall",
+            "memory",
         ],
         default=None,
     )
@@ -4201,6 +4444,13 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("report", nargs="?", default=None)
     bench_parser.add_argument("--baseline", default=None)
     bench_parser.add_argument("--current", default=None)
+    bench_parser.add_argument(
+        "--report",
+        dest="report_path",
+        default=None,
+        metavar="PATH",
+        help="memory suite: write the report JSON to PATH (overwrites)",
+    )
     bench_parser.add_argument(
         "--labels",
         default=None,
@@ -4844,6 +5094,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_turn_parser.add_argument("--json", action="store_true")
 
+    audit_persona_parser = audit_sub.add_parser(
+        "persona", help="canon rules, violations, and repair attempts for one turn")
+    audit_persona_parser.add_argument("--turn", required=True, help="turn id (<conversation>:<turn>)")
+    audit_persona_parser.add_argument(
+        "--tenant", default=None,
+        help="tenant whose turn to read (default: LARES_TENANT_ID or default)")
+    audit_persona_parser.add_argument("--json", action="store_true")
+
     audit_cache_parser = audit_sub.add_parser(
         "cache", help="embedding and retrieval cache counters for one tenant"
     )
@@ -4889,6 +5147,17 @@ def build_parser() -> argparse.ArgumentParser:
     audit_memory_parser.add_argument("--limit", type=int, default=200)
     audit_memory_parser.add_argument("--json", action="store_true")
 
+    audit_relationship_parser = audit_sub.add_parser(
+        "relationship",
+        help="event log, replayed state curve, and decay for one relationship")
+    audit_relationship_parser.add_argument("--character", required=True)
+    audit_relationship_parser.add_argument("--user", default="keeper")
+    audit_relationship_parser.add_argument("--tenant", default=None, help="verify the character belongs to this tenant (default: any)")
+    audit_relationship_parser.add_argument("--limit", type=int, default=200, help="event rows to show from the newest end (0-5000, default: 200)")
+    audit_relationship_parser.add_argument("--now", type=float, default=None, help="epoch seconds for the decay view (default: current clock)")
+    audit_relationship_parser.add_argument("--half-life", dest="half_life", type=float, default=None, help="decay half-life in seconds (default: 604800)")
+    audit_relationship_parser.add_argument("--json", action="store_true")
+
     audit_media_parser = audit_sub.add_parser(
         "media", help="one asset's upload, scan, and reviewer decision chain"
     )
@@ -4920,7 +5189,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--action",
         dest="decision_action",
         default=None,
-        help="decision action (memory_write, retrieval, safety_refusal)",
+        help="decision action (memory_write, retrieval, safety_refusal, world_knowledge)",
     )
     audit_decisions_parser.add_argument(
         "--since", default=None,
@@ -5080,6 +5349,28 @@ def build_parser() -> argparse.ArgumentParser:
     drift_report_parser.add_argument("--tenant", default=None)
     drift_report_parser.add_argument("--json", action="store_true")
 
+    relationships_parser = subparsers.add_parser(
+        "relationships",
+        help="show a relationship state, decayed view, and event history",
+    )
+    relationships_sub = relationships_parser.add_subparsers(dest="action")
+    relationships_show = relationships_sub.add_parser(
+        "show",
+        help="state, decayed dimensions, and recent events for one pair",
+    )
+    relationships_show.add_argument("--character", required=True)
+    relationships_show.add_argument("--user", default="keeper")
+    relationships_show.add_argument(
+        "--limit", type=int, default=20,
+        help="recent events to show (0-200)",
+    )
+    relationships_show.add_argument(
+        "--now", type=float, default=None,
+        help="epoch seconds for the decay view (default: current clock)",
+    )
+    relationships_show.add_argument("--tenant", default=None)
+    relationships_show.add_argument("--json", action="store_true")
+
     voice_parser = subparsers.add_parser(
         "voice", help="inspect a character's style profile and scene exemplars"
     )
@@ -5172,6 +5463,23 @@ def build_parser() -> argparse.ArgumentParser:
     persona_rollback.add_argument("--notes", default="")
     persona_rollback.add_argument("--tenant", default=None)
     persona_rollback.add_argument("--json", action="store_true")
+
+    world_parser = subparsers.add_parser(
+        "world", help="inspect world facts and who may know them"
+    )
+    world_sub = world_parser.add_subparsers(dest="action")
+    world_show = world_sub.add_parser(
+        "show", help="print one world, its facts, and who may know them"
+    )
+    world_show.add_argument("--world", dest="world_id", required=True,
+                            help="world id")
+    world_show.add_argument("--character", dest="character", default=None,
+                            help="also resolve this character's knowledge")
+    world_show.add_argument("--as-of", dest="as_of", type=float, default=None,
+                            help="epoch seconds for the knowledge check "
+                                 "(default: now)")
+    world_show.add_argument("--tenant", default=None)
+    world_show.add_argument("--json", action="store_true")
 
     crypto_parser = subparsers.add_parser(
         "crypto", help="inspect tenant-payload sealing (no decryption)"
@@ -5349,6 +5657,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "keys":
         return _keys(args)
+    if args.command == "relationships":
+        if args.action == "show":
+            return _relationships(args)
+        _subparser(parser, "relationships").print_help()
+        return 2
+
     if args.command == "drift":
         return _drift(args)
 
@@ -5843,6 +6157,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _subparser(parser, "persona").print_help()
         return 2
 
+    if args.command == "world":
+        if args.action == "show":
+            return _world(args)
+        _subparser(parser, "world").print_help()
+        return 2
+
     if args.command == "voice":
         if args.action in ("profile", "exemplars"):
             return _voice(args)
@@ -5869,6 +6189,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_retrieval(args)
         if args.action == "turn":
             return _audit_turn(args)
+        if args.action == "persona":
+            return _audit_persona(args)
         if args.action == "cache":
             return _audit_cache(args)
 
@@ -5897,6 +6219,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "media":
             return _audit_media(args)
+
+        if args.action == "relationship":
+            return _audit_relationship(args)
 
         _subparser(parser, "audit").print_help()
         return 2

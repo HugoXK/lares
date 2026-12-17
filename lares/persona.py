@@ -69,6 +69,8 @@ CANON_RULE_TYPES = (
     "custom",
 )
 CANON_SEVERITIES = ("hard", "soft")
+CANON_POLICY_MODES = ("enforce", "shadow")
+CANON_POLICY_KEYS = ("mode", "overrides")
 _COMPOUND_FIELDS = {
     "attribute_equals": ("entity", "field", "value"),
     "relationship_allowed": ("a", "b", "type"),
@@ -78,6 +80,10 @@ _COMPOUND_FIELDS = {
 
 class CanonConflict(ValueError):
     """Two rules in one spec can never both be satisfied."""
+
+    def __init__(self, message: str, *, rule_ids: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.rule_ids = tuple(rule_ids)
 
 
 @dataclass(frozen=True)
@@ -214,19 +220,73 @@ def _string_rules(strings: Sequence[Any]) -> List[CanonRule]:
     return rules
 
 
+def _canon_policy(raw: Any) -> Tuple[str, Dict[str, str]]:
+    """Validate the per-character severity policy from a card (#25)."""
+
+    if raw is None:
+        return "enforce", {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("canon_policy must be an object")
+    unknown = sorted(set(raw) - set(CANON_POLICY_KEYS))
+    if unknown:
+        raise ValueError(
+            "unknown canon_policy key(s): " + ", ".join(str(key) for key in unknown)
+        )
+    mode_raw = raw.get("mode", "enforce")
+    if not isinstance(mode_raw, str):
+        raise ValueError("canon_policy.mode must be a string")
+    mode = mode_raw.strip().lower()
+    if mode not in CANON_POLICY_MODES:
+        raise ValueError(
+            "canon_policy.mode must be one of " + ", ".join(CANON_POLICY_MODES)
+        )
+    raw_overrides = raw.get("overrides", {})
+    if raw_overrides is None:
+        raw_overrides = {}
+    if not isinstance(raw_overrides, Mapping):
+        raise ValueError("canon_policy.overrides must be an object")
+    overrides: Dict[str, str] = {}
+    for key, value in raw_overrides.items():
+        name = str(key or "").strip()
+        if not name:
+            raise ValueError("canon_policy.overrides keys must be non-empty")
+        severity = str(value or "").strip().lower()
+        if severity not in CANON_SEVERITIES:
+            raise ValueError(
+                f"canon_policy.overrides[{name!r}] has unknown severity {value!r}"
+            )
+        overrides[name] = severity
+    return mode, overrides
+
+
+def _policy_rule(rule: CanonRule, mode: str, overrides: Mapping[str, str]) -> CanonRule:
+    if mode == "shadow":
+        severity = "soft"
+    else:
+        severity = overrides.get(rule.rule_id, overrides.get(rule.type, rule.severity))
+    if severity == rule.severity:
+        return rule
+    return CanonRule(rule.rule_id, rule.type, severity, rule.term, rule.params)
+
+
 def compile_canon(source: Any) -> CompiledCanon:
     """Compile a spec, card, rules mapping or canon list into typed rules.
 
     The structured canon (``{"canon": {"must_mention": [...]}}``), a plain
     rules mapping, a ``PersonaSpec`` and a legacy string canon are accepted.
-    Unknown types, severities and malformed parameters are rejected here.
+    Unknown types, severities, policy keys and malformed parameters are
+    rejected here. ``canon_policy`` can switch a character to shadow mode or
+    override severities by rule type or exact rule id.
     """
 
     mapping: Dict[str, Any] = {}
     strings: Sequence[Any] = ()
+    policy: Any = None
     if isinstance(source, PersonaSpec):
         mapping, strings = dict(source.canon_rules), source.canon
+        policy = source.canon_policy
     elif isinstance(source, Mapping):
+        policy = source.get("canon_policy")
         if "canon" in source:
             inner = source["canon"]
             if isinstance(inner, Mapping):
@@ -241,6 +301,7 @@ def compile_canon(source: Any) -> CompiledCanon:
     elif isinstance(source, (list, tuple)):
         strings = list(source)
 
+    mode, overrides = _canon_policy(policy)
     unknown = [key for key in mapping if key not in CANON_RULE_TYPES]
     if unknown:
         raise ValueError("unknown canon rule type(s): " + ", ".join(sorted(unknown)))
@@ -250,6 +311,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         for item in mapping.get(rule_type, [])
     ]
     rules.extend(_string_rules(strings))
+    if mode != "enforce" or overrides:
+        rules = [_policy_rule(rule, mode, overrides) for rule in rules]
     mentioned = {
         _phrase(rule.term): rule for rule in rules if rule.type == "must_mention"
     }
@@ -257,7 +320,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         other = mentioned.get(_phrase(rule.term))
         if rule.type == "must_not_contain" and other is not None:
             raise CanonConflict(
-                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold"
+                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold",
+                rule_ids=(other.rule_id, rule.rule_id),
             )
     payload = [{"rule_id": rule.rule_id, "type": rule.type,
                 "severity": rule.severity, "term": rule.term,
@@ -495,6 +559,88 @@ def _as_list(value: Any) -> List[str]:
     return [str(value).strip()]
 
 
+RELATIONSHIP_INSTRUCTIONS: Dict[str, str] = {
+    "new": (
+        "You are still getting to know the keeper. Be courteous, curious, "
+        "and dependable."
+    ),
+    "familiar": (
+        "You feel at ease with the keeper. Be warm and familiar without "
+        "presuming more closeness than you have earned."
+    ),
+    "steady": (
+        "You have built steady trust with the keeper. Be reliable, candid, "
+        "and attentive to what they need."
+    ),
+    "close": (
+        "You and the keeper share deep trust and closeness. Be warm and "
+        "steady, and do not take that bond for granted."
+    ),
+    "guarded": (
+        "The keeper is wary and some tension lingers. Be patient, keep your "
+        "word, and give them room."
+    ),
+    "tense": (
+        "There is unresolved tension between you and the keeper. Acknowledge "
+        "it gently, stay calm, and repair rather than pretending nothing "
+        "happened."
+    ),
+}
+
+
+def _relationship_unit(state: Mapping[str, Any], name: str) -> float:
+    """Read one relationship dimension, clamping legacy or bad input safely."""
+
+    try:
+        value = float((state or {}).get(name) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return min(1.0, max(0.0, value))
+
+
+def relationship_mode(state: Mapping[str, Any]) -> str:
+    """Name the current relationship posture without exposing raw numbers."""
+
+    trust = _relationship_unit(state, "trust")
+    intimacy = _relationship_unit(state, "intimacy")
+    tension = _relationship_unit(state, "tension")
+    if tension >= 0.5:
+        return "tense"
+    if tension >= 0.25 and trust < 0.35:
+        return "guarded"
+    if trust >= 0.6 and intimacy >= 0.4:
+        return "close"
+    if trust >= 0.35:
+        return "steady"
+    if intimacy >= 0.35:
+        return "familiar"
+    return "new"
+
+
+def render_relationship_state(state: Mapping[str, Any]) -> str:
+    """A short, non-numeric instruction for the prompt (#29).
+
+    The model sees a posture and a behavioural cue, never the stored floats:
+    numbers invite the model to recite scores or negotiate them, while a
+    short instruction keeps tone and repair behaviour in character.
+    """
+
+    return RELATIONSHIP_INSTRUCTIONS[relationship_mode(state)]
+
+
+def relationship_trace_attributes(state: Mapping[str, Any]) -> Dict[str, Any]:
+    """Bounded trace fields proving which relationship state shaped the turn."""
+
+    return {
+        "relationship_mode": relationship_mode(state),
+        "relationship_trust": round(_relationship_unit(state, "trust"), 6),
+        "relationship_intimacy": round(_relationship_unit(state, "intimacy"), 6),
+        "relationship_tension": round(_relationship_unit(state, "tension"), 6),
+    }
+
+
 @dataclass
 class PersonaSpec:
     """A compiled character specification."""
@@ -515,6 +661,14 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: Per-character canon delivery policy (``mode`` and ``overrides``, #25).
+    canon_policy: Any = field(default_factory=dict)
+    #: World facts this character may know for this turn (#30 P27b). Transient:
+    #: never part of the card, and empty leaves the prompt byte for byte.
+    world_facts: List[Dict[str, Any]] = field(default_factory=list)
+    #: The current relationship instruction rendered into this turn's prompt
+    #: (#29). Set per request by the service; never persisted on the card.
+    relationship_state: str = ""
 
     @classmethod
     def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
@@ -598,6 +752,9 @@ class PersonaSpec:
             canon_rules=canon_rules,
             examples=examples,
             greeting=greeting,
+            canon_policy=copy.deepcopy(
+                {} if data.get("canon_policy") is None else data.get("canon_policy")
+            ),
         )
 
     def validate(self) -> List[str]:
@@ -648,6 +805,9 @@ class PersonaSpec:
         personality = str(self.traits.get("personality") or "")
         if personality:
             sections["personality"] = personality
+
+        if self.relationship_state:
+            sections["relationship"] = self.relationship_state
 
         voice_bits = [
             str(self.voice.get("system_prompt") or ""),

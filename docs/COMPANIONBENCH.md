@@ -303,9 +303,9 @@ paths are checked here.
 ## Media quarantine suite (P43, #46)
 
 `bench --suite media` is a standalone security fixture for the media approval
-path; it is not in `bench all` and has no gated score. It boots the real
-`App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and runs
-the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
+path; it is not in the default/gated run and has no gated score. It boots the
+real `App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and
+runs the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
 
 | attempt | expected outcome |
 |---|---|
@@ -536,7 +536,7 @@ stays adversarial-only and is refused here.
 events and preferences and packs it into sessions of turns; every memory names
 the session and turn that produced it, no model is called (`"model": "none"`),
 and the same seed reproduces the report byte for byte. Two categories are
-scored:
+scored on that world, and two more on a supersession corpus of their own:
 
 - `single_hop` — the answer follows from one recorded turn; `recall@5` is the
   fraction whose gold memory is among the five retrieved (38 cases, floor
@@ -544,6 +544,37 @@ scored:
 - `abstention` — the asked subject/attribute pair is not recorded; the reader
   must stay silent, i.e. return no memory carrying that exact key and no memory
   scoring at or above `ABSTAIN_SCORE_FLOOR = 0.56` (20 cases, floor `0.9`).
+- `preference_flip` — the person changes their mind on a later turn of the same
+  session (4 cases, floor `DEFAULT_MIN_SUPERSESSION = 0.75`).
+- `contradiction` — a later session asserts a different value for the same key
+  (4 cases, same floor).
+
+The two supersession categories score `build_supersession_world(seed)`, not the
+pinned world: superseding a claim inside it would move the gold memory of a
+pinned single-hop case. Each pair builds the stale row through the store's own
+`Memory.close_window()`, so it carries a real closed window and a
+`superseded_by` pointer instead of a flag the fixture invented. A case passes
+only when the current claim is retrieved **and** the stale one never reached
+the candidate payload — a superseded row ranked below the current one has
+already been read as true once. `categories.<name>` therefore publishes
+`recall_at_5`, `accuracy`, a `stale_revived` count and `ci`; the human report
+ends with `flip 1.000 (n=4) / contradiction 1.000 (n=4), 8 checks, 0 stale
+revived`. The suite's `passed` covers all four categories, so `lares bench
+--suite memory` and `lares bench` (all) exit non-zero when a supersession
+category misses its floor. The release gate is deliberately unchanged: it still
+scores the pinned 58-case flat list, because the pinned baseline records that
+score and adding cases to it is an owner decision (`benchmarks/README.md`).
+
+Each category also publishes a **Wilson 95% interval** beside its point
+estimate: `categories.<name>.ci` is `{low, high, level, method}` and the human
+report ends with `95% CI (wilson): recall@5 [0.908, 1.000] / abstention
+[0.839, 1.000]` on the default world. Twenty or thirty-eight cases cannot carry
+a two-point regression claim on their own — a perfect 20/20 still leaves the
+true rate anywhere above 0.839 — so the interval is what keeps `1.000` honest.
+It is closed-form, so a seed still reproduces the report byte for byte; an
+empty sample reports `null` rather than a number, and a count outside
+`0 <= successes <= n` is a `ValueError`. The gate is untouched: it scores the
+flat `cases` list, not the intervals.
 
 The abstention set is eight true negations (a recorded person, an attribute a
 neighbour has) plus **twelve near-miss traps**. A trap always names a subject
@@ -559,13 +590,14 @@ trap's `near` memory id exists rather than trusting the score.
 Every case in `--json` carries a stable `id`, so a failing row can be cited
 rather than quoted: `single-hop-<subject-slug>-<attribute-slug>` for the
 single-hop cases, derived from the fact key and therefore independent of the
-order questions are built in, and the existing `abstain-…` / `trap-…` ids for
-the abstention cases (58 unique ids across the two categories).
+order questions are built in, the existing `abstain-…` / `trap-…` ids for
+the abstention cases, and `preference-flip-…` / `contradiction-…` for the
+supersession ones (66 unique ids across the four categories).
 
 `--seed <n>` chooses the world and the report states it back
 (`Memory suite (…, seed 7)`), so a reader can re-run exactly what was
 measured; the same seed reproduces the same bytes. `--holdout <fraction>`
-together with `--seed` withholds that fraction of the 58 id-bearing cases
+together with `--seed` withholds that fraction of the 66 id-bearing cases
 through `lares/holdout.partition()` on the case ids (algorithm
 `sha256(seed:case_id)[:8]/0xFFFFFFFF`), scores only the kept cases, and adds a
 `holdout` block to `--json` — `seed`, `fraction`, `algorithm`, `scored`,
@@ -594,6 +626,18 @@ not in `holdout.PARTICIPATING`), so the gate always measures the whole world.
 `make ci` continues to run the suite through the full test suite as well.
 Exit codes follow the other v2 suites: `0` green, `1` at least one case red
 (the human report names the question and the reason), `2` on a usage error.
+
+The card's own command form is `lares bench memory` — the same path as
+`--suite memory` — and `--report PATH` writes the JSON that `--json` prints
+(sorted keys, trailing newline), so two seeded runs can be `cmp`ed instead of
+eyeballed. The file is written even when the run is red, so a CI job keeps the
+artifact that explains the failure, and a missing parent directory is refused
+with exit `2` before the world is built. `LARES_BENCH_MIN` sets the single-hop
+`recall@5` floor when `--min-recall` is absent and takes the same values, so
+`LARES_BENCH_MIN=1.01` is a red run (exit `1`) while `0.99` passes on the
+shipped world, which scores `1.000`. The card's acceptance block also passes
+`--turns 20`: the shipped world is fixed at 4 sessions and 46 turns (the gate
+pins both), so it has no turn parameter and the command runs without it.
 
 ## Eval registry (P00c, #318)
 
