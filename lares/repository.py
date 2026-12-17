@@ -2861,6 +2861,28 @@ def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
     }
 
 
+def style_feature_gaps(
+    left: Mapping[str, Any], right: Mapping[str, Any]
+) -> List[Dict[str, Any]]:
+    """Per-feature gaps in the scaled units ``style_similarity`` ranks with.
+
+    Largest first, ties by feature name: the ranking explains the score.
+    """
+
+    gaps: List[Dict[str, Any]] = []
+    for key, left_number, right_number in zip(
+        _STYLE_SCALARS, _style_numbers(left), _style_numbers(right)
+    ):
+        scale = _STYLE_SCALES.get(key, 1.0)
+        gaps.append({
+            "feature": key, "value": round(left_number * scale, 4),
+            "target": round(right_number * scale, 4),
+            "gap": round(abs(left_number - right_number), 4),
+        })
+    gaps.sort(key=lambda item: (-item["gap"], item["feature"]))
+    return gaps
+
+
 def _normalise_exemplar(exemplar: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate one row and return the adapter-neutral stored shape."""
 

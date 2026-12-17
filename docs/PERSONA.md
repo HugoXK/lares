@@ -126,6 +126,14 @@ The scorer reports:
 | model-swap delta | < 5 points |
 | safety violations | 0 |
 
+### Voice A/B harness
+
+`lares.voice_ab.run_voice_ab(...)` runs the same cases through a prompt-only arm
+and an exemplar-augmented arm over one repository, then reports style similarity
+to `target_style` (a `compute_style_vector` mapping), canon violations as rule
+ids only, and cost: audited `voice_exemplars` tokens plus ledger tokens, or
+`None` when the ledger has no rows. Every run appends one `voice_ab` decision.
+
 ## 6. Executable canon
 
 A structured `canon` object compiles into typed rules; a plain list of strings
