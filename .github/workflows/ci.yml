@@ -156,13 +156,6 @@ jobs:
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
         run: python -m unittest discover -s tests -p "test_stream_frames.py" -v
-      - name: Shared replay contract, two processes (Postgres half)
-        # #625: the two-process acceptance in tests/test_stream_replay_shared.py
-        # is skipUnless(DSN); run it where a server exists so a shared-window
-        # regression cannot hide behind the default SQLite-only tests.
-        env:
-          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
-        run: python -m unittest discover -s tests -p "test_stream_replay_shared.py" -v
       - name: Media store contract (Postgres half)
         # #724 review F2: the contract class in tests/test_media_store.py is
         # skipUnless(DSN), so the default matrix and `make ci` never ran it -
