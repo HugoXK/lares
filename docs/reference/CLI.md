@@ -100,12 +100,13 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate,security,recall,drift}`
+- `{calibrate,all,verify,leaderboard,gate,security,recall,memory,drift}`
 - `--redteam`: bench security: run the committed prompt-injection corpus
 - `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
 - `--baseline`
 - `--current`
+- `--report`: memory suite: write the report JSON to PATH (overwrites)
 - `--labels`: recall: labelled-neighbour fixture (default: tests/fixtures/recall_labels.json)
 - `--repeats`: recall: timed repetitions per query (default: 7)
 - `--write-baseline`: recall: write the current measurement as the pinned baseline
@@ -454,6 +455,13 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`: tenant whose turn to read (default: default)
 - `--json`
 
+## lares audit persona
+
+- `-h, --help`: show this help message and exit
+- `--turn`: turn id (<conversation>:<turn>)
+- `--tenant`: tenant whose turn to read (default: LARES_TENANT_ID or default)
+- `--json`
+
 ## lares audit cache
 
 - `-h, --help`: show this help message and exit
@@ -621,6 +629,42 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 
 - `-h, --help`: show this help message and exit
 - `--character`
+- `--tenant`
+- `--json`
+
+## lares relationships
+
+- `-h, --help`: show this help message and exit
+
+## lares relationships show
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--limit`: recent events to show (0-200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--tenant`
+- `--json`
+
+## lares voice
+
+- `-h, --help`: show this help message and exit
+
+## lares voice profile
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--reply`: also score this reply against the character's profile
+- `--tenant`
+- `--json`
+
+## lares voice exemplars
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--scene`
+- `--k`
+- `--token-budget`
 - `--tenant`
 - `--json`
 
