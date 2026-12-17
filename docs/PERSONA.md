@@ -138,7 +138,11 @@ replaces is not judged against canon on either path.
 
 Each repair attempt emits a `canon.repair` span with the rule ids, `rules_hash`,
 and a reply hash; the fallback emits `canon.fallback` with the rule ids and
-`rules_hash`. Neither carries reply text, and
+`rules_hash`. A `canon.evaluate` span's `rules` lists only the rules actually
+evaluated for its outcome: none for a screened or canary-replaced candidate,
+the prefix rules for a streamed feed hit, the stream-guard rules for a finish
+hit, and the full compiled set for whole-reply validation. Neither carries
+reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
