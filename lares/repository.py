@@ -72,6 +72,7 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .relationship_policy import plan_transition
 from .runtime import LarState
 from .store import _is_unique_violation
 from .tracing import merge_trace_records
@@ -1744,6 +1745,41 @@ class _RelationshipStore:
             )
         return copy.deepcopy(state)
 
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]:
+        """Plan and apply one transition under the same relationship lock."""
+        turn = int(source_turn)
+        stamp = time.time() if now is None else float(now)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id})
+            transition = plan_transition(
+                event_type, state,
+                self.list_relationship_events(character_id, user_id),
+                now=stamp, source_turn=turn, conversation_id=conversation_id,
+            )
+            if not transition.applied:
+                return transition, copy.deepcopy(state)
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(transition.delta.get(dimension) or 0.0)
+                )
+            state["updated_at"] = stamp
+            self.save_relationship(state)
+            self._insert_relationship_event({
+                "id": "rev_" + uuid.uuid4().hex[:16],
+                "character_id": character_id, "user_id": user_id,
+                "type": event_type,
+                "delta_json": json.dumps(transition.delta, sort_keys=True, separators=(",", ":")),
+                "source_turn": turn, "conversation_id": conversation_id,
+                "created_at": stamp,
+            })
+        return transition, copy.deepcopy(state)
+
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]:
@@ -2421,6 +2457,49 @@ def style_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float
     return round(1.0 / (1.0 + distance), 4)
 
 
+def score_style(reply: str, target: Any) -> Dict[str, Any]:
+    """Score one reply against a target style (P24b, #27).
+
+    ``target`` is either the text to compare against or a style vector already
+    computed by :func:`compute_style_vector`. ``similarity`` uses the same
+    ``1 / (1 + distance)`` as exemplar ranking; ``mismatches`` lists at most
+    three features with a non-zero scaled distance, so an operator can see
+    what to fix without reading all six scalars. Deterministic for one pair.
+    """
+
+    reply_style = compute_style_vector(reply)
+    target_style = (
+        dict(target)
+        if isinstance(target, Mapping)
+        else compute_style_vector(str(target or ""))
+    )
+    left = _style_numbers(reply_style)
+    right = _style_numbers(target_style)
+    mismatches = []
+    for index, key in enumerate(_STYLE_SCALARS):
+        scale = _STYLE_SCALES.get(key, 1.0)
+        distance = abs(right[index] - left[index])
+        if distance:
+            mismatches.append(
+                {
+                    "feature": key,
+                    "reply": round(left[index] * scale, 6),
+                    "target": round(right[index] * scale, 6),
+                    "delta": round(
+                        (right[index] - left[index]) * scale, 6
+                    ),
+                    "distance": round(distance, 6),
+                }
+            )
+    mismatches.sort(key=lambda item: (-item["distance"], item["feature"]))
+    return {
+        "similarity": style_similarity(reply_style, target_style),
+        "mismatches": mismatches[:3],
+        "reply_style": reply_style,
+        "target_style": target_style,
+    }
+
+
 def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
     """Average the six scalars and return them in vector units.
 
@@ -2922,6 +3001,11 @@ class Repository(Protocol):
         delta: Dict[str, Any], source_turn: int,
         conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]: ...
+    def apply_transition(
+        self, character_id: str, user_id: str, event_type: str,
+        source_turn: int, conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
+    ) -> Tuple[Any, Dict[str, Any]]: ...
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...

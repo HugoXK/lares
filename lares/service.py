@@ -203,13 +203,15 @@ from .persona import (
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    relationship_trace_attributes,
+    render_relationship_state,
     repair_spec,
     score_reply,
     validate_reply,
 )
 from .pii import detect as detect_pii
 from .planner import plan as plan_proactive
-from .proactive import Candidate
+from .proactive import Candidate, relationship_utility
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
 from .promptguard import (
@@ -219,6 +221,7 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
+from .relationship_policy import RELATIONSHIP_POLICY_VERSION
 from .relationships import (
     DEFAULT_EVENT_LIMIT,
     RelationshipQueryError,
@@ -241,6 +244,7 @@ from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
 from .store import API_KEY_COLUMNS, touch_last_used
 from .tracing import (
+    MAX_LIST_ITEMS,
     TraceCollector,
     capture_trace,
     current_collector,
@@ -3786,10 +3790,12 @@ class App:
         return self._conversation_summary(self._require_conversation(conversation_id))
 
     def get_turn_trace(self, turn_id: str) -> Dict[str, Any]:
-        """Read one turn's local provenance, tenant-scoped.
+        """Read one turn's local provenance, tenant- and subject-scoped.
 
         ``turnId`` is the composite ``<conversation_id>:<turn>`` the service
-        has always used to identify a turn.
+        has always used to identify a turn. A trace can carry relationship
+        dimensions, so a member may read only a conversation its own subject
+        owns; admins and service tokens keep the wider read.
         """
 
         trace = self.repo.get_turn_trace(
@@ -3799,7 +3805,8 @@ class App:
             raise ApiError(404, "not_found", "turn trace not found")
         conversation_id = trace.get("conversation_id")
         if conversation_id:
-            self._require_conversation(str(conversation_id))
+            conversation = self._require_conversation(str(conversation_id))
+            self._admission_subject(conversation["user_id"])
         return trace
 
     def get_turn_retrieval(self, turn_id: str) -> Dict[str, Any]:
@@ -4518,6 +4525,7 @@ class App:
         # Safety support replies cost nothing, so a budget rejection must not
         # turn a self-harm message away. Everything else is gated before the
         # turn is persisted, so a 402 leaves no dangling user message.
+        relationship_trace: Dict[str, Any] = {}
         if verdict["action"] != "support":
             # Admission control runs after the safety verdict and before the
             # turn is persisted (#356): a principal that may not speak for this
@@ -4528,6 +4536,17 @@ class App:
                 conversation["user_id"], "chat", now, session_id=conversation["id"]
             )
             self._check_budget(conversation, character, now)
+            # #29: render the relationship state valid at this turn's clock
+            # into the prompt and the trace. Reading the decayed view writes
+            # nothing, so a refused or read-only turn cannot create a
+            # relationship row. A support turn is deliberately admitted
+            # without an owner check, so it must not read or attach another
+            # subject's relationship state.
+            relationship = self.repo.decayed_relationship(
+                character["id"], conversation["user_id"], now
+            )
+            spec.relationship_state = render_relationship_state(relationship)
+            relationship_trace = relationship_trace_attributes(relationship)
 
         history = self._history(conversation_id)
         # The self-harm reply outranks everything else, so that turn is not
@@ -4565,6 +4584,7 @@ class App:
             "user_id": user_id,
             "injection": injection,
             "canary": canary,
+            "relationship_trace": relationship_trace,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -4615,6 +4635,7 @@ class App:
             sample_rate=self.trace_sample_rate,
         )
         trace.set(context.get("persona_trace") or {})
+        trace.set(context.get("relationship_trace") or {})
         return trace
 
     def _count_trace_drop(self, reason: str) -> None:
@@ -4736,6 +4757,39 @@ class App:
                 extra={"canon_error": str(error)},
             ) from error
 
+    @staticmethod
+    def _canon_eval_attributes(
+        rules: Any, attempt: int, outcome: str,
+        found: Sequence[Dict[str, Any]], *, streamed: bool = False,
+        evaluated: Optional[Sequence[Any]] = None,
+    ) -> Dict[str, Any]:
+        """Bounded trace fields for one canon evaluation (#25).
+
+        ``rules`` is the compiled ruleset that supplies ``rules_hash``;
+        ``evaluated`` is the subset that actually ran for this outcome and
+        defaults to the full set when omitted.
+        """
+
+        items = list(found)
+        checked = rules if evaluated is None else evaluated
+        rule_ids = [rule.rule_id for rule in checked]
+        attrs: Dict[str, Any] = {
+            "attempt": attempt, "outcome": outcome,
+            "rules": rule_ids, "rules_count": len(rule_ids),
+            "rules_truncated": len(rule_ids) > MAX_LIST_ITEMS,
+            "rules_hash": rules.rules_hash,
+            "violations": [
+                {"rule_id": item["rule_id"], "severity": item["severity"]}
+                for item in items[:MAX_LIST_ITEMS]
+            ],
+            "violations_count": len(items),
+            "hard": sum(1 for item in items if item["severity"] == "hard"),
+            "soft": sum(1 for item in items if item["severity"] == "soft"),
+        }
+        if streamed:
+            attrs["streamed"] = True
+        return attrs
+
     def _repair_canon(
         self,
         spec: PersonaSpec,
@@ -4769,22 +4823,38 @@ class App:
         screened = False
         leaked = False
         collector = current_collector()
+
+        def record_evaluation(
+            attempt: int, outcome: str, found: Sequence[Dict[str, Any]],
+            evaluated: Optional[Sequence[Any]] = None,
+        ) -> None:
+            if collector is not None:
+                attrs = self._canon_eval_attributes(
+                    rules, attempt, outcome, found, evaluated=evaluated)
+                with collector.span("canon.evaluate", attrs):
+                    pass
+
         for index in range(MAX_CANON_REPAIRS + 1):
             if canary and scan_output(candidate, [canary]):
                 leaked = True
+                # Canon was never run on a leaked candidate.
+                record_evaluation(index + 1, "canary", [], evaluated=())
                 break
             delivered, verdict = self._screen_reply(candidate)
             if verdict["action"] != "allow":
                 screened = True
+                # A policy-screened candidate never reaches canon.
+                record_evaluation(index + 1, "screened", [], evaluated=())
                 break
+            found = validate_reply(delivered, {}, rules)
             hard = [
-                item
-                for item in validate_reply(delivered, {}, rules)
-                if item["severity"] == "hard"
+                item for item in found if item["severity"] == "hard"
             ]
             if not hard:
                 repaired_to_clean = True
+                record_evaluation(index + 1, "clean", found)
                 break
+            record_evaluation(index + 1, "violation", found)
             attempts.append(
                 {
                     "attempt": index + 1,
@@ -4879,7 +4949,12 @@ class App:
                        extra={"violations": hard, "rules_hash": rules.rules_hash})
 
     def _record_stream_canon(
-        self, context: Dict[str, Any], violations: Sequence[Dict[str, Any]]
+        self,
+        context: Dict[str, Any],
+        violations: Sequence[Dict[str, Any]],
+        *,
+        trace: Optional[Any] = None,
+        evaluated: Optional[Sequence[Any]] = None,
     ) -> None:
         """Record a streamed hard violation; only rule ids are stored (#25)."""
 
@@ -4894,6 +4969,15 @@ class App:
                 "created_at": self.now(),
             }
         )
+        collector = trace if trace is not None else current_collector()
+        if collector is None:
+            return
+        rules = self._canon_rules(context["spec"])
+        attrs = self._canon_eval_attributes(
+            rules, 1, "violation", violations, streamed=True,
+            evaluated=evaluated)
+        with collector.span("canon.evaluate", attrs):
+            pass
 
     def _finalize_reply(
         self,
@@ -5090,9 +5174,9 @@ class App:
                 "memories_used": [],
                 "critic": None,
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": context["turn"],
                 **self._no_claims(reply),
             }
@@ -5558,9 +5642,9 @@ class App:
                 "critic": None,
                 "memories_used": [],
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": turn,
                 **self._no_claims(reply),
             },
@@ -5672,6 +5756,7 @@ class App:
             rules = compile_canon(context["spec"])
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
+            canon_evaluated: Optional[Sequence[Any]] = None
             try:
                 stream = streamer(
                     context["spec"],
@@ -5692,6 +5777,7 @@ class App:
                     violation = guard.feed(delta)
                     if violation is not None:
                         canon_blocked = [violation]
+                        canon_evaluated = guard.prefix_rules
                         break
                     if not canary:
                         yield {"event": "chunk", "text": delta}
@@ -5717,6 +5803,7 @@ class App:
                     violation = guard.finish()
                     if violation is not None:
                         canon_blocked = [violation]
+                        canon_evaluated = guard.rules
                 if canon_blocked is None and not leaked and rules:
                     # Whole-reply rules (must_mention, timeline, ...) can only
                     # be decided once the reply is complete. Like the
@@ -5731,6 +5818,8 @@ class App:
                             for item in validate_reply(screened, {}, rules)
                             if item["severity"] == "hard"
                         ] or None
+                        if canon_blocked is not None:
+                            canon_evaluated = rules
                 if canon_blocked is not None:
                     # Same terminal shape as the rest of the streaming paths
                     # (#774): the text is already on the wire, so the answer is
@@ -5768,7 +5857,8 @@ class App:
                     # The partial text is already on the wire; the turn is
                     # rejected and no assistant message is stored, exactly as
                     # the non-streaming hard gate would do.
-                    self._record_stream_canon(context, canon_blocked)
+                    self._record_stream_canon(
+                        context, canon_blocked, evaluated=canon_evaluated)
                     return
                 reply = "".join(parts)
                 if not reply.strip():
@@ -6347,7 +6437,7 @@ class App:
             else []
         )
         if hard:
-            self._record_stream_canon(context, hard)
+            self._record_stream_canon(context, hard, trace=trace)
             trace.status = "error"
             self._finish_trace(trace)
             raise openai_compat.compat_error(
@@ -6452,6 +6542,10 @@ class App:
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
         conversation = self._require_conversation(conversation_id)
+        # Regenerating mints a turn and calls the model on the conversation's
+        # behalf, so the caller must first be admitted to its subject. This is
+        # before the persona/relationship reads and before any trace is started.
+        self._admission_subject(conversation["user_id"])
         character, spec, version = self._conversation_persona(conversation)
         persona_trace = self._persona_trace_attributes(version)
         # Regenerate takes its own turn, so it mints the same system-only
@@ -6459,6 +6553,11 @@ class App:
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        relationship = self.repo.decayed_relationship(
+            character["id"], conversation["user_id"], self.now()
+        )
+        spec.relationship_state = render_relationship_state(relationship)
+        relationship_trace = relationship_trace_attributes(relationship)
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -6515,6 +6614,7 @@ class App:
                 **persona_trace,
             }
         )
+        trace.set(relationship_trace)
         with capture_trace(trace):
             try:
                 candidates: List[Dict[str, Any]] = []
@@ -9230,6 +9330,53 @@ class App:
             limit=limit,
         )
 
+    def apply_relationship_event(
+        self,
+        character_id: str,
+        user_id: str,
+        event_type: str,
+        source_turn: int,
+        *,
+        conversation_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Apply one deterministic relationship transition and audit it (#29)."""
+        self._require_character(character_id)
+        if (isinstance(source_turn, bool) or not isinstance(source_turn, int)
+                or source_turn < 0):
+            raise ApiError(400, "bad_request", "source_turn must be a non-negative integer")
+        if conversation_id is not None:
+            conversation = self._require_conversation(conversation_id)
+            if (conversation["character_id"] != character_id
+                    or conversation.get("user_id") != user_id):
+                raise ApiError(400, "bad_request", "conversation does not belong to this relationship")
+        stamp = self.now() if now is None else float(now)
+        try:
+            transition, state = self.repo.apply_transition(
+                character_id, user_id, event_type, source_turn,
+                conversation_id=conversation_id, now=stamp,
+            )
+        except ValueError as error:
+            raise ApiError(400, "bad_request", str(error))
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(), actor="system",
+            action="relationship_transition", subject=character_id,
+            inputs={"character_id": character_id, "user_id": user_id,
+                    "type": event_type, "source_turn": source_turn,
+                    "conversation_id": conversation_id},
+            policy_version=RELATIONSHIP_POLICY_VERSION,
+            model_version=self.model_version,
+            scores=transition.decision_scores(), outcome=transition.reason,
+            trace_id=current_trace_id() or new_request_id(), created_at=stamp,
+        )
+        decision_id = record_decision(self.repo, decision, session_id=conversation_id)
+        return {
+            "applied": transition.applied, "reason": transition.reason,
+            "type": event_type, "delta": transition.delta,
+            "multiplier": transition.multiplier, "state": state,
+            "decision_id": decision_id or decision.decision_id,
+        }
+
     # -------------------------------------------------------------- proactivity
     def decide_proactive(
         self, payload: Dict[str, Any], *, now: Optional[float] = None
@@ -9335,6 +9482,23 @@ class App:
 
         character_id = payload.get("character_id")
         user_id = payload.get("user_id")
+        if character_id and current_principal():
+            self._require_character(str(character_id))
+        relationship = None
+        if (isinstance(character_id, str) and character_id
+                and isinstance(user_id, str) and user_id):
+            # The relationship read is user-scoped: naming another subject is
+            # a read admission decision, not a free lookup (#803 review B1).
+            if current_principal():
+                self._admission_subject(user_id)
+            decayed = self.repo.decayed_relationship(character_id, user_id, now)
+            relationship = {
+                "trust": round(float(decayed["trust"]), 6),
+                "tension": round(float(decayed["tension"]), 6),
+            }
+            for candidate in candidates:
+                candidate.trust = relationship["trust"]
+                candidate.tension = relationship["tension"]
 
         # The base policy already drops opt-outs, mute/snooze, quiet hours and
         # an explicit sent_today. Restraint is the second gate: it reads the
@@ -9430,7 +9594,11 @@ class App:
         result = {
             "selected": [asdict(candidate) for candidate in selected],
             "utilities": [
-                {"kind": candidate.kind, "utility": candidate_utility(candidate)}
+                {
+                    "kind": candidate.kind,
+                    "utility": candidate_utility(candidate),
+                    "relationship": relationship_utility(candidate),
+                }
                 for candidate in candidates
             ],
             "restraint": outcomes,
@@ -9460,11 +9628,12 @@ class App:
                     "min_gap": min_gap,
                     "opt_in": bool(state.get("opt_in", True)),
                     "quiet": [quiet_hours[0], quiet_hours[1]],
+                    "relationship_trust": relationship["trust"] if relationship else 0.0,
+                    "relationship_tension": relationship["tension"] if relationship else 0.0,
                 }
             )
-
-        if character_id and current_principal():
-            self._require_character(str(character_id))
+        if relationship is not None:
+            result["relationship"] = relationship
 
         # P34a: a selected send is composed from one relic the caller already
         # has, and the plan is recorded with the decision so the row explains

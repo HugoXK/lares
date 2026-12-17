@@ -160,6 +160,42 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         repository.reset()
         return repository
 
+    def test_a_paused_transition_serialises_with_dsar_erase(self):
+        repo, entered, release, applied = self.make_repo(), threading.Event(), threading.Event(), []
+        self.addCleanup(repo.close)
+        repo.save_relationship({"character_id": "c_dsar", "user_id": "u_dsar", "trust": 0.5, "intimacy": 0.2, "updated_at": 1.0})
+        # Built before the transition starts: a later constructor would run
+        # migration DDL that queues behind the paused transaction instead.
+        second, erased, waiting, passed = PostgresRepository(DSN), {}, threading.Event(), threading.Event()
+        original = repo.save_relationship
+        def pause(row):
+            entered.set()
+            self.assertTrue(release.wait(10), "transition was never released")
+            original(row)
+        repo.save_relationship = pause
+        worker = threading.Thread(target=lambda: applied.append(repo.apply_transition(
+            "c_dsar", "u_dsar", "vulnerability", 1, now=1000.0)[0].applied))
+        worker.start()
+        self.assertTrue(entered.wait(10), "transition never started")
+        def erase():
+            lock = second._lock_subject
+            second._lock_subject = lambda user: (waiting.set(), lock(user), passed.set())
+            try:
+                erased.update(second.hard_delete_user_data("u_dsar"))
+            finally:
+                second.close()
+        eraser = threading.Thread(target=erase)
+        eraser.start()
+        self.assertTrue(waiting.wait(10), "DSAR never reached the subject lock")
+        self.assertFalse(passed.wait(1.0), "DSAR erase passed the subject lock while the transition was paused")
+        self.assertTrue(eraser.is_alive(), "DSAR erase interleaved with transition")
+        release.set()
+        worker.join(10)
+        eraser.join(10)
+        self.assertEqual((applied, repo.get_relationship("c_dsar", "u_dsar"),
+                          repo.list_relationship_events("c_dsar", "u_dsar"),
+                          erased.get("relationships")), ([True], None, [], 2))
+
     def test_index_mode_reports_json_or_pgvector(self):
         # #461: the mode is reported by the adapter's own probe, so this runs
         # on a plain server (json) and on a pgvector server (pgvector) without
