@@ -5,12 +5,15 @@ state one, because a model paraphrases what it read in an earlier turn, in a
 shared relic, or before a retcon. This module scores a reply against the facts a
 character may *not* know and reports the ones it states. It decides nothing.
 
-Two rules, both script-agnostic. **verbatim**: the fact, normalised and stripped
-of punctuation and spacing, appears inside the reply (score ``1.0``).
-**paraphrase**: at least ``min_terms`` of the fact's identity-bearing terms
-appear in the reply and cover at least ``threshold`` of them. Terms are numbers,
-words of four characters or more that are not stopwords, and CJK bigrams; a word
-matches on a four-character prefix, so ``froze`` still matches ``frozen``.
+Two rules, both script-agnostic. **verbatim**: the fact's words end a clause of
+the reply — whole tokens for Latin text, a substring for CJK, with punctuation
+and spacing ignored (score ``1.0``). **paraphrase**: at least ``min_terms`` of
+the fact's identity-bearing terms appear in the reply and cover at least
+``threshold`` of them, matching only clauses whose negation polarity agrees
+with the fact's. Terms are numbers, words of four characters or more that are
+not stopwords (negation words are always terms), and CJK bigrams; a word longer
+than four characters matches on a four-character prefix, so ``froze`` still
+matches ``frozen`` while ``dead`` does not match ``deadly``.
 
 A hit carries the fact id, the score, the reason and two counts — never a term
 and never the fact text, because the caller writes hits into an audit record.
@@ -33,25 +36,41 @@ DEFAULT_MIN_TERMS = 2
 #: Shorter words carry no identity ("the", "and", "in") and are never terms.
 MIN_WORD_LENGTH = 4
 #: Words match on this prefix, so a regular verb form still matches its lemma.
+#: A four-letter term must match whole, which keeps ``dead`` out of ``deadly``.
 PREFIX_LENGTH = 4
 #: A shorter fact would match a reply by accident when quoted verbatim.
 MIN_VERBATIM_LENGTH = 12
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 _TOKEN_RE = re.compile(r"[0-9]+|[^\W\d_]+", re.UNICODE)
+#: Clause boundaries; a period between digits is a decimal point, not a stop.
+_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<!\d)\.|\.(?!\d)|[!?;:,，。！？；：\u2014\u2013])+")
+#: Comma-less coordinated independent clauses ("... dead and ... not frozen").
+#: Each conjunct gets its own negation polarity.
+_COORDINATION_RE = re.compile(r"\s+(?:and|but)\s+")
+
+#: Negation markers. They are never dropped by the length filter, and a
+#: paraphrase is compared only against clauses with the fact's own polarity.
+_NEGATIONS = frozenset("""
+cannot neither never no nobody none nor not nothing nowhere
+""".split())
+
+#: Chinese negation characters. They stay inside the bigrams (see ``_CJK_STOP``)
+#: and mark a clause as negated, so "公爵没死" cannot reduce to "公爵死".
+_CJK_NEGATIONS = frozenset("没不未无莫勿别甭否")
 
 #: Function words and light verbs. Nothing here can identify a claim, and a
 #: reply that shares only these with a fact has said nothing about it.
 _STOPWORDS = frozenset("""
 about after again against all almost along already also although always among
 another any anyone anything around away back became because become becomes
-been before began begin begins behind being below between both came cannot
+been before began begin begins behind being below between both came
 come comes coming could does doing done down during each either else enough
 even ever every everyone everything few find first found from gave give given
 gives going gone good great had half has have having held here hers himself
 hold holds however into itself just keep keeps kept last least left less like
 live lived lives made make makes many might more most much must near need
-needs never next nothing only other others our ours over own part perhaps put
+needs next only other others our ours over own part perhaps put
 puts said same saw say says see seem seemed seems seen several shall should
 since some something start started starts still such take taken takes tell
 tells than that their theirs them then there these they thing things think
@@ -63,9 +82,10 @@ yours
 
 #: Chinese function characters and particles. Removing them before bigramming
 #: turns "公爵已经死了" into the claim "公爵死" instead of five bigrams in which
-#: the connective dilutes the entity.
+#: the connective dilutes the entity. Negation characters are NOT removed: they
+#: flip the claim ("公爵没死" must not reduce to "公爵死").
 _CJK_STOP = frozenset(
-    "的了是在和与也都就而及或把被让给向从到对于上下里中这那有没不很最更已"
+    "的了是在和与也都就而及或把被让给向从到对于上下里中这那有很最更已"
     "经过着呢吗吧啊哦嗯"
 )
 
@@ -84,6 +104,40 @@ def squash(text: str) -> str:
     """
 
     return "".join(character for character in normalize(text) if character.isalnum())
+
+
+def _clauses(text: str) -> List[str]:
+    """Split normalised ``text`` into clauses; punctuation is dropped."""
+
+    return [part.strip() for part in _CLAUSE_SPLIT_RE.split(normalize(text)) if part.strip()]
+
+
+def _predicates(text: str) -> List[str]:
+    """Split ``text`` into predicate-sized clauses for polarity.
+
+    Punctuation boundaries are honoured, and comma-less conjuncts joined by
+    ``and``/``but`` are separated so a negation in one conjunct does not bleed
+    into its neighbour.
+    """
+
+    predicates: List[str] = []
+    for clause in _clauses(text):
+        for part in _COORDINATION_RE.split(clause):
+            part = part.strip()
+            if part:
+                predicates.append(part)
+    return predicates
+
+
+def _is_negated(text: str) -> bool:
+    """True when ``text`` carries a negation marker."""
+
+    low = normalize(text)
+    if "n't" in low or "n\u2019t" in low:
+        return True
+    if any(character in _CJK_NEGATIONS for character in low):
+        return True
+    return any(token in _NEGATIONS for token in _TOKEN_RE.findall(low))
 
 
 def _runs(text: str) -> Iterable[Tuple[str, bool]]:
@@ -120,6 +174,8 @@ def salient_terms(text: str) -> List[str]:
             if token.isdigit():
                 if len(token) >= 2:
                     terms.append(token)
+            elif token in _NEGATIONS:
+                terms.append(token)
             elif len(token) >= MIN_WORD_LENGTH and token not in _STOPWORDS:
                 terms.append(token)
     seen: Set[str] = set()
@@ -146,11 +202,69 @@ def _index(reply: str) -> Tuple[Set[str], Set[str]]:
 def _matches(term: str, terms: Set[str], prefixes: Set[str]) -> bool:
     if term in terms:
         return True
-    return len(term) >= PREFIX_LENGTH and term[:PREFIX_LENGTH] in prefixes
+    return len(term) > PREFIX_LENGTH and term[:PREFIX_LENGTH] in prefixes
 
 
 def _matched(wanted: Sequence[str], terms: Set[str], prefixes: Set[str]) -> List[str]:
     return [term for term in wanted if _matches(term, terms, prefixes)]
+
+
+def _verbatim_atoms(text: str) -> List[str]:
+    """Atoms for verbatim comparison: Latin words/numbers and CJK characters."""
+
+    atoms: List[str] = []
+    for run, is_cjk in _runs(normalize(text)):
+        if is_cjk:
+            atoms.extend(run)
+        else:
+            atoms.extend(_TOKEN_RE.findall(run))
+    return atoms
+
+
+def _is_verbatim(fact: str, reply: str) -> bool:
+    """True when ``fact`` ends a clause of ``reply`` on word boundaries.
+
+    Latin text matches whole tokens in order, so a fact cannot match a prefix
+    of a longer word ("dead" vs "deadly") or of a longer clause ("dead" vs
+    "dead set against it"). A CJK run has no word boundaries and matches as a
+    character sequence.
+    """
+
+    if len(squash(fact)) < MIN_VERBATIM_LENGTH:
+        return False
+    needle = _verbatim_atoms(fact)
+    if not needle:
+        return False
+    for clause in _clauses(reply) + _predicates(reply):
+        atoms = _verbatim_atoms(clause)
+        if len(atoms) >= len(needle) and atoms[-len(needle):] == needle:
+            return True
+    return False
+
+
+def _terms_for_polarity(
+    clauses: Sequence[Tuple[bool, Set[str], Set[str]]],
+    negated: bool,
+) -> Tuple[Set[str], Set[str]]:
+    """Union the term indexes of the reply clauses matching ``negated``."""
+
+    terms: Set[str] = set()
+    prefixes: Set[str] = set()
+    for clause_negated, clause_terms, clause_prefixes in clauses:
+        if clause_negated == negated:
+            terms.update(clause_terms)
+            prefixes.update(clause_prefixes)
+    return terms, prefixes
+
+
+def _clause_indexes(reply: str) -> List[Tuple[bool, Set[str], Set[str]]]:
+    """``(negated, terms, prefixes)`` for each clause of ``reply``."""
+
+    clauses: List[Tuple[bool, Set[str], Set[str]]] = []
+    for clause in _predicates(reply):
+        terms, prefixes = _index(clause)
+        clauses.append((_is_negated(clause), terms, prefixes))
+    return clauses
 
 
 def scan_reply(
@@ -171,25 +285,23 @@ def scan_reply(
     reply_text = normalize(reply)
     if not reply_text:
         return []
-    reply_squashed = squash(reply_text)
-    terms, prefixes = _index(reply_text)
+    clauses = _clause_indexes(reply_text)
     hits: List[Dict[str, Any]] = []
     for fact in facts:
         fact_id = str(fact.get("id") or "")
         text = str(fact.get("fact") or "").strip()
         if not fact_id or not text:
             continue
-        squashed = squash(text)
-        if len(squashed) >= MIN_VERBATIM_LENGTH and squashed in reply_squashed:
+        wanted = salient_terms(text)
+        if _is_verbatim(text, reply_text):
             hits.append({
                 "fact_id": fact_id, "score": 1.0, "reason": "verbatim",
-                "matched_count": len(salient_terms(text)),
-                "term_count": len(salient_terms(text)),
+                "matched_count": len(wanted), "term_count": len(wanted),
             })
             continue
-        wanted = salient_terms(text)
         if not wanted:
             continue
+        terms, prefixes = _terms_for_polarity(clauses, _is_negated(text))
         matched = _matched(wanted, terms, prefixes)
         coverage = len(matched) / len(wanted)
         if len(matched) >= min_terms and coverage >= threshold:
@@ -210,14 +322,12 @@ def explain(fact: str, reply: str) -> Dict[str, Any]:
     """
 
     wanted = salient_terms(fact)
-    terms, prefixes = _index(normalize(reply))
+    clauses = _clause_indexes(normalize(reply))
+    terms, prefixes = _terms_for_polarity(clauses, _is_negated(fact))
     matched = _matched(wanted, terms, prefixes)
     return {
         "terms": wanted,
         "matched": matched,
         "coverage": (len(matched) / len(wanted)) if wanted else 0.0,
-        "verbatim": (
-            len(squash(fact)) >= MIN_VERBATIM_LENGTH
-            and squash(fact) in squash(reply)
-        ),
+        "verbatim": _is_verbatim(fact, reply),
     }

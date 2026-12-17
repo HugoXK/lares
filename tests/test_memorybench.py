@@ -13,6 +13,7 @@ import io
 import json
 import socket
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 from lares import holdout, memorybench
@@ -20,14 +21,17 @@ from lares.cli import main
 from lares.memory import Memory
 from lares.memorybench import (
     ABSTAIN_SCORE_FLOOR,
+    CI_LEVEL,
     DEFAULT_K,
     DEFAULT_MIN_RECALL,
+    DEFAULT_MIN_SUPERSESSION,
     MODEL,
     NOW,
     build_world,
     evaluate,
     format_memory,
     run_memory_suite,
+    wilson_interval,
 )
 
 
@@ -448,9 +452,16 @@ class MemoryAbstentionTrapTests(unittest.TestCase):
         report = run_memory_suite()
         self.assertEqual(report["categories"]["abstention"]["n"], 20)
         self.assertEqual(report["categories"]["abstention"]["accuracy"], 1.0)
+        lines = format_memory(report).splitlines()
+        self.assertIn(
+            "recall@5 1.000 (n=38) / abstention 1.000 (n=20), 58 checks, 0 failed", lines
+        )
+        self.assertIn(
+            "95% CI (wilson): recall@5 [0.908, 1.000] / abstention [0.839, 1.000]", lines
+        )
         self.assertEqual(
-            format_memory(report).splitlines()[-1],
-            "recall@5 1.000 (n=38) / abstention 1.000 (n=20), 58 checks, 0 failed",
+            lines[-2],
+            "flip 1.000 (n=4) / contradiction 1.000 (n=4), 8 checks, 0 stale revived",
         )
 
     def test_every_abstention_case_carries_a_unique_id_in_json(self):
@@ -533,8 +544,8 @@ class MemoryHoldoutTests(unittest.TestCase):
 
     def _all_cases(self, seed):
         report = run_memory_suite(seed=seed)
-        return (report["categories"]["single_hop"]["cases"]
-                + report["categories"]["abstention"]["cases"])
+        categories = report["categories"]
+        return [case for category in categories.values() for case in category["cases"]]
 
     def test_the_holdout_block_states_what_it_withheld(self):
         report = run_memory_suite(seed=7, holdout=0.2)
@@ -542,8 +553,8 @@ class MemoryHoldoutTests(unittest.TestCase):
         self.assertEqual(block["seed"], 7)
         self.assertEqual(block["fraction"], 0.2)
         self.assertEqual(block["algorithm"], holdout.ALGORITHM)
-        self.assertEqual(block["total"], 58)
-        self.assertEqual(block["scored"] + block["held_out"], 58)
+        self.assertEqual(block["total"], 66)
+        self.assertEqual(block["scored"] + block["held_out"], 66)
         self.assertGreaterEqual(block["held_out"], 1)
         expected = sorted(case["id"] for case in self._all_cases(7)
                           if holdout.is_held_out(7, case["id"], 0.2))
@@ -553,10 +564,13 @@ class MemoryHoldoutTests(unittest.TestCase):
         kept = [case for case in self._all_cases(7)
                 if not holdout.is_held_out(7, case["id"], 0.2)]
         report = run_memory_suite(seed=7, holdout=0.2)
-        single, absent = report["categories"]["single_hop"], report["categories"]["abstention"]
-        self.assertEqual(single["n"] + absent["n"], len(kept))
-        self.assertEqual(single["n"] + absent["n"], report["holdout"]["scored"])
-        self.assertEqual({case["id"] for case in single["cases"] + absent["cases"]},
+        categories = report["categories"]
+        single, absent = categories["single_hop"], categories["abstention"]
+        scored = sum(category["n"] for category in categories.values())
+        self.assertEqual(scored, len(kept))
+        self.assertEqual(scored, report["holdout"]["scored"])
+        self.assertEqual({case["id"] for category in categories.values()
+                          for case in category["cases"]},
                          {case["id"] for case in kept})
         self.assertEqual(single["recall_at_5"],
                          sum(1 for case in single["cases"] if case["passed"]) / single["n"])
@@ -573,7 +587,7 @@ class MemoryHoldoutTests(unittest.TestCase):
         self.assertEqual(first[1], second[1])
         block = json.loads(first[1])["holdout"]
         self.assertEqual(block["seed"], 7)
-        self.assertEqual(block["total"], 58)
+        self.assertEqual(block["total"], 66)
 
     def test_holdout_without_a_seed_is_a_usage_error(self):
         code, _, err = _run(["bench", "--suite", "memory", "--holdout", "0.2"])
@@ -586,6 +600,134 @@ class MemoryHoldoutTests(unittest.TestCase):
                 ["bench", "--suite", "memory", "--holdout", fraction, "--seed", "7"])
             self.assertEqual(code, 2, fraction)
             self.assertIn("--holdout must be a number between 0 and 1", err)
+
+
+class MemoryIntervalTests(unittest.TestCase):
+    """P21b (#24): a category's point estimate never stands alone.
+
+    58 cases cannot support a two-point regression claim on their own, so every
+    category publishes the Wilson interval beside the number it reports.
+    """
+
+    def test_a_perfect_score_is_not_certainty(self):
+        perfect, empty = wilson_interval(20, 20), wilson_interval(0, 20)
+        self.assertLess(perfect["low"], 1.0)
+        self.assertEqual((perfect["high"], empty["low"]), (1.0, 0.0))
+        self.assertGreater(empty["high"], 0.0)
+
+    def test_the_interval_brackets_the_estimate_and_stays_in_the_unit_range(self):
+        for successes, n in ((19, 20), (10, 20), (38, 38), (7, 38), (1, 58)):
+            interval = wilson_interval(successes, n)
+            self.assertLessEqual(interval["low"], successes / n, (successes, n))
+            self.assertGreaterEqual(interval["high"], successes / n, (successes, n))
+            self.assertGreaterEqual(interval["low"], 0.0)
+            self.assertLessEqual(interval["high"], 1.0)
+            self.assertEqual((interval["level"], interval["method"]), (CI_LEVEL, "wilson"))
+
+    def test_more_cases_and_a_lower_level_narrow_the_interval(self):
+        small, large = wilson_interval(20, 20), wilson_interval(200, 200)
+        self.assertGreater(large["low"], small["low"])
+        wide, narrow = wilson_interval(19, 20, 0.99), wilson_interval(19, 20, 0.90)
+        self.assertLess(wide["low"], narrow["low"])
+        self.assertGreater(wide["high"], narrow["high"])
+
+    def test_an_empty_sample_has_no_interval_and_a_bad_count_is_refused(self):
+        self.assertIsNone(wilson_interval(0, 0))
+        for bad in ((21, 20), (-1, 20), (0, -1)):
+            with self.assertRaises(ValueError):
+                wilson_interval(*bad)
+        for level in (0.0, 1.0, 1.5):
+            with self.assertRaises(ValueError):
+                wilson_interval(1, 2, level)
+
+    def test_every_category_publishes_the_interval_of_what_it_scored(self):
+        for report in (run_memory_suite(), run_memory_suite(seed=7, holdout=0.2)):
+            for name, category in report["categories"].items():
+                metric = category.get("recall_at_5", category.get("accuracy"))
+                interval = category["ci"]
+                self.assertIsNotNone(interval, name)
+                self.assertLessEqual(interval["low"], metric, name)
+                self.assertGreaterEqual(interval["high"], metric, name)
+                self.assertEqual(interval["method"], "wilson")
+        self.assertEqual(run_memory_suite()["categories"]["abstention"]["ci"],
+                         run_memory_suite()["categories"]["abstention"]["ci"])
+
+
+class MemorySupersessionTests(unittest.TestCase):
+    """P21c (#24): a replaced claim must not come back beside the current one.
+
+    ``preference_flip`` and ``contradiction`` are the two categories the pinned
+    world cannot carry, so they score their own corpus. The negative control is
+    the point of the category: reopening a stale window must turn the case red,
+    and it must turn it red even when the current claim still ranks first.
+    """
+
+    def _pairs(self):
+        world = memorybench.build_supersession_world()
+        by_id = {memory.id: memory for memory in world["memories"]}
+        return [(by_id[question["stale_id"]], by_id[question["current_id"]], question)
+                for question in world["questions"]]
+
+    def test_the_stale_row_carries_a_real_closed_window(self):
+        pairs = self._pairs()
+        self.assertEqual(len(pairs), 8)
+        for stale, current, question in pairs:
+            self.assertEqual(stale.status, "superseded", question["id"])
+            self.assertEqual(stale.superseded_by, current.id, question["id"])
+            self.assertEqual(stale.valid_to, current.valid_from, question["id"])
+            self.assertFalse(stale.is_valid_at(current.valid_from), question["id"])
+            self.assertTrue(current.is_valid_at(NOW), question["id"])
+            self.assertEqual(stale.meta["key"], current.meta["key"], question["id"])
+            self.assertNotEqual(stale.meta["object"], current.meta["object"], question["id"])
+
+    def test_a_flip_happens_later_in_one_session_and_a_contradiction_across_two(self):
+        for stale, current, question in self._pairs():
+            if question["category"] == "preference_flip":
+                self.assertEqual(stale.source_id, current.source_id, question["id"])
+                self.assertGreater(current.source_turn, stale.source_turn, question["id"])
+            else:
+                self.assertEqual(question["category"], "contradiction", question["id"])
+                self.assertNotEqual(stale.source_id, current.source_id, question["id"])
+
+    def test_the_current_claim_is_retrieved_and_the_stale_one_is_never_a_candidate(self):
+        report = run_memory_suite()
+        for name in ("preference_flip", "contradiction"):
+            category = report["categories"][name]
+            self.assertEqual(category["n"], 4, name)
+            self.assertEqual(category["recall_at_5"], 1.0, name)
+            self.assertEqual(category["accuracy"], 1.0, name)
+            self.assertEqual(category["stale_revived"], 0, name)
+            self.assertEqual(category["ci"]["method"], "wilson", name)
+            for case in category["cases"]:
+                self.assertIsNotNone(case["rank"], case["id"])
+                self.assertFalse(case["stale_revived"], case["id"])
+        ids = [case["id"] for category in report["categories"].values()
+               for case in category["cases"]]
+        self.assertEqual(len(set(ids)), len(ids))
+
+    def test_a_revived_stale_row_fails_the_case_even_when_the_current_one_ranks_first(self):
+        world = memorybench.build_supersession_world()
+        reopened = [replace(memory, status="active", valid_to=None, superseded_by=None)
+                    if memory.status == "superseded" else memory
+                    for memory in world["memories"]]
+        cases = memorybench._supersession_cases(dict(world, memories=reopened),
+                                                DEFAULT_K, "contradiction")
+        self.assertTrue(cases)
+        for case in cases:
+            self.assertEqual(case["rank"], 1, case["id"])
+            self.assertTrue(case["stale_revived"], case["id"])
+            self.assertFalse(case["passed"], case["id"])
+
+    def test_the_suite_fails_when_a_supersession_category_misses_its_floor(self):
+        self.assertTrue(run_memory_suite()["passed"])
+        self.assertEqual(run_memory_suite()["thresholds"]["min_supersession"],
+                         DEFAULT_MIN_SUPERSESSION)
+        self.assertFalse(run_memory_suite(min_supersession=1.01)["passed"])
+
+    def test_the_same_seed_rebuilds_the_same_supersession_cases(self):
+        first, second = run_memory_suite()["categories"], run_memory_suite()["categories"]
+        for name in ("preference_flip", "contradiction"):
+            self.assertEqual(first[name], second[name], name)
 
 
 if __name__ == "__main__":

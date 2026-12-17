@@ -27,7 +27,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 # Section names, most-stable first: a provider's prompt cache rewards an
 # identical prefix, so the order is fixed rather than taken from dict order.
 SECTION_ORDER = (
-    "system", "persona", "canon", "summaries", "relics", "history", "user",
+    "system", "persona", "canon", "summaries", "relics", "exemplars",
+    "history", "user",
 )
 
 # Sections that may never be dropped, at any budget. Canon and safety live
