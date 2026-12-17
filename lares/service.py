@@ -9447,6 +9447,28 @@ class App:
         self.repo.save_relationship(relationship)
         return relationship
 
+    def reset_relationship(
+        self, character_id: str, user_id: str = "keeper", *,
+        confirm: Any = "", reason: Any = "", actor: Any = "operator",
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Reset a relationship to neutral after explicit confirmation (#29)."""
+
+        from . import relationship_reset
+
+        character = self._require_character(character_id)
+        try:
+            return relationship_reset.reset_relationship(
+                self.repo, character_id, user_id, confirm=confirm,
+                reason=reason, actor=actor,
+                tenant_id=str(character.get("tenant_id") or current_tenant()),
+                policy_version=self.policy_version,
+                model_version=self.model_version,
+                now=self.now() if now is None else now,
+                trace_id=current_trace_id() or new_request_id())
+        except relationship_reset.RelationshipResetError as error:
+            raise ApiError(error.status, error.code, str(error)) from error
+
     def get_world_facts(self, world_id: str) -> Dict[str, Any]:
         """One world's facts for the caller's tenant (#30 P27d).
 
