@@ -43,7 +43,11 @@ MIN_VERBATIM_LENGTH = 12
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 _TOKEN_RE = re.compile(r"[0-9]+|[^\W\d_]+", re.UNICODE)
-_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:,，。！？；：]+")
+#: Clause boundaries; a period between digits is a decimal point, not a stop.
+_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<!\d)\.|\.(?!\d)|[!?;:,，。！？；：\u2014\u2013])+")
+#: Comma-less coordinated independent clauses ("... dead and ... not frozen").
+#: Each conjunct gets its own negation polarity.
+_COORDINATION_RE = re.compile(r"\s+(?:and|but)\s+")
 
 #: Negation markers. They are never dropped by the length filter, and a
 #: paraphrase is compared only against clauses with the fact's own polarity.
@@ -106,6 +110,23 @@ def _clauses(text: str) -> List[str]:
     """Split normalised ``text`` into clauses; punctuation is dropped."""
 
     return [part.strip() for part in _CLAUSE_SPLIT_RE.split(normalize(text)) if part.strip()]
+
+
+def _predicates(text: str) -> List[str]:
+    """Split ``text`` into predicate-sized clauses for polarity.
+
+    Punctuation boundaries are honoured, and comma-less conjuncts joined by
+    ``and``/``but`` are separated so a negation in one conjunct does not bleed
+    into its neighbour.
+    """
+
+    predicates: List[str] = []
+    for clause in _clauses(text):
+        for part in _COORDINATION_RE.split(clause):
+            part = part.strip()
+            if part:
+                predicates.append(part)
+    return predicates
 
 
 def _is_negated(text: str) -> bool:
@@ -214,7 +235,7 @@ def _is_verbatim(fact: str, reply: str) -> bool:
     needle = _verbatim_atoms(fact)
     if not needle:
         return False
-    for clause in _clauses(reply):
+    for clause in _clauses(reply) + _predicates(reply):
         atoms = _verbatim_atoms(clause)
         if len(atoms) >= len(needle) and atoms[-len(needle):] == needle:
             return True
@@ -240,7 +261,7 @@ def _clause_indexes(reply: str) -> List[Tuple[bool, Set[str], Set[str]]]:
     """``(negated, terms, prefixes)`` for each clause of ``reply``."""
 
     clauses: List[Tuple[bool, Set[str], Set[str]]] = []
-    for clause in _clauses(reply):
+    for clause in _predicates(reply):
         terms, prefixes = _index(clause)
         clauses.append((_is_negated(clause), terms, prefixes))
     return clauses

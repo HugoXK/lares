@@ -134,6 +134,40 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual([hit["fact_id"] for hit in hits], ["f_river"])
         hits = scan_reply("The duke is dead, and the river is not frozen.", FACTS)
         self.assertEqual([hit["fact_id"] for hit in hits], ["f_duke"])
+        # Comma-less mixed polarity: the negation must not cross the conjunct.
+        hits = scan_reply("The duke is not dead and the river is frozen.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_river"])
+        hits = scan_reply("The duke is dead and the river is not frozen.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_duke"])
+
+    def test_negation_does_not_cross_comma_less_coordination(self):
+        for reply in (
+            "The duke is dead and the river is not frozen.",
+            "The duke is dead but the river is not frozen.",
+            "The duke is dead \u2014 I'm not joking.",
+        ):
+            with self.subTest(reply=reply):
+                hits = scan_reply(reply, FACTS)
+                self.assertEqual([hit["fact_id"] for hit in hits], ["f_duke"])
+                self.assertEqual(hits[0]["reason"], "verbatim")
+        # Mixed polarity in the other direction: only the positive claim hits.
+        for reply in (
+            "The duke is not dead but the river is frozen.",
+            "The duke is not dead \u2014 the river is frozen.",
+        ):
+            with self.subTest(reply=reply):
+                hits = scan_reply(reply, FACTS)
+                self.assertEqual([hit["fact_id"] for hit in hits], ["f_river"])
+                self.assertEqual(hits[0]["reason"], "verbatim")
+
+    def test_a_decimal_point_is_not_a_clause_boundary(self):
+        # "1794.5" must not split into two clauses that make the fact a suffix.
+        hits = scan_reply("The siege of Ashfall begins in 1794.5 today.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_siege"])
+        self.assertNotEqual(hits[0]["reason"], "verbatim")
+        hits = scan_reply("Ashfall begins in 1794.5 today.", FACTS)
+        self.assertEqual([hit["fact_id"] for hit in hits], ["f_siege"])
+        self.assertEqual(hits[0]["reason"], "paraphrase")
 
     def test_a_negated_fact_matches_only_a_negated_reply(self):
         fact = [{"id": "f_alive", "fact": "The duke is not dead."}]
