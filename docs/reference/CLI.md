@@ -515,7 +515,7 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 
 - `-h, --help`: show this help message and exit
 - `--tenant`: exact tenant id on the record
-- `--action`: decision action (memory_write, retrieval, safety_refusal)
+- `--action`: decision action (memory_write, retrieval, safety_refusal, world_knowledge)
 - `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
 - `--limit`
 - `--turn`: every decision of one turn (<conversation>:<n>)

@@ -135,7 +135,13 @@ from .grounding import (
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .keyring import KEY_DIR_ENV, Keyring
-from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .llm import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    DeterministicGateway,
+    ModelGateway,
+    world_fact_cost,
+    world_fact_header_cost,
+)
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
@@ -936,6 +942,7 @@ class App:
         media_scanner: Optional[Any] = None,
         media_policy: Optional[MediaPolicy] = None,
         at_rest_mode: Optional[str] = None,
+        world_fact_max_tokens: int = 512,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -1072,6 +1079,9 @@ class App:
             or getattr(self.gateway, "name", None)
             or type(self.gateway).__name__
         )
+        # #30 P27b: the token budget one turn's world knowledge may spend; ``0``
+        # turns the section off, the default fits a few dozen short facts.
+        self.world_fact_max_tokens = max(0, int(world_fact_max_tokens))
         attach = getattr(self.gateway, "attach_metrics", None)
         if attach is not None:
             attach(self.metrics)
@@ -3868,24 +3878,115 @@ class App:
     def _conversation_persona(
         self, conversation: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], PersonaSpec, Optional[Dict[str, Any]]]:
-        """Compile the pinned version; legacy unpinned rows use the current card."""
+        """Compile the pinned version; legacy unpinned rows use the current card.
+
+        World facts are attached separately once a turn has passed validation,
+        screening, admission and budget checks (#30 P27b), so a refused request
+        cannot write a ``world_knowledge`` decision.
+        """
+
         character = self._require_character(conversation["character_id"])
         version_id = conversation.get("persona_version_id")
-        if not version_id:
-            return character, PersonaSpec.from_card(character["card"]), None
-        try:
-            version = self.repo.get_persona_version(str(version_id))
-        except PersonaVersionNotFound:
-            raise ApiError(
-                409, "persona_version_missing",
-                "conversation pins a persona version that no longer exists",
-            ) from None
-        if version["character_id"] != conversation["character_id"]:
-            raise ApiError(
-                409, "persona_version_mismatch",
-                "persona version belongs to another character",
-            )
-        return character, PersonaSpec.from_card(version["spec"]), version
+        version = None
+        if version_id:
+            try:
+                version = self.repo.get_persona_version(str(version_id))
+            except PersonaVersionNotFound:
+                raise ApiError(
+                    409, "persona_version_missing",
+                    "conversation pins a persona version that no longer exists",
+                ) from None
+            if version["character_id"] != conversation["character_id"]:
+                raise ApiError(
+                    409, "persona_version_mismatch",
+                    "persona version belongs to another character",
+                )
+        spec = PersonaSpec.from_card(version["spec"] if version else character["card"])
+        return character, spec, version
+
+    def _attach_world_facts(
+        self,
+        spec: PersonaSpec,
+        character_id: str,
+        *,
+        now: float,
+        conversation_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Attach only the world facts this character may know right now (#30).
+
+        ``world_facts_for`` is the retrieval contract; the per-fact ``can_know``
+        re-check at this boundary keeps a wrong adapter from crossing the
+        knowledge line, as the exemplar path re-checks consent. One audited
+        decision carries the input hash and the scores, never the fact text.
+        """
+
+        tenant_id = current_tenant()
+        rows = self.repo.world_facts_for(character_id, now, tenant_id=tenant_id)
+        if not rows:
+            return []
+        candidates: List[List[str]] = []
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            candidates.append([
+                fact_id,
+                hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            ])
+        candidates.sort()
+        candidates_hash = hashlib.sha256(
+            json.dumps(candidates, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        header_cost = world_fact_header_cost()
+        selected: List[Dict[str, str]] = []
+        used, dropped, rejected = 0, 0, 0
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            if not self.repo.can_know(character_id, fact_id, now, tenant_id=tenant_id):
+                rejected += 1
+                continue
+            cost = world_fact_cost(text)
+            # The shared block header (and its untrusted-data rule) is paid
+            # once, by the first selected fact, and counts against the cap.
+            overhead = 0 if selected else header_cost
+            if self.world_fact_max_tokens <= 0 or used + overhead + cost > self.world_fact_max_tokens:
+                dropped += 1
+                continue
+            selected.append({"id": fact_id, "text": text})
+            used += cost + overhead
+        spec.world_facts = selected
+        selected_tokens = used
+        collector = current_collector()
+        decision = DecisionRecord.build(
+            tenant_id=str(getattr(collector, "tenant_id", None) or tenant_id or "default"),
+            actor="system",
+            action="world_knowledge",
+            subject=character_id,
+            inputs={
+                "script": "world_knowledge", "character_id": character_id,
+                "conversation_id": conversation_id, "as_of": float(now),
+                "token_budget": self.world_fact_max_tokens,
+                "candidates_hash": candidates_hash,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "candidate_count": float(len(rows)), "selected_count": float(len(selected)),
+                "selected_tokens": float(selected_tokens),
+                "header_tokens": float(header_cost if selected else 0),
+                "token_budget": float(self.world_fact_max_tokens),
+                "dropped_count": float(dropped), "rejected_count": float(rejected),
+            },
+            outcome="attached" if selected else "empty",
+            trace_id=getattr(collector, "trace_id", None) or new_request_id(),
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
+        return selected
 
     @staticmethod
     def _persona_trace_attributes(
@@ -4560,6 +4661,18 @@ class App:
             if verdict["action"] == "support"
             else self._injection_verdict(conversation, history, text)
         )
+        # Attach world facts only when this accepted turn will actually build a
+        # prompt. Refused (4xx/policy) and support/injection-refusal turns write
+        # no ``world_knowledge`` decision (#30 P27b).
+        if verdict["action"] != "support" and not (
+            injection and injection["blocked"]
+        ):
+            self._attach_world_facts(
+                spec,
+                conversation["character_id"],
+                now=now,
+                conversation_id=conversation.get("id"),
+            )
 
         turn = int(conversation["turn"]) + 1
         if not self.repo.save_conversation_turn(
@@ -6594,6 +6707,12 @@ class App:
             character,
             self.now(),
             turn_id=str(turn),
+        )
+        self._attach_world_facts(
+            spec,
+            conversation["character_id"],
+            now=self.now(),
+            conversation_id=conversation_id,
         )
         trace = start_turn_trace(
             self.repo,

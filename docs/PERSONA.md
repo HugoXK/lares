@@ -223,6 +223,30 @@ instruction so replay reproduces the prompt after live state changes.
 Regeneration refreshes the posture before the model call. Refused turns write
 no relationship state.
 
+## World knowledge a character may know (P27b, #30)
+
+World facts carry a `visibility` (`public`/`faction`/`private`/`secret`) and a
+`valid_from`/`valid_to` window; `character_knowledge` holds the per-character
+`knows` edge. Every generation surface compiles its spec through
+`App._conversation_persona`. Only an accepted chat or regenerate turn attaches
+facts (after validation, screening/admission/adult and budget checks; support
+and injection-refusal turns attach none), and it attaches **only** the facts
+`world_facts_for(character_id, as_of)` returns and re-checks each with
+`can_know` at the injection boundary, so a wrong adapter cannot cross the
+knowledge line; a fact the character may not know is never rendered. The
+lookup is intentionally tenant-wide (there is no conversation-to-world link),
+so all worlds in a tenant share one world namespace. The block is labelled
+untrusted data (`kind="world_fact"`), capped at
+`LARES_WORLD_FACT_MAX_TOKENS` (default `512`, `0` = off) counting the shared
+block header once, and rides inside the system message so a provider's prompt
+cache keeps the prefix. A turn with candidate facts writes one
+`world_knowledge` decision — input hash binding a digest of candidate ids and
+SHA-256 text hashes (never the text itself), policy/model version,
+candidate/selected/dropped/rejected counts and the token budget — readable
+with `lares audit decisions --action world_knowledge --json`. Replay restores
+the turn's own snapshot from the record's `params.world_facts` instead of
+re-reading today's world, so a retcon cannot rewrite an old prompt.
+
 ## Persona spec schema upcasters
 
 Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
