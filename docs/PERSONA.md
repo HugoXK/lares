@@ -155,6 +155,42 @@ outcome.
 Operators can inspect the stored state, its decayed view, and the decoded recent
 event log with `GET /v1/relationships/{characterId}`.
 
+### What a reply may not say (P27e, #30)
+
+A prompt guard keeps unknown world facts out of the prompt; a reply can still
+state one, because a model paraphrases what it read in an earlier turn, in a
+shared relic, or before a retcon. `lares.worldguard` is the detector for that:
+`scan_reply(reply, hidden_facts)` reports the facts a reply states, best first,
+and each hit carries the fact id, the score, the reason (`verbatim` or
+`paraphrase`) and two counts — never a term and never the fact text, so a hit
+is safe to write into an audit record. `explain()` names the matched terms; it
+is a console diagnostic, not a log line.
+
+Two rules, both script-agnostic. A fact quoted verbatim — normalised, with
+punctuation and spacing removed — is a hit at score `1.0`. Otherwise a fact is
+a hit when at least two of its identity-bearing terms appear in the reply and
+cover at least `0.6` of them. Terms are numbers, words of four characters or
+more that are not stopwords, and CJK bigrams taken after the particles are
+removed; a word matches on a four-character prefix, so `froze` still matches
+`frozen`. The hidden set comes from `world_facts_hidden_for(character_id,
+as_of)`, the exact complement of `world_facts_for` on the same rows, so a guard
+can neither re-scan a fact the prompt already showed nor miss one it did not.
+
+Measured on the fixture in `tests/test_worldguard.py`: 12 of 13 leaks caught —
+verbatim, changed verb forms, possessive and word-order rewrites, in English and
+Chinese — with no false positive on the 10 replies that merely share
+vocabulary. The one miss replaces the claim word with an unrelated one ("the
+duke has died" against "the duke is dead"); a lexical detector cannot reach it,
+and it is pinned as unreachable so an improvement has to say what it changed.
+Two limits belong to the caller: a fact with fewer than two salient terms can
+only be caught verbatim, and a reply that echoes the user's own words is
+indistinguishable from a leak until the wiring compares the two.
+
+**This slice is the detector and the read contract only.** No generation path
+calls it, no reply is withheld and no decision is recorded; where a hit blocks
+or downgrades a reply, the `world_spoiler` decision and the operator knob are
+the next slice.
+
 ## 8. Pinned persona versions
 
 New conversations pin the current `persona_versions` row; chat, streaming and

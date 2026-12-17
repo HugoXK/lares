@@ -2852,6 +2852,14 @@ class Repository(Protocol):
         tenant_id: str,
         world_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]: ...
+    def world_facts_hidden_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
 
     def save_state(self, state: LarState) -> None: ...
     def get_state(self, lar_id: str) -> Optional[LarState]: ...
@@ -4266,6 +4274,33 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
                 and _fact_known(fact, bool(
                     (edge := self.character_knowledge.get((character_id, fact["id"])))
                     and edge["knows"]), moment)]
+        return _timeline_order(rows)
+
+    def world_facts_hidden_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """The complement of :meth:`world_facts_for` (#30 P27e).
+
+        The output guard needs the facts a character may *not* know, and it
+        must never be the set-difference of two queries computed elsewhere:
+        the same rule, applied to the same rows, is what keeps the two sides
+        from drifting apart.
+        """
+
+        moment = float(as_of)
+        rows = []
+        for fact in self.world_facts.values():
+            if not self._world_visible(fact, tenant_id, world_id):
+                continue
+            edge = self.character_knowledge.get((character_id, fact["id"]))
+            if _fact_known(fact, bool(edge and edge["knows"]), moment):
+                continue
+            rows.append(copy.deepcopy(fact))
         return _timeline_order(rows)
 
     def save_state(self, state: LarState) -> None:
@@ -8593,6 +8628,42 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         return _timeline_order(
             [dict(row) for row in self._fetchall(sql, tuple(params))]
         )
+
+    def world_facts_hidden_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """The complement of :meth:`world_facts_for` (#30 P27e).
+
+        The predicate is applied in Python through the shared ``_fact_known``
+        rule rather than negated in SQL: without an edge ``k.knows`` is NULL,
+        ``NOT (NULL)`` is NULL, and a negated query would silently drop exactly
+        the rows a guard must see.
+        """
+
+        sql = (
+            "SELECT f.*, k.knows AS edge_knows FROM world_facts f "
+            "JOIN worlds w ON w.id = f.world_id "
+            "LEFT JOIN character_knowledge k "
+            "ON k.fact_id = f.id AND k.character_id = ? "
+            "WHERE w.tenant_id = ?"
+        )
+        params: List[Any] = [character_id, tenant_id]
+        if world_id is not None:
+            sql, params = sql + " AND f.world_id = ?", params + [world_id]
+        moment = float(as_of)
+        rows = []
+        for row in self._fetchall(sql, tuple(params)):
+            fact = dict(row)
+            edge = fact.pop("edge_knows", None)
+            if _fact_known(fact, bool(edge), moment):
+                continue
+            rows.append(fact)
+        return _timeline_order(rows)
 
     # ------------------------------------------------------------------- state
     def save_state(self, state: LarState) -> None:
