@@ -37,6 +37,10 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
 | GET | `/v1/characters/:id` | character summary + persona detail |
+| PATCH | `/v1/characters/:id` | edit a Lar or its `drift_threshold`; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
+| GET | `/v1/characters/:id/experiments` | admin: list immutable persona experiment definitions (paginated) |
+| POST | `/v1/characters/:id/experiments` | admin: define a persona experiment (idempotent; audited) |
+| GET | `/v1/characters/:id/experiments/:name/exposures` | admin: list one experiment's exposure ledger (paginated) |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
@@ -47,15 +51,16 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
-| POST | `/v1/conversations` | start a conversation |
+| POST | `/v1/conversations` | start a conversation; optional `experiment` pins the assigned arm and logs an exposure |
 | GET | `/v1/conversations/:id` | conversation summary |
 | GET | `/v1/conversations/:id/messages` | message history; `receipts=1` attaches the retrieval receipt behind each assistant turn |
-| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction |
+| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction; optional `scene` tag selects voice exemplars |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming optional) |
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
 | POST | `/v1/conversations/:id/persona` | switch persona version (compare-and-set, audited) |
+| POST | `/v1/characters/:id/persona/upgrade` | preview or apply a bulk persona upgrade with a signed token |
 | PATCH | `/v1/memories/:id` | correct a relic (supersede) |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |

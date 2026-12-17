@@ -616,6 +616,259 @@
             "description": "Not found"
           }
         }
+      },
+      "patch": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Edit a Lar",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "personality": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "system_prompt": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "greeting": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "canon": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "drift_threshold": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 20
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CharacterDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "422": {
+            "description": "Contradictory or invalid canon"
+          }
+        }
+      }
+    },
+    "/v1/characters/{characterId}/experiments": {
+      "get": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "List persona experiments",
+        "description": "Admin-only. One character's immutable experiment definitions in creation order.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          },
+          "403": {
+            "description": "Admin role required"
+          },
+          "404": {
+            "description": "Character not found"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Define a persona experiment",
+        "description": "Admin-only. Idempotent for an identical definition; changing arms or salt under the same name answers 409. Every arm names a persona version owned by the character.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "arms"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "salt": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "arms": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "name",
+                        "persona_version_id"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "persona_version_id": {
+                          "type": "string"
+                        },
+                        "weight": {
+                          "type": "number",
+                          "default": 1.0,
+                          "minimum": 0,
+                          "exclusiveMinimum": true,
+                          "maximum": 1000000
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored experiment definition"
+          },
+          "400": {
+            "description": "Invalid definition"
+          },
+          "403": {
+            "description": "Admin role required"
+          },
+          "404": {
+            "description": "Character or persona version not found"
+          },
+          "409": {
+            "description": "Name already bound to a different definition"
+          }
+        }
+      }
+    },
+    "/v1/characters/{characterId}/experiments/{experimentName}/exposures": {
+      "get": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "List persona experiment exposures",
+        "description": "Admin-only. One experiment's exposure ledger in creation order.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "experimentName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          },
+          "403": {
+            "description": "Admin role required"
+          },
+          "404": {
+            "description": "Character or experiment not found"
+          }
+        }
       }
     },
     "/v1/characters/{characterId}/memories": {
@@ -780,6 +1033,56 @@
         }
       }
     },
+    "/v1/characters/{characterId}/persona/upgrade": {
+      "post": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Preview or apply a bulk persona upgrade",
+        "description": "Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string",
+                    "description": "Target version for preview mode."
+                  },
+                  "token": {
+                    "type": "string",
+                    "description": "Signed c1. token from a preview; apply mode."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview with signed token, or applied batch with decision_id"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/v1/conversations": {
       "get": {
         "tags": [
@@ -840,6 +1143,10 @@
                   },
                   "persona_version_id": {
                     "type": "string"
+                  },
+                  "experiment": {
+                    "type": "string",
+                    "description": "Optional experiment name; deterministically assigns and pins an arm version and records an exposure."
                   }
                 }
               }
@@ -848,7 +1155,7 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created conversation; includes the experiment assignment when requested"
           }
         }
       }
@@ -951,6 +1258,11 @@
                   "text": {
                     "type": "string",
                     "maxLength": 8000
+                  },
+                  "scene": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Scene tag used to select consented voice exemplars for this turn."
                   }
                 }
               }
@@ -3908,6 +4220,44 @@
           },
           "persona": {
             "$ref": "#/components/schemas/CharacterPersona"
+          },
+          "drift": {
+            "type": "object",
+            "properties": {
+              "threshold": {
+                "type": "number"
+              },
+              "baseline_count": {
+                "type": "integer"
+              },
+              "samples": {
+                "type": "integer"
+              },
+              "ewma": {
+                "type": "number"
+              },
+              "alarm": {
+                "type": "boolean"
+              },
+              "baseline": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "features": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "z": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              }
+            }
           }
         }
       },

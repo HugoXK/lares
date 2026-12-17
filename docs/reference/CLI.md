@@ -100,7 +100,7 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate,security,recall,memory}`
+- `{calibrate,all,verify,leaderboard,gate,security,recall,memory,drift}`
 - `--redteam`: bench security: run the committed prompt-injection corpus
 - `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
@@ -150,6 +150,17 @@ Lares — agent-native companions that remember.
 - `--tz-offset`
 - `--timezone`: IANA zone for quiet hours; it wins over --tz-offset
 - `--lease-ttl`: seconds one tick may hold its claim (default: twice --interval)
+
+## lares proactive
+
+- `-h, --help`: show this help message and exit
+
+## lares proactive audit
+
+- `-h, --help`: show this help message and exit
+- `--user`
+- `--since`: epoch seconds or an ISO date (YYYY-MM-DD); default: all recorded rows
+- `--json`
 
 ## lares db
 
@@ -442,6 +453,15 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`
 - `--json`
 
+## lares audit pii
+
+- `-h, --help`: show this help message and exit
+- `--surface`: scan emitted log records (JSONL) or stored turn traces
+- `--input`: JSONL log file for --surface logs (default: standard input); logs only
+- `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds); records without ts/created_at are skipped
+- `--limit`: maximum turn traces to scan (default: 1000); traces only
+- `--json`
+
 ## lares audit retrieval
 
 - `-h, --help`: show this help message and exit
@@ -511,11 +531,26 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`: events read per media type before the trail is truncated (default: 1000)
 - `--json`
 
+## lares audit verify
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--json`
+
+## lares audit export
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--out`
+- `--json`
+
 ## lares audit decisions
 
 - `-h, --help`: show this help message and exit
 - `--tenant`: exact tenant id on the record
-- `--action`: decision action (memory_write, retrieval, safety_refusal)
+- `--action`: decision action (memory_write, retrieval, safety_refusal, world_knowledge)
 - `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
 - `--limit`
 - `--turn`: every decision of one turn (<conversation>:<n>)
@@ -668,6 +703,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares voice promote
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--conversation`
+- `--turn`
+- `--scene`: scene tag this reply answers (repeatable)
+- `--id`: exemplar id (default: ex_<conversation>_<turn>)
+- `--consent`: attest that this turn is approved and consented for reuse
+- `--actor`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit
@@ -710,6 +758,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--to`
 - `--actor`
 - `--notes`
+- `--tenant`
+- `--json`
+
+## lares world
+
+- `-h, --help`: show this help message and exit
+
+## lares world show
+
+- `-h, --help`: show this help message and exit
+- `--world`: world id
+- `--character`: also resolve this character's knowledge
+- `--as-of`: epoch seconds for the knowledge check (default: now)
 - `--tenant`
 - `--json`
 

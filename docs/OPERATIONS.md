@@ -77,6 +77,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_VOICE_EXEMPLAR_CHARACTERS` | unset | character ids reviewed for prompt voice exemplars; empty is prompt-only |
+| `LARES_VOICE_EXEMPLAR_MAX_TOKENS` | `256` | cap for the rendered exemplar blocks of one turn |
+| `LARES_WORLD_FACT_MAX_TOKENS` | `512` | token budget for a turn's world-knowledge section; `0` keeps the section off |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
@@ -954,6 +957,22 @@ covered. `lares.tracing` applies the `traces` policy to span names and
 attributes, on top of the older secret/e-mail/phone rules, so a span attribute
 keeps at most the last four characters of a card, government id, or IBAN.
 
+`lares audit pii` is a **post-hoc scanner, not a guarantee**. It runs the same
+detectors over data that was already emitted and prints residual counts per
+class; the exit status is `1` when anything remains.
+
+```sh
+# Scan a JSONL access/application log (stdin is the default).
+lares audit pii --surface logs --input /var/log/lares.jsonl --since 2026-12-01
+
+# Scan stored turn traces (span attributes and prompt previews).
+lares audit pii --surface traces --since 2026-12-01 --json
+```
+
+The scanner never prints the matched value or the field that contained it, only
+the class and a count, so an audit run does not become a new place PII is
+printed.
+
 Detection is regular-expression and checksum work only: no model call, no
 network, and no new dependency. It is layered detection, not a guarantee.
 Memory `pii_classes` tagging, proactive exclusion, per-tenant HMAC tokenisation
@@ -1707,11 +1726,9 @@ lares audit cache --tenant acme --json
 
 `decision.recorded` events are the audit trail the application logs are not: one
 13-field record per consequential action, appended to the existing `events`
-journal, so no table and no `SCHEMA_VERSION` bump are involved. Three actions
-are written today — `memory_write` (the write really happened; recorded after the
-rows are saved), `retrieval` (which memories the model was allowed to see), and
-`safety_refusal` (a message the policy blocked, recorded before the 403 leaves
-the service).
+journal, so no table and no `SCHEMA_VERSION` bump are involved. Actions
+include `memory_write`, `retrieval`, and `safety_refusal`; `voice_exemplars`
+records which consented exemplars an opted-in turn may see, and at what cost.
 
 Each record carries `tenant_id`, `actor`, `action`, `subject`, `inputs_hash`,
 `policy_version`, `model_version`, `scores`, `outcome`, `trace_id`,
@@ -1725,7 +1742,9 @@ provenance, not deduplication.
 ```bash
 # One line per record: time, action, tenant, outcome, subject, inputs, trace.
 lares audit decisions
+lares audit decisions --action voice_exemplar_promoted --json
 lares audit decisions --action retrieval --since 2026-12-01
+lares audit decisions --action voice_exemplars --json
 lares audit decisions --tenant default --limit 50 --json
 # Every decision of one turn: binds through the turn's trace id, not the key.
 lares audit decisions --turn conv_abc:3
@@ -1737,6 +1756,28 @@ rows (5000) and the footer reports how many were scanned, so a capped scan is
 visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
+
+### Audit chain verification and export
+
+`lares audit verify [--from N] [--to N] [--json]` walks the audit ledger over a
+global sequence range and checks each tenant's hash chain. Exit `0` means the
+requested range verifies, `1` means the chain is broken or the requested first
+row is missing (`first_divergence` names `gap`, `orphan`, or `hash_mismatch`),
+and `2` is a usage error (`--from` below 1 or `--to` before `--from`). `--json`
+prints one report object: `ok`, `count`, `first_seq`, `last_seq`, `last_hash`,
+`tenants`, and `first_divergence`.
+
+`lares audit export [--from N] [--to N] --out PATH [--json]` writes JSONL rows
+to `PATH` plus an adjacent `PATH.manifest.json`, both mode `0600`. The manifest
+pins `first_seq`, `last_seq`, `last_hash`, and `count`; a mid-chain bundle
+starts at a non-genesis `first_seq` and carries that anchor in place of the
+full history, so verification checks the bundle against the manifest rather
+than expecting `GENESIS`. A deletion at the requested `--from` boundary is
+rejected with exit `1` before any output is created, and a bundle that does not
+verify is removed rather than left behind. Write failures exit `2`. Rows after
+the last returned row (a truncated tail) cannot be detected from the range
+alone without an external anchor; signed anchors remain the separate #47
+follow-up.
 
 ### Persona version operations
 
@@ -1752,6 +1793,29 @@ character's own tenant is used and recorded on the decision. Rollback never
 rewrites history; ongoing conversations keep their pins until explicitly
 upgraded.
 
+### Drift alarm bench (P23c)
+
+`lares bench drift` injects out-of-character turns into a character's own voice
+and reports alarm latency, recall against the card's three-turn window, false
+alarms over scored quiet turns (stable turns after the baseline), and the creep
+the alarm misses. Offline, model-free.
+
+### World knowledge inspection
+
+`lares world show --world <id> [--character <id>] [--as-of EPOCH] [--tenant
+TENANT] [--json]` prints one world and its facts in timeline order, with each
+fact's `visibility` and `valid_from`/`valid_to`. With `--character` it also
+resolves that character's knowledge at `--as-of` (default: now) through the
+same `can_know` rule the prompt guard uses, and prints the `character_knowledge`
+edge — `knows` or `revoked`, with its `source` — beside the verdict. A world in
+another tenant is reported as `world_not_found` and an unknown character as
+`character_not_found` (exit `2`), so an id can neither probe across tenants nor
+read as "knows nothing".
+
+The output carries the fact text itself, including `private` and `secret` rows:
+it is an operator read of the local store, so do not pipe it into shared logs or
+tickets.
+
 ### Voice profile and exemplars
 
 `lares voice profile --character <id> [--reply TEXT] [--tenant T] [--json]`
@@ -1762,6 +1826,18 @@ mismatches. `lares voice exemplars --character <id> --scene <tag> [--k N]
 cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
 exit `2` `character_not_found` otherwise, escape control characters, and read
 only.
+
+### Persona experiments
+
+Admins define immutable A/B definitions with `POST /v1/characters/:id/experiments`
+(2-20 weighted arms naming versions owned by that character) and list them with
+`GET` at the same path. Identical replays return the stored row; changing arms or
+salt under an existing name is a 409. The first definition appends one
+`persona_experiment_created` `decision.recorded` event, visible through
+`lares audit decisions --action persona_experiment_created`. Start a
+conversation with `"experiment": "<name>"` to pin its assigned arm version and
+record one exposure plus a `persona_exposure_recorded` decision record; admins
+read the ledger through `GET /v1/characters/:id/experiments/:name/exposures`.
 
 ## Tamper-evident audit ledger
 
