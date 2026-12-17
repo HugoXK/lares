@@ -101,7 +101,10 @@ three things an operator needs without application logs: the bank (consented and
 unconsented counts, scene tags), the style profile those rows produce, and the
 `voice_exemplars` and `voice_exemplar_promoted` decisions recorded for this
 character in this tenant. Decisions print as the journal's own records, so no
-exemplar text is echoed.
+exemplar text is echoed. The scan covers only the newest `DECISION_SCAN_LIMIT`
+voice decisions of the character; when that window fills, JSON sets
+`"truncated": true` and the human output prints a scan-cap note on stderr, so a
+short list is never mistaken for a complete history.
 
 ## 4. Persona lock
 

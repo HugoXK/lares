@@ -2741,6 +2741,7 @@ def _voice_audit(args: argparse.Namespace) -> int:
         return 2
 
     limit = max(0, int(args.limit))
+    scan = max(limit, DECISION_SCAN_LIMIT)
     resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
     repository = build_repository(Config.from_env())
     try:
@@ -2756,7 +2757,8 @@ def _voice_audit(args: argparse.Namespace) -> int:
         events = repository.list_events(
             event_type=DECISION_EVENT_TYPE,
             subject=args.character,
-            limit=max(limit, DECISION_SCAN_LIMIT),
+            actions=VOICE_DECISION_ACTIONS,
+            limit=scan,
         )
     finally:
         repository.close()
@@ -2775,17 +2777,19 @@ def _voice_audit(args: argparse.Namespace) -> int:
             if part
         )
     decisions: List[Dict[str, Any]] = []
-    for event in events:
-        payload = event.get("payload") or {}
-        if payload.get("tenant_id") != tenant:
-            continue
-        if payload.get("subject") != args.character:
-            continue
-        if payload.get("action") not in VOICE_DECISION_ACTIONS:
-            continue
-        decisions.append(payload)
-        if len(decisions) >= limit:
-            break
+    if limit:
+        for event in events:
+            payload = event.get("payload") or {}
+            if payload.get("tenant_id") != tenant:
+                continue
+            if payload.get("subject") != args.character:
+                continue
+            if payload.get("action") not in VOICE_DECISION_ACTIONS:
+                continue
+            decisions.append(payload)
+            if len(decisions) >= limit:
+                break
+    truncated = len(events) >= scan
 
     document = {
         "character_id": args.character,
@@ -2798,6 +2802,8 @@ def _voice_audit(args: argparse.Namespace) -> int:
         },
         "style_source": "exemplars" if consented else "card",
         "style": compute_style_vector(corpus),
+        "scanned": len(events),
+        "truncated": truncated,
         "decisions": decisions,
     }
     if args.json:
@@ -2818,7 +2824,13 @@ def _voice_audit(args: argparse.Namespace) -> int:
         )
     )
     print("style source: " + document["style_source"])
-    print("decisions: {}".format(len(decisions)))
+    print("decisions: {} (scanned {})".format(len(decisions), len(events)))
+    if truncated:
+        print(
+            "note: scan cap reached; voice decisions older than the newest "
+            "{} are omitted".format(scan),
+            file=sys.stderr,
+        )
     for payload in decisions:
         scores = payload.get("scores") or {}
         rendered = " ".join(
