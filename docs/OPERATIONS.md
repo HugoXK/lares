@@ -357,6 +357,11 @@ stored only as a scrypt digest; after the deadline auth answers `401 key_expired
 --overlap 3600` stores the replacement first, then keeps the predecessor valid
 for one hour (`--overlap 0` revokes immediately).
 
+`world:read` is the scope for `GET /v1/worlds/:worldId/facts` (#30): a key that
+may chat does not inherit the operator's view of a world bible, whose rows
+include `private` and `secret` fact text. A session principal needs the `admin`
+role for the same route, and a world in another tenant answers `404`.
+
 **Who may mint keys: the CLI, and that is admin by construction.** There is no
 separate admin principal in v1 — `lares keys …` runs in the operator's own shell
 with the database credentials, so a `--user`-style check would be an `if` that
