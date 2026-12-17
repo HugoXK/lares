@@ -1182,6 +1182,53 @@ POSTGRES_V38_MEDIA_REVIEWS = (
     "ON media_reviews(tenant_id, asset_id, created_at)",
 )
 
+# P25g (#28): immutable experiment definitions (unique by character and name)
+# plus one exposure per (experiment, conversation), so replay is idempotent.
+MIGRATION_V39_PERSONA_EXPERIMENTS = """
+CREATE TABLE IF NOT EXISTS persona_experiments (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition_hash TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    UNIQUE(character_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_experiments_character
+    ON persona_experiments(character_id, created_at);
+CREATE TABLE IF NOT EXISTS persona_exposures (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    arm TEXT NOT NULL,
+    persona_version_id TEXT NOT NULL,
+    algorithm TEXT NOT NULL,
+    experiment_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(experiment_id, conversation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation
+    ON persona_exposures(conversation_id, created_at);
+"""
+_V39_PERSONA_EXPERIMENTS_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS persona_experiments ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, name TEXT NOT NULL, "
+    "definition_hash TEXT NOT NULL, definition_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, "
+    "UNIQUE(character_id, name))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_experiments_character "
+    "ON persona_experiments(character_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS persona_exposures ("
+    "id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, "
+    "conversation_id TEXT NOT NULL, arm TEXT NOT NULL, "
+    "persona_version_id TEXT NOT NULL, algorithm TEXT NOT NULL, "
+    "experiment_hash TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "UNIQUE(experiment_id, conversation_id))",
+    "CREATE INDEX IF NOT EXISTS idx_persona_exposures_conversation "
+    "ON persona_exposures(conversation_id, created_at)",
+)
+POSTGRES_V39_PERSONA_EXPERIMENTS = _V39_PERSONA_EXPERIMENTS_STATEMENTS
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -2307,6 +2354,18 @@ def _voice_exemplars_exist(conn: Any) -> None:
         raise RuntimeError("v26 did not build voice_exemplars")
 
 
+def _persona_experiments_exist(conn: Any) -> None:
+    """v39 post-check: the experiment catalog and exposure ledger exist."""
+
+    missing = [
+        name
+        for name in ("persona_experiments", "persona_exposures")
+        if not _table_exists(conn, name)
+    ]
+    if missing:
+        raise RuntimeError(f"v39 post-check: missing table(s) {missing}")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -2324,7 +2383,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2561,6 +2620,13 @@ STEPS: Tuple[Migration, ...] = (
         "media review chain",
         (MIGRATION_V38_MEDIA_REVIEWS,),
         POSTGRES_V38_MEDIA_REVIEWS,
+    ),
+    Migration(
+        39,
+        "persona experiments and exposure ledger",
+        (MIGRATION_V39_PERSONA_EXPERIMENTS,),
+        POSTGRES_V39_PERSONA_EXPERIMENTS,
+        check_fn=_persona_experiments_exist,
     ),
 )
 
