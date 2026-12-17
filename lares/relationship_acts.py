@@ -89,6 +89,20 @@ _REPORTING_END = re.compile(
     re.IGNORECASE,
 )
 _QUOTE_TRAIL = " \t\r\n,;:，；：、"
+#: Characters that disqualify a same-style quote from opening a nested quote:
+#: whitespace and closing/sentence punctuation mean it closes the current span.
+_QUOTE_CLOSING_FOLLOW = " \t\r\n.,;:!?，。；：！？、…\"'“”‘’「」『』«»()[]{}）】》"
+
+
+def _reporting_introducer_ends(text: str) -> bool:
+    """Return whether ``text`` ends with a reporting introducer.
+
+    A nested quotation commonly puts ordinary punctuation between the
+    reporting verb and the opening quote (``He said, "..."`` / ``他说:"..."``);
+    that punctuation still belongs to the introducer, not the inner content.
+    """
+    introducer = text.rstrip(_QUOTE_TRAIL)
+    return bool(introducer) and _REPORTING_END.search(introducer) is not None
 
 
 def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
@@ -120,11 +134,12 @@ def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
                     stack.append(index)
                     continue
                 inner = text[stack[-1] + 1:index]
+                next_char = text[index + 1] if index + 1 < len(text) else ""
                 nested = (
                     text.find(opening, index + 1) >= 0
-                    and index + 1 < len(text)
-                    and not text[index + 1].isspace()
-                    and _REPORTING_END.search(inner) is not None
+                    and next_char != ""
+                    and next_char not in _QUOTE_CLOSING_FOLLOW
+                    and _reporting_introducer_ends(inner)
                 )
                 if nested:
                     stack.append(index)

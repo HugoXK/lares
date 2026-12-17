@@ -127,6 +127,12 @@ class DialogueActTests(unittest.TestCase):
             'I never said, "He said "I\'m sorry.""',
             "我没说：“他说“我恨你。””",
             "我没说：“他说“对不起。””",
+            # Nested introducers may carry ordinary comma/colon punctuation.
+            'I never said, "He said, "I hate you.""',
+            'I never said: "He said: "I hate you.""',
+            "I never said, \"He told me, \"I'm sorry.\"\"",
+            '我没说:"他说:"我恨你。""',
+            '我没说:"他说:"对不起。""',
         ):
             with self.subTest(text=neutral):
                 self.assertIsNone(classify_dialogue_act(neutral))
@@ -170,7 +176,24 @@ class DialogueActTests(unittest.TestCase):
             "apology",
         )
         self.assertEqual(
+            classify_dialogue_act('I said, "He said, "I\'m sorry.""').name,
+            "apology",
+        )
+        self.assertEqual(
             classify_dialogue_act("我说：“他说“对不起。””").name, "apology",
+        )
+        self.assertEqual(
+            classify_dialogue_act('我说:"他说:"对不起。""').name, "apology",
+        )
+        # A closed quote followed by sentence punctuation is not an opening
+        # nested quotation; the next quoted sentence keeps its own act.
+        self.assertEqual(
+            classify_dialogue_act('I never said "I said it". "You\'re wrong."').name,
+            "conflict",
+        )
+        self.assertEqual(
+            classify_dialogue_act('I never said "I said it". "I\'m sorry."').name,
+            "apology",
         )
         # Over-suppression regression: the comma after a non-reporting clause
         # is a clause break, so the quoted conflict cue still classifies.
@@ -287,7 +310,12 @@ class DialogueActServiceTests(unittest.TestCase):
             'I never said to you, "I hate you."',
             'I never said to you: "I\'m sorry."',
             'I never said: "He said "I hate you.""',
+            'I never said, "He said, "I hate you.""',
+            'I never said: "He said: "I hate you.""',
+            "I never said, \"He told me, \"I'm sorry.\"\"",
             "我没说：“他说“我恨你。””",
+            '我没说:"他说:"我恨你。""',
+            '我没说:"他说:"对不起。""',
         )
         for turn, text in enumerate(probes, start=2):
             with self.subTest(text=text):
@@ -309,6 +337,31 @@ class DialogueActServiceTests(unittest.TestCase):
         self.assertEqual((repair["act"], repair["type"], repair["applied"]),
                          ("apology", "repair", True))
         self.assertAlmostEqual(repair["state"]["trust"], 0.45)
+
+    def test_post_period_quote_after_negated_reporting_clause_keeps_conflict(self):
+        result = self.app.apply_dialogue_act(
+            self.cid, "keeper", 'I never said "I said it". "You\'re wrong."', 1,
+            conversation_id=self.conv, now=1000.0)
+        self.assertEqual((result["act"], result["type"], result["applied"]),
+                         ("conflict", "conflict", True))
+        self.assertAlmostEqual(result["state"]["trust"], 0.44)
+        self.assertEqual(
+            [event["type"] for event in
+             self.app.repo.list_relationship_events(self.cid, "keeper")],
+            ["conflict"])
+
+    def test_post_period_quote_after_negated_reporting_clause_keeps_apology(self):
+        harm = self.app.apply_dialogue_act(
+            self.cid, "keeper", "Shut up!", 1,
+            conversation_id=self.conv, now=1000.0)
+        self.assertTrue(harm["applied"])
+        repair = self.app.apply_dialogue_act(
+            self.cid, "keeper", 'I never said "I said it". "I\'m sorry."', 2,
+            conversation_id=self.conv, now=1060.0)
+        self.assertEqual((repair["act"], repair["type"], repair["applied"]),
+                         ("apology", "repair", True))
+        self.assertAlmostEqual(repair["state"]["trust"], 0.45)
+        self.assertAlmostEqual(repair["state"]["tension"], 0.0)
 
     def test_replay_and_invalid_inputs_are_rejected(self):
         first = self.app.apply_dialogue_act(
