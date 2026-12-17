@@ -47,6 +47,9 @@
     },
     {
       "name": "admin"
+    },
+    {
+      "name": "worlds"
     }
   ],
   "security": [
@@ -834,6 +837,9 @@
                   },
                   "user_id": {
                     "type": "string"
+                  },
+                  "persona_version_id": {
+                    "type": "string"
                   }
                 }
               }
@@ -1075,6 +1081,50 @@
         }
       }
     },
+    "/v1/conversations/{conversationId}/persona": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Switch conversation persona version",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "persona_version_id"
+                ],
+                "properties": {
+                  "persona_version_id": {
+                    "type": "string"
+                  },
+                  "expected_persona_version_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upgraded"
+          }
+        }
+      }
+    },
     "/v1/memories/{memoryId}": {
       "patch": {
         "tags": [
@@ -1170,7 +1220,7 @@
         "tags": [
           "relationships"
         ],
-        "summary": "Affinity and level",
+        "summary": "Relationship state, decayed view, and recent events",
         "parameters": [
           {
             "name": "characterId",
@@ -1187,11 +1237,21 @@
               "type": "string",
               "default": "keeper"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "minimum": 0,
+              "maximum": 200
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Stored state, decayed dimensions, and decoded events"
           }
         }
       }
@@ -3045,6 +3105,35 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/worlds/{worldId}/facts": {
+      "get": {
+        "tags": [
+          "worlds"
+        ],
+        "summary": "One world's facts for the caller's tenant (operator read)",
+        "parameters": [
+          {
+            "name": "worldId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The world and its facts in timeline order"
+          },
+          "403": {
+            "description": "The admin role or the world:read scope is required"
+          },
+          "404": {
+            "description": "No such world in the caller's tenant"
           }
         }
       }
