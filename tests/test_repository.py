@@ -2706,6 +2706,18 @@ class PersonaVersionContract:
         self.assertEqual([row["spec"]["description"] for row in rows],
                          ["dry", "warm"])
 
+    def test_bulk_pin_upgrade_is_all_or_nothing(self):
+        first = self.repo.save_persona_version(character_id="chr_bulk", spec={"voice": "dry"})
+        target = self.repo.save_persona_version(character_id="chr_bulk", spec={"voice": "warm"})
+        for cid, pin in (("conv_bulk_a", first["id"]), ("conv_bulk_b", first["id"]), ("conv_bulk_c", first["id"]), ("conv_bulk_z", target["id"])):
+            self.repo.create_conversation({"id": cid, "tenant_id": "t-bulk", "character_id": "chr_bulk", "persona_version_id": pin})
+        self.assertTrue(self.repo.bulk_upgrade_conversation_persona("chr_bulk", tenant_id="t-bulk", expected={"conv_bulk_a": first["id"], "conv_bulk_b": first["id"]}, target=target["id"]))
+        self.assertEqual((self.repo.get_conversation("conv_bulk_a")["persona_version_id"], self.repo.get_conversation("conv_bulk_b")["persona_version_id"]), (target["id"], target["id"]))
+        self.assertFalse(self.repo.bulk_upgrade_conversation_persona("chr_bulk", tenant_id="t-bulk", expected={"conv_bulk_c": first["id"], "conv_bulk_z": first["id"]}, target=target["id"]))
+        self.assertEqual((self.repo.get_conversation("conv_bulk_c")["persona_version_id"], self.repo.get_conversation("conv_bulk_z")["persona_version_id"]), (first["id"], target["id"]))
+        self.assertFalse(self.repo.bulk_upgrade_conversation_persona("chr_bulk", tenant_id="other", expected={"conv_bulk_c": first["id"]}, target=target["id"]))
+        self.assertEqual(self.repo.get_conversation("conv_bulk_c")["persona_version_id"], first["id"])
+
     def test_missing_persona_version_raises_the_typed_error(self):
         with self.assertRaises(PersonaVersionNotFound):
             self.repo.get_persona_version("pv_missing")
