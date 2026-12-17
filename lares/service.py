@@ -544,6 +544,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "conversations", "{conversation_id}", "branch"),
     ("v1", "conversations", "{conversation_id}", "rollback"),
     ("v1", "conversations", "{conversation_id}", "persona"),
+    ("v1", "scenes", "{scene_id}", "turns"),
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
@@ -764,6 +765,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
+    ("POST", ("v1", "scenes", "*", "turns"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "persona"), "chat:write"),
     # Reading a world's facts is its own scope: a key that may chat must not
     # inherit the operator's view of every world in the tenant (#30 P27d).
@@ -12621,6 +12623,17 @@ class App:
                 and parts[3] == "rollback"
             ):
                 return 200, self.rollback_conversation(parts[2], body)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "scenes"]
+                and parts[3] == "turns"
+            ):
+                self._enforce_residency(headers)
+                return self._shedded_turn(
+                    lambda: self.post_scene_turn(parts[2], body)
+                )
 
             if method == "POST" and parts == ["v1", "memories", "forget-topic", "preview"]:
                 return 200, self.preview_forget_topic(body)

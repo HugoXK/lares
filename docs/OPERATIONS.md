@@ -1863,11 +1863,12 @@ $ curl -s -X POST localhost:8787/v1/scenes/scene_1/turns \
 }
 ```
 
-`round_robin` starts after the most recent assistant message whose
-`meta.speaker` names a current member, so a removed member is skipped and a
-later joiner is appended. `user_directed` requires `character_id` and refuses an
-outsider with 400. Every stored message carries `meta.speaker`, so attribution
-survives a restart and the next deterministic turn is unchanged.
+`round_robin` starts after the most recent assistant speaker named by
+`meta.speaker`; if that member is no longer in the cast, it restarts at the
+first current member. A later joiner is appended in join order. `user_directed`
+requires `character_id` and refuses an outsider with 400. Every stored message
+carries `meta.speaker`, so attribution survives a restart and the next
+deterministic turn is unchanged.
 
 Only the speaker's persona and memory scope are retrieved and written; another
 cast member's retrieval does not see the private relic, which the contract test

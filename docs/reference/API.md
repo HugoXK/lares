@@ -786,11 +786,11 @@ One world's facts for the caller's tenant (operator read)
 
 Run a scene turn
 
-Selects the next speaker with the scene's policy and runs one turn. The reply carries the speaker and the participant list; the shared transcript stores the speaker on every message.
+Selects the next speaker with the scene turn policy and runs one turn. The reply carries the selected speaker, the participant list and the scene turn policy; the shared transcript stores the speaker on every message.
 
 **Parameters**
 
 - `sceneId` in `path` (required)
 
-**Responses**: `200`, `400`, `403`, `402`
+**Responses**: `200`, `400`, `402`, `403`, `404`
 

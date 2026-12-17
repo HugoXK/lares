@@ -8,8 +8,9 @@ record.
 - **Multi-character scenes (#33)**: migration v26 adds `scenes`, v27 adds the
   `scene_members` cast, both forward-only and mirrored in SQLite, Postgres and
   the in-memory store. `round_robin` selects the next speaker deterministically
-  after the most recent attributed reply (a removed member is skipped and a
-  later joiner is appended); `user_directed` requires an explicit cast member.
+  after the most recent assistant speaker (if that member left the cast the walk
+  restarts at the first current member; a later joiner is appended);
+  `user_directed` requires an explicit cast member.
   `POST /v1/scenes/{sceneId}/turns` returns the reply with `speaker` and
   `participants`, stores `meta.speaker` on every transcript row, and retrieves
   and writes memory only under the speaking character. An unknown policy, an
