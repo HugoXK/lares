@@ -341,7 +341,7 @@ class SqliteMediaStoreTests(MediaStoreContract, unittest.TestCase):
             connection.execute("DROP TABLE media_assets")
             connection.execute(
                 "DELETE FROM schema_migrations WHERE version >= ?",
-                (SCHEMA_VERSION - 2,),
+                (37,),
             )
             connection.commit()
             connection.close()
