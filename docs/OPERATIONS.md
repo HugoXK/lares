@@ -2162,6 +2162,9 @@ lares audit memory --user u1 --json
 
 # Labelled-set gate: topic precision, undo, and pattern accuracy.
 lares bench --suite controls
+
+# Memory suite: seeded recall/abstention world; --report archives the JSON.
+lares bench memory --seed 7 --report /tmp/mem.json
 ```
 
 `memory_patterns` is a tenant/user row with a unique `(tenant_id, user_id,
