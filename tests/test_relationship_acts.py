@@ -117,6 +117,16 @@ class DialogueActTests(unittest.TestCase):
             'I never said, "I\'m sorry',
             'I never said: "I\'m sorry, I was wrong',
             "我没说：“对不起，我错了",
+            # Intervening words between a negated reporting verb and its
+            # comma/colon still introduce the quoted object.
+            'I never said to you, "I hate you."',
+            'I never said that, "I hate you."',
+            'I never said to you: "I\'m sorry."',
+            # Same-style nested double quotes keep the outer negation.
+            'I never said: "He said "I hate you.""',
+            'I never said, "He said "I\'m sorry.""',
+            "我没说：“他说“我恨你。””",
+            "我没说：“他说“对不起。””",
         ):
             with self.subTest(text=neutral):
                 self.assertIsNone(classify_dialogue_act(neutral))
@@ -146,6 +156,21 @@ class DialogueActTests(unittest.TestCase):
         )
         self.assertEqual(
             classify_dialogue_act('I said, "I\'m sorry').name, "apology",
+        )
+        self.assertEqual(
+            classify_dialogue_act('I said to you, "I\'m sorry."').name,
+            "apology",
+        )
+        self.assertEqual(
+            classify_dialogue_act('I said to you: "I hate you."').name,
+            "boundary_violation",
+        )
+        self.assertEqual(
+            classify_dialogue_act('I said, "He said "I\'m sorry.""').name,
+            "apology",
+        )
+        self.assertEqual(
+            classify_dialogue_act("我说：“他说“对不起。””").name, "apology",
         )
         # Over-suppression regression: the comma after a non-reporting clause
         # is a clause break, so the quoted conflict cue still classifies.
@@ -259,6 +284,10 @@ class DialogueActServiceTests(unittest.TestCase):
             "我没说：“他说「我恨你」。”",
             'I never said, "I\'m sorry',
             "我没说：“对不起，我错了",
+            'I never said to you, "I hate you."',
+            'I never said to you: "I\'m sorry."',
+            'I never said: "He said "I hate you.""',
+            "我没说：“他说“我恨你。””",
         )
         for turn, text in enumerate(probes, start=2):
             with self.subTest(text=text):

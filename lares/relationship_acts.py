@@ -74,10 +74,18 @@ _QUOTE_PAIRS = (
 #: object. Only then does a comma/colon between a negation and the quote fail
 #: to split the negation's scope: ``I never said, "..."`` is one clause, while
 #: ``I'm not angry, "you're wrong."`` is two and must still yield ``conflict``.
+_REPORTING_TAIL = (
+    r"(?:\s+(?:(?:to|at|about|for|with|of)\s+(?:you|me|him|her|them|us)\b|"
+    r"that\b|this\b|it\b|so\b|anything\b|something\b|nothing\b|such\b|"
+    r"already\b|before\b|aloud\b|out\s+loud\b|the\s+words?\b))*"
+)
 _REPORTING_END = re.compile(
     r"\b(?:said|says?|told(?:\s+(?:you|me|him|her|them|us))?|claimed?|"
-    r"stated?|mentioned?|admitted?|implied|meant?|wrote|writes?)\s*$|"
-    r"(?:说(?:过)?|讲(?:过)?|提到(?:过)?|表示(?:过)?|写道?)\s*$",
+    r"stated?|mentioned?|admitted?|implied|meant?|wrote|writes?)\b"
+    + _REPORTING_TAIL + r"\s*$|"
+    r"(?:说(?:过)?|讲(?:过)?|提到(?:过)?|表示(?:过)?|写道?)"
+    r"(?:\s*(?:对|跟|向|和)\s*(?:你|您|他|她|他们|她们|我们))?"
+    r"(?:\s*(?:这件事|这话|这样的话|这些|这个))?\s*$",
     re.IGNORECASE,
 )
 _QUOTE_TRAIL = " \t\r\n,;:，；：、"
@@ -92,31 +100,50 @@ def _quoted_spans(text: str) -> Tuple[Tuple[int, int], ...]:
     """
     spans = []
     for opening, closing in _QUOTE_PAIRS:
-        start = 0
-        while True:
-            left = text.find(opening, start)
-            if left < 0:
-                break
-            # A straight single quote inside a word is a contraction, not speech.
-            if opening == "'" and left > 0 and text[left - 1].isalnum():
-                start = left + 1
-                continue
-            right = text.find(closing, left + 1)
-            while (
-                opening == "'"
-                and right > 0
-                and right + 1 < len(text)
-                and text[right - 1].isalnum()
-                and text[right + 1].isalnum()
-            ):
-                # Skip apostrophes inside contractions (I'm, don't, it's).
-                right = text.find(closing, right + 1)
-            if right < 0:
+        if opening == closing:
+            # Same-style quotes can nest (``He said "I hate you."``). Pair them
+            # with a stack and treat a quote after a reporting introducer as
+            # opening a nested quotation when another same-style quote remains.
+            stack = []
+            for index, char in enumerate(text):
+                if char != opening:
+                    continue
+                if (
+                    opening == "'"
+                    and 0 < index < len(text) - 1
+                    and text[index - 1].isalnum()
+                    and text[index + 1].isalnum()
+                ):
+                    # A straight apostrophe inside a word is a contraction.
+                    continue
+                if not stack:
+                    stack.append(index)
+                    continue
+                inner = text[stack[-1] + 1:index]
+                nested = (
+                    text.find(opening, index + 1) >= 0
+                    and index + 1 < len(text)
+                    and not text[index + 1].isspace()
+                    and _REPORTING_END.search(inner) is not None
+                )
+                if nested:
+                    stack.append(index)
+                else:
+                    left = stack.pop()
+                    spans.append((left, index + 1))
+            for left in stack:
                 spans.append((left, len(text)))
-                break
-            spans.append((left, right + 1))
-            start = right + 1
-    return tuple(spans)
+        else:
+            stack = []
+            for index, char in enumerate(text):
+                if char == opening:
+                    stack.append(index)
+                elif char == closing and stack:
+                    left = stack.pop()
+                    spans.append((left, index + 1))
+            for left in stack:
+                spans.append((left, len(text)))
+    return tuple(sorted(spans, key=lambda span: (span[0], -span[1])))
 
 
 def _negated_in_clause(prefix: str) -> bool:
