@@ -559,6 +559,15 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--turn`: every decision of one turn (<conversation>:<n>)
 - `--json`
 
+## lares audit embeddings
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--sample`
+- `--k`
+- `--min-recall`
+- `--json`
+
 ## lares audit mcp
 
 - `-h, --help`: show this help message and exit

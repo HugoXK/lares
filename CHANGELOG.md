@@ -6,6 +6,15 @@ The first public release will be `0.1.0`. Until then this section is the working
 record.
 
 - **A large tenant can build its own partial ANN index (#860)**: `lares db reindex --tenant t1 --index` creates `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>`, filtered `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`, so that tenant's vectors do not share the global index; `--index` without `--tenant` still builds the global per-dimension index. The tenant id is escaped and an empty one is refused; the adapter's validity check and invalid-index drop use the tenant-named index only, so the global and other tenants' indexes are untouched. SQLite and the in-memory store still report `mode: json` with `created: false` and never claim an ANN. The choice is the operator's: no row-count threshold and no automatic planner heuristic; OPERATIONS shows the `EXPLAIN` check.
+- **The embedding index has an audit view (#861, #16)**: `lares audit
+  embeddings` reports the model, index mode, vector dimension and coverage of
+  the active corpus (`relics`/`embedded`, with `coverage: null` when there are
+  no active relics), plus the same recall, top-1 and p50/p95 latency
+  `embeddings verify` computes for the sample. Coverage counts active relics;
+  `rows` keeps the verify universe, so a superseded or tombstoned relic stays
+  in the scan count and leaves the coverage base. A tenant with no active
+  relics reports `no_data`, `--tenant` narrows both coverage and recall, and
+  `--min-recall` exits `1` naming the tenant below the gate.
 - **pgvector HNSW tuning knobs (#16 P14e)**: `LARES_EMBEDDING_HNSW_M` (16),
   `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` (64) and
   `LARES_EMBEDDING_HNSW_EF_SEARCH` (40) are read by `Config.from_env()` and

@@ -3495,6 +3495,72 @@ def _audit_persona(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_embeddings(args: argparse.Namespace) -> int:
+    import json
+
+    from .config import Config
+    from .embedding_verify import audit_embeddings
+    from .factory import build_app
+
+    if args.sample < 0:
+        print("error: --sample must not be negative", file=sys.stderr)
+        return 2
+    if args.k <= 0:
+        print("error: --k must be positive", file=sys.stderr)
+        return 2
+    app = build_app(Config.from_env())
+    try:
+        report = audit_embeddings(
+            app, tenant_id=args.tenant, sample=args.sample, k=args.k
+        )
+    finally:
+        app.repo.close()
+    failed = [
+        row for row in report["tenants"]
+        if row["relics"]
+        and row["recall"] is not None
+        and row["recall"] < args.min_recall
+    ]
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    elif report["status"] == "no_data":
+        print(
+            "no active relics to audit for model %s; "
+            "run `lares db reindex` first" % report["model"]
+        )
+    else:
+        print(
+            "%-17s %-7s %-5s %-7s %-9s %-9s %-9s %-7s %-7s %-8s"
+            % (
+                "tenant", "mode", "dim", "relics", "embedded", "coverage",
+                "recall@k", "top1", "p50ms", "p95ms",
+            )
+        )
+        for row in report["tenants"]:
+            print(
+                "%-17s %-7s %-5s %-7d %-9d %-9s %-9s %-7s %-7s %-8s"
+                % (
+                    row["tenant_id"],
+                    row["index_mode"],
+                    row["dim"] if row["dim"] is not None else "-",
+                    row["relics"],
+                    row["embedded"],
+                    "n/a" if row["coverage"] is None else "%.4f" % row["coverage"],
+                    "n/a" if row["recall"] is None else "%.4f" % row["recall"],
+                    "n/a" if row["top1"] is None else "%.4f" % row["top1"],
+                    row["p50_ms"],
+                    row["p95_ms"],
+                )
+            )
+    for row in failed:
+        print(
+            "problem: tenant %s recall@%d %.4f < %.4f"
+            % (row["tenant_id"], args.k, row["recall"], args.min_recall),
+            file=sys.stderr,
+        )
+    return 1 if failed else 0
+
+
 def _audit_tools(args: argparse.Namespace) -> int:
     """Print the agent tool calls recorded for one turn.
 
@@ -5994,6 +6060,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_decisions_parser.add_argument("--json", action="store_true")
 
+    audit_embeddings_parser = audit_sub.add_parser(
+        "embeddings",
+        help="embedding index mode, dims, model, coverage and recall",
+    )
+    audit_embeddings_parser.add_argument("--tenant", default=None)
+    audit_embeddings_parser.add_argument("--sample", type=int, default=100)
+    audit_embeddings_parser.add_argument("--k", type=int, default=10)
+    audit_embeddings_parser.add_argument("--min-recall", type=float, default=0.95)
+    audit_embeddings_parser.add_argument("--json", action="store_true")
+
     evidence_parser = subparsers.add_parser(
         "evidence",
         help="signed evidence bundles: pin a feature, a commit, and before/after metrics",
@@ -7074,6 +7150,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "tools":
             return _audit_tools(args)
+        if args.action == "embeddings":
+            return _audit_embeddings(args)
 
 
         if args.action == "decisions":

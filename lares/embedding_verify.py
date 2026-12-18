@@ -172,3 +172,115 @@ def verify_embeddings(
         "status": "no_data" if not sampled_total else "ok",
     }
     return report
+
+
+class _TenantScopedRepository:
+    """Narrow ``list_memories`` to the tenant an audit asked about (#861).
+
+    ``list_memories(tenant_id=...)`` only binds share visibility on the local
+    adapters: with no ``character_id`` the argument does not restrict rows, so
+    a per-tenant audit (or a ``--tenant`` that names a tenant with no data)
+    would otherwise read every tenant's relics. ``get_memories`` verifies the
+    owner on every adapter, so this is where the audit's tenant restriction
+    lives. It stays in ``audit_embeddings`` and leaves ``verify_embeddings``
+    output and gate semantics untouched (out of scope for #861).
+    """
+
+    def __init__(self, repository: Any) -> None:
+        self._repository = repository
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._repository, name)
+
+    def list_memories(self, *args: Any, **kwargs: Any) -> List[Any]:
+        rows = self._repository.list_memories(*args, **kwargs)
+        tenant_id = kwargs.get("tenant_id")
+        if tenant_id is None or not rows:
+            return rows
+        ids = [row.id for row in rows]
+        owned = self._repository.get_memories(ids, tenant_id=tenant_id)
+        return [row for row in rows if row.id in owned]
+
+
+class _TenantScopedApp:
+    def __init__(self, app: Any) -> None:
+        self._app = app
+        self.repo = _TenantScopedRepository(app.repo)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._app, name)
+
+
+def audit_embeddings(
+    app: Any,
+    *,
+    tenant_id: Optional[str] = None,
+    sample: int = DEFAULT_SAMPLE,
+    k: int = DEFAULT_K,
+) -> Dict[str, Any]:
+    """P14g #861: one report for the vector index an operator actually has.
+
+    ``verify_embeddings`` proves recall; it deliberately reads every stored
+    vector, including a superseded row that was not pruned yet (#746).  That
+    makes it the wrong universe for coverage: an operator asking "how much of
+    the active corpus is embedded for the configured model" means the active
+    set, so coverage is counted over ``list_memories(include_all=False)`` while
+    recall/scoring keeps the verify universe.  The two counts are reported
+    side by side (``relics``/``embedded`` versus ``rows``) instead of silently
+    disagreeing.
+    """
+
+    scoped_app = _TenantScopedApp(app)
+    report = verify_embeddings(scoped_app, tenant_id=tenant_id, sample=sample, k=k)
+    repo = scoped_app.repo
+    model = report["model"]
+    tenants: List[Dict[str, Any]] = []
+    total_relics = 0
+    total_embedded = 0
+    for row in report["tenants"]:
+        active = repo.list_memories(include_all=False, tenant_id=row["tenant_id"])
+        active_ids = sorted({memory.id for memory in active})
+        embedded_ids = (
+            repo.get_embeddings(active_ids, model=model) if active_ids else {}
+        )
+        relics = len(active_ids)
+        embedded = sum(1 for memory_id in active_ids if memory_id in embedded_ids)
+        total_relics += relics
+        total_embedded += embedded
+        tenants.append(
+            {
+                "tenant_id": row["tenant_id"],
+                "model": model,
+                "index_mode": row["index_mode"],
+                "dim": row["dim"],
+                "relics": relics,
+                "embedded": embedded,
+                "coverage": round(embedded / relics, 6) if relics else None,
+                "rows": row["rows"],
+                "sampled": row["sampled"],
+                "recall": row["recall"],
+                "top1": row["top1"],
+                "p50_ms": row["p50_ms"],
+                "p95_ms": row["p95_ms"],
+            }
+        )
+    # Status tracks the active corpus, not the sample: a store whose relics
+    # have no vectors yet is still a store with something to report (coverage
+    # 0.0), while an empty corpus has nothing to audit at all.
+    status = "ok" if total_relics else "no_data"
+    return {
+        "model": model,
+        "index_mode": report["index_mode"],
+        "dim": report["dim"] or None,
+        "k": int(k),
+        "sample": int(sample),
+        "relics": total_relics,
+        "embedded": total_embedded,
+        "coverage": (
+            round(total_embedded / total_relics, 6) if total_relics else None
+        ),
+        "recall": report["recall"],
+        "sampled": report["sampled"],
+        "tenants": tenants,
+        "status": status,
+    }
