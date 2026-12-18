@@ -1006,6 +1006,55 @@ def _sqlite_up_v33(conn: SqliteMigrationConnection) -> None:
     conn.executescript(MIGRATION_V33_RELATIONSHIP)
 
 
+def _sqlite_has_turn_trace_cascade(conn: SqliteMigrationConnection) -> bool:
+    """Whether ``turn_traces`` already cascades to its conversation parent."""
+
+    rows = conn.execute("PRAGMA foreign_key_list(turn_traces)").fetchall()
+    for row in rows:
+        if (
+            row[2] == "conversations"
+            and row[3] == "conversation_id"
+            and str(row[6]).upper() == "CASCADE"
+        ):
+            return True
+    return False
+
+
+def _sqlite_up_v41(conn: SqliteMigrationConnection) -> None:
+    """Rebuild ``turn_traces`` with a cascading conversation foreign key.
+
+    The migration runs before the additive ``TRACE_SCHEMA`` bootstrap on a
+    fresh database, so the table can be absent; in that case create it with the
+    constraint and indexes. On an existing table SQLite cannot add the
+    constraint in place: rename the old table, create the new shape, copy only
+    rows that have no conversation or whose parent still exists (the earlier
+    erase residue), drop the old table and recreate the indexes. A replay over
+    a table that already carries the cascade is a no-op apart from reasserting
+    the indexes.
+    """
+
+    if not _table_exists(conn, "turn_traces"):
+        conn.executescript(MIGRATION_V41_TURN_TRACES)
+        return
+    if _sqlite_has_turn_trace_cascade(conn):
+        for statement in TURN_TRACES_INDEX_SQL:
+            conn.execute(statement)
+        return
+    conn.execute("DROP TABLE IF EXISTS turn_traces_legacy")
+    conn.execute("ALTER TABLE turn_traces RENAME TO turn_traces_legacy")
+    conn.execute(TURN_TRACES_TABLE_SQL)
+    conn.execute(
+        f"INSERT INTO turn_traces ({_TURN_TRACE_COLUMNS}) "
+        f"SELECT {_TURN_TRACE_COLUMNS} FROM turn_traces_legacy "
+        "WHERE conversation_id IS NULL OR EXISTS ("
+        "SELECT 1 FROM conversations WHERE conversations.id = "
+        "turn_traces_legacy.conversation_id)"
+    )
+    conn.execute("DROP TABLE turn_traces_legacy")
+    for statement in TURN_TRACES_INDEX_SQL:
+        conn.execute(statement)
+
+
 # P53a (#56): one replayable record per settled turn. The hashes cover the
 # stored (redacted) text, and the unique key is the turn identity, so a retried
 # finalisation updates the record instead of leaving two answers. JSON payloads
@@ -1241,6 +1290,84 @@ _V40_SCENE_MEMBER_STATEMENTS = (
 )
 MIGRATION_V40_SCENE_MEMBERS = ";\n".join(_V40_SCENE_MEMBER_STATEMENTS) + ";"
 POSTGRES_V40_SCENE_MEMBERS = _V40_SCENE_MEMBER_STATEMENTS
+
+# #603 / ADR 0017: ``turn_traces.conversation_id`` becomes a foreign key to
+# ``conversations(id)`` with ``ON DELETE CASCADE``, so the erase's conversation
+# delete is the single cascade point instead of relying on a separate sweep
+# that a concurrent trace insert can race. SQLite cannot add a foreign key in
+# place, so v41 rebuilds the table, copying only rows whose conversation still
+# exists (or that carry no conversation at all), and recreates the indexes.
+_TURN_TRACE_COLUMNS = (
+    "turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+    "spans_json, prompt_hash, prompt_preview, status, created_at, updated_at"
+)
+TURN_TRACES_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS turn_traces ("
+    " turn_id TEXT PRIMARY KEY,"
+    " tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " user_id TEXT,"
+    " conversation_id TEXT,"
+    " turn INTEGER NOT NULL DEFAULT 0,"
+    " trace_id TEXT NOT NULL,"
+    " spans_json TEXT NOT NULL,"
+    " prompt_hash TEXT,"
+    " prompt_preview TEXT,"
+    " status TEXT NOT NULL DEFAULT 'ok',"
+    " created_at REAL NOT NULL,"
+    " updated_at REAL NOT NULL,"
+    " FOREIGN KEY (conversation_id) REFERENCES conversations(id)"
+    " ON DELETE CASCADE"
+    ")"
+)
+TURN_TRACES_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_tenant_created "
+    "ON turn_traces(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_user_created "
+    "ON turn_traces(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_conversation "
+    "ON turn_traces(conversation_id, turn)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_trace "
+    "ON turn_traces(trace_id)",
+)
+MIGRATION_V41_TURN_TRACES = (
+    ";\n".join((TURN_TRACES_TABLE_SQL,) + TURN_TRACES_INDEX_SQL) + ";"
+)
+_POSTGRES_V41_ORPHAN_DELETE = """DO $$
+DECLARE
+    removed integer;
+BEGIN
+    DELETE FROM turn_traces AS t
+    WHERE t.conversation_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM conversations AS c WHERE c.id = t.conversation_id
+      );
+    GET DIAGNOSTICS removed = ROW_COUNT;
+    RAISE NOTICE 'v41 turn_traces removed % orphan row(s)', removed;
+END
+$$"""
+_POSTGRES_V41_CASCADE_FK = """DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE c.conname = 'turn_traces_conversation_fk'
+          AND t.relname = 'turn_traces'
+          AND n.nspname = current_schema()
+          AND c.contype = 'f'
+    ) THEN
+        ALTER TABLE turn_traces
+            ADD CONSTRAINT turn_traces_conversation_fk
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id)
+            ON DELETE CASCADE;
+    END IF;
+END
+$$"""
+POSTGRES_V41_TURN_TRACES = (
+    _POSTGRES_V41_ORPHAN_DELETE,
+    _POSTGRES_V41_CASCADE_FK,
+)
 
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
@@ -2358,6 +2485,39 @@ def _scene_members_exist(conn: Any) -> None:
         raise RuntimeError("v40 did not build scene_members")
 
 
+def _turn_traces_cascade_exists(conn: Any) -> None:
+    """v41 post-check: ``turn_traces`` cascades from its conversation parent."""
+
+    if not _table_exists(conn, "turn_traces"):
+        raise RuntimeError("v41 post-check: turn_traces table is missing")
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("PRAGMA foreign_key_list(turn_traces)").fetchall()
+        present = any(
+            row[2] == "conversations"
+            and row[3] == "conversation_id"
+            and str(row[6]).upper() == "CASCADE"
+            for row in rows
+        )
+    else:
+        conn.execute(
+            "SELECT c.confdeltype FROM pg_constraint c "
+            "JOIN pg_class t ON t.oid = c.conrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE c.conname = 'turn_traces_conversation_fk' "
+            "AND t.relname = 'turn_traces' "
+            "AND n.nspname = current_schema() AND c.contype = 'f'"
+        )
+        rows = conn.fetchall()
+        present = any(
+            (row.get("confdeltype") if isinstance(row, dict) else row[0]) == "c"
+            for row in rows
+        )
+    if not present:
+        raise RuntimeError(
+            "v41 did not add the cascading turn_traces conversation foreign key"
+        )
+
+
 def _inbox_items_exist(conn: Any) -> None:
     """v28 post-check: the step recorded last really built ``inbox_items``."""
 
@@ -2417,7 +2577,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 41
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2668,6 +2828,14 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V40_SCENE_MEMBERS,),
         POSTGRES_V40_SCENE_MEMBERS,
         check_fn=_scene_members_exist,
+    ),
+    Migration(
+        41,
+        "cascading turn traces",
+        (MIGRATION_V41_TURN_TRACES,),
+        POSTGRES_V41_TURN_TRACES,
+        sqlite_up=_sqlite_up_v41,
+        check_fn=_turn_traces_cascade_exists,
     ),
 )
 

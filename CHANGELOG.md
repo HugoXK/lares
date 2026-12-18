@@ -231,11 +231,15 @@ record.
   TTL plus the tenant's retrieval epoch. `cache_report` is text-free and reads
   only counters; an empty cache is exit `0`. Counters are process-local, so the
   CLI reports its own fresh cache rather than another process's.
-- **Turn traces cascade on conversation delete (ADR 0017, #603)**: the decision
-  is recorded, not implemented yet. A `turn_traces.conversation_id` foreign key
-  with `ON DELETE CASCADE` makes the erase's conversation delete the single
-  cascade point, closing the cross-connection residue that could commit a trace
-  between the sweep and the delete.
+- **Turn traces cascade on conversation delete (ADR 0017, #603)**: schema v41
+  adds a forward-only `turn_traces.conversation_id` foreign key to
+  `conversations(id)` with `ON DELETE CASCADE`; the migration first deletes
+  existing rows whose parent conversation is already gone. The erase's
+  conversation delete is now the single cascade point, closing the
+  cross-connection residue that could commit a trace between the sweep and the
+  delete. On Postgres a guarded trace insert that loses the lock race gets
+  `23503` and returns `None` instead of storing an orphan; SQLite rebuilds the
+  table with the same constraint and keeps the four indexes.
 - **Retrieval has a recall gate (#623)**: `make bench-recall` scores the
   retrieval path against a checked-in world of human-labelled neighbours and
   reports `recall@k`, p50/p95 latency, and the candidates scanned. The target

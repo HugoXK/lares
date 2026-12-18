@@ -1832,7 +1832,22 @@ class RepositoryContract:
         trace.update(overrides)
         return trace
 
+    def _seed_trace_conversations(self):
+        for conversation_id, user_id in (("conv_1", "u1"), ("conv_2", "u2")):
+            self.repo.save_conversation(
+                {
+                    "id": conversation_id,
+                    "character_id": "lar_1",
+                    "user_id": user_id,
+                    "branch_id": "main",
+                    "parent_id": None,
+                    "turn": 1,
+                    "created_at": 1.0,
+                }
+            )
+
     def test_turn_trace_roundtrip_and_filters(self):
+        self._seed_trace_conversations()
         self.repo.save_turn_trace(self._trace())
         self.repo.save_turn_trace(
             self._trace(
@@ -1871,6 +1886,7 @@ class RepositoryContract:
         self.assertEqual(self.repo.list_turn_traces(limit=0), [])
 
     def test_turn_trace_save_is_an_upsert(self):
+        self._seed_trace_conversations()
         self.repo.save_turn_trace(self._trace())
         self.repo.save_turn_trace(
             self._trace(status="error", prompt_preview="user: [redacted]")
@@ -1881,6 +1897,7 @@ class RepositoryContract:
         self.assertEqual(rows[0]["prompt_preview"], "user: [redacted]")
 
     def test_turn_trace_prune(self):
+        self._seed_trace_conversations()
         self.repo.save_turn_trace(self._trace(created_at=1.0))
         self.repo.save_turn_trace(
             self._trace("conv_1:2", turn=2, created_at=10.0,
@@ -5090,13 +5107,17 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(
             (newest.version, newest.name),
             (migrations.SCHEMA_VERSION,
-             "scene cast"),
+             "cascading turn traces"),
         )
-        self.assertEqual(
-            len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
-            len(newest.statements[0].strip().split(";")) - 1,
-            "the newest step must register every statement on the Postgres ladder",
-        )
+        # v41 rebuilds ``turn_traces`` in a custom SQLite step, so the SQLite
+        # script is not a one-statement-per-element list; assert the Postgres
+        # ladder carries the orphan cleanup and the cascade FK, and that the
+        # SQLite step declares the same constraint.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 2)
+        newest_postgres = "\n".join(migrations.POSTGRES_MIGRATION_STEPS[newest.version])
+        self.assertIn("DELETE FROM turn_traces", newest_postgres)
+        self.assertIn("ON DELETE CASCADE", newest_postgres)
+        self.assertIn("ON DELETE CASCADE", newest.statements[0])
         # #30 review: one command per element, because ``Migration.up``
         # executes each statement on its own connection call.
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[32]), 4)
