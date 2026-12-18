@@ -1244,6 +1244,28 @@ store that can only ever return itself. A reported recall below `--min-recall`
 exits `1` and names the tenant, so this is usable as a pre-cutover or scheduled
 check. The command never writes.
 
+`lares audit embeddings` is the inventory view beside that gate: it reports the
+index mode, vector dimension and embedding model, and how much of the active
+corpus actually has a vector for the configured model. Coverage is counted over
+active relics (`list_memories(include_all=False)`) while `rows` stays the verify
+universe, so a soft-deleted row counts in `rows` and not in `relics`. A tenant
+with no active relics is `no_data` with `coverage: null` and never fails
+`--min-recall`; a tenant whose coverage is short prints it and the missing
+vectors are an operator `lares db reindex`, not a backfill in this command:
+
+```bash
+lares audit embeddings                       # every tenant
+lares audit embeddings --tenant t1 --sample 500 --k 20
+lares audit embeddings --json                # model, index_mode, dim, coverage, recall
+lares audit embeddings --min-recall 0.98     # exit 1 below the gate
+```
+
+Recall, top-1 and latency reuse `embeddings verify` for the same sample, and
+`--tenant` narrows both coverage and recall: the audit resolves ownership
+through `get_memories`, because the local adapters treat `list_memories`'
+`tenant_id` as a share-binding hint rather than a row filter. Invalid
+`--sample`/`--k` exit `2`.
+
 
 The chat path is synchronous in the reference. Production should stream tokens
 from the provider and keep memory extraction asynchronous.
