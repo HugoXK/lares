@@ -41,8 +41,9 @@ counter changes.
 
 ## Rollback and risk
 
-If `LarState` gains a user column, a subject-linkable field, or user content in
-`pending`, the audit test fails and this decision must be re-classified before a
-release. Reversal is a policy and test change only. The risk accepted today is
-that `pending` is unconstrained; the audit's `unknown` classification and its
-positive control force a deliberate review when the shape changes.
+If `LarState` gains a new field/key, the audit test fails and this decision must
+be re-classified before a release. The audit classifies field names and its own
+seeded values; it does not inspect live rows, so user content written into the
+existing `pending` list would not fail it. That value risk is accepted until a
+writer guard exists, and changing what the runtime stores in `pending` requires
+an explicit review of this risk. Reversal is a policy and test change only.
