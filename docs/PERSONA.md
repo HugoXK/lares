@@ -353,10 +353,14 @@ so an operator can answer "did the guard run on this turn" and not only "did it
 fire"; `lares audit` reads it like any other decision.
 
 Two limits are honest. The detector is lexical, so a paraphrase that replaces
-every content word with a synonym passes. And on the streaming path the text is
-already on the wire when the guard runs: the decision is recorded, the turn is
-left unstored and the payload reports the hits, but the leak cannot be un-sent —
-a pre-delivery streaming scan is the next slice.
+every content word with a synonym passes. And a native SSE reply is scanned
+again on every delta (P27h), so a leak stops the wire before the offending
+delta is written — but text already emitted cannot be un-sent, so the turn is
+left unstored, the `done` frame reports the hits and its `reply` is the clean
+emitted prefix (empty when the first delta was blocked), never the raw reply.
+The finalisation scan stays authoritative: it re-reads the whole reply and
+writes the one decision. The OpenAI-compatible stream buffers the whole reply
+and refuses a blocked one (422 `world_spoiler`) before its first delta.
 
 ## 8. Pinned persona versions
 

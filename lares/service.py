@@ -301,7 +301,7 @@ from .validation import (
     validate_card,
 )
 from .webhooks import enqueue_event_deliveries
-from .worldguard import scan_reply
+from .worldguard import StreamScanner, scan_reply
 
 # #67: how long a resolved flag value is trusted. One second is short enough that
 # a flip is visible to the next request and long enough that a hot path does not
@@ -5134,6 +5134,23 @@ class App:
         self._record_canary_leak(context, surface)
         return True
 
+    def _stream_spoiler_scanner(self, character_id: str) -> Optional[StreamScanner]:
+        """The pre-delivery scanner for a streamed reply, or ``None``.
+
+        Only ``block`` stops a stream: ``audit`` records at finalisation and
+        delivers, and ``off`` never reads. A tenant with no hidden facts gets no
+        scanner, so the common deployment keeps its per-delta cost at zero.
+        """
+
+        if self.world_spoiler_guard != "block":
+            return None
+        hidden = self.repo.world_facts_hidden_for(
+            character_id, self.now(), tenant_id=current_tenant()
+        )
+        if not hidden:
+            return None
+        return StreamScanner(hidden[: self.world_spoiler_max_facts])
+
     def _world_spoiler_hits(
         self,
         *,
@@ -6725,9 +6742,12 @@ class App:
             # cannot reach the wire before it is recognised.
             canary = str(context.get("canary") or "")
             pending = ""
+            emitted: List[str] = []
             leaked = False
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
+            spoiler_scanner = self._stream_spoiler_scanner(context["character"]["id"])
+            spoiler_stream_blocked = False
             canon_evaluated: Optional[Sequence[Any]] = None
             try:
                 stream = streamer(
@@ -6751,7 +6771,15 @@ class App:
                         canon_blocked = [violation]
                         canon_evaluated = guard.prefix_rules
                         break
+                    if spoiler_scanner is not None and spoiler_scanner.feed(delta):
+                        # Stop before the rest of the reply can be written. The
+                        # finalisation scan is authoritative: it re-reads the
+                        # whole reply, records the one decision and leaves the
+                        # turn unstored, so this only has to stop the wire.
+                        spoiler_stream_blocked = True
+                        break
                     if not canary:
+                        emitted.append(delta)
                         yield {"event": "chunk", "text": delta}
                         continue
                     pending += delta
@@ -6767,31 +6795,34 @@ class App:
                     if len(pending) > keep:
                         chunk = pending[: len(pending) - keep]
                         pending = pending[len(pending) - keep :] if keep else ""
+                        emitted.append(chunk)
                         yield {"event": "chunk", "text": chunk}
-                stream_finished = True
-                if canary and not leaked and pending:
-                    yield {"event": "chunk", "text": pending}
-                if canon_blocked is None and not leaked:
-                    violation = guard.finish()
-                    if violation is not None:
-                        canon_blocked = [violation]
-                        canon_evaluated = guard.rules
-                if canon_blocked is None and not leaked and rules:
-                    # Whole-reply rules (must_mention, timeline, ...) can only
-                    # be decided once the reply is complete. Like the
-                    # non-streaming gate, a reply the safety screen replaces
-                    # is not judged against canon.
-                    screened, screen_verdict = self._screen_reply(
-                        "".join(parts)
-                    )
-                    if screen_verdict["action"] == "allow":
-                        canon_blocked = [
-                            item
-                            for item in validate_reply(screened, {}, rules)
-                            if item["severity"] == "hard"
-                        ] or None
-                        if canon_blocked is not None:
-                            canon_evaluated = rules
+                stream_finished = not spoiler_stream_blocked
+                if not spoiler_stream_blocked:
+                    if canary and not leaked and pending:
+                        emitted.append(pending)
+                        yield {"event": "chunk", "text": pending}
+                    if canon_blocked is None and not leaked:
+                        violation = guard.finish()
+                        if violation is not None:
+                            canon_blocked = [violation]
+                            canon_evaluated = guard.rules
+                    if canon_blocked is None and not leaked and rules:
+                        # Whole-reply rules (must_mention, timeline, ...) can only
+                        # be decided once the reply is complete. Like the
+                        # non-streaming gate, a reply the safety screen replaces
+                        # is not judged against canon.
+                        screened, screen_verdict = self._screen_reply(
+                            "".join(parts)
+                        )
+                        if screen_verdict["action"] == "allow":
+                            canon_blocked = [
+                                item
+                                for item in validate_reply(screened, {}, rules)
+                                if item["severity"] == "hard"
+                            ] or None
+                            if canon_blocked is not None:
+                                canon_evaluated = rules
                 if canon_blocked is not None:
                     # Same terminal shape as the rest of the streaming paths
                     # (#774): the text is already on the wire, so the answer is
@@ -6800,7 +6831,7 @@ class App:
                     yield {
                         "event": "done",
                         "payload": {
-                            "reply": "".join(parts),
+                            "reply": "".join(emitted),
                             "engine": engine,
                             "stored": False,
                             "canon_violations": canon_blocked,
@@ -6867,6 +6898,17 @@ class App:
                         ]
                     else:
                         payload["memory_written"] = []
+                    if payload.get("world_spoiler"):
+                        # The finalisation scan reads the whole candidate reply,
+                        # but the client only ever saw the emitted prefix. Never
+                        # repeat the blocked tail (a hidden fact) in the terminal
+                        # payload; a hit the scanner did not stop is omitted
+                        # outright because the emitted text already carried it.
+                        payload["reply"] = (
+                            "".join(emitted) if spoiler_stream_blocked else ""
+                        )
+                    elif payload.get("canon_violations"):
+                        payload["reply"] = "".join(emitted)
                     payload.update(
                         self._attribution(
                             payload["reply"],

@@ -33,6 +33,21 @@ class _Gateway:
         yield self._reply
 
 
+class _DeltaGateway:
+    """Streams a reply in pieces, so a leak can land in a later delta."""
+
+    name = "delta"
+
+    def __init__(self, deltas):
+        self._deltas = list(deltas)
+
+    def reply(self, spec, memories, user_text, history=()):
+        return "".join(self._deltas)
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        yield from self._deltas
+
+
 def boot(reply, *, guard="block", max_facts=500, know_secret=False):
     app = App(
         gateway=_Gateway(reply),
@@ -189,22 +204,59 @@ class DecisionTests(unittest.TestCase):
         for word in ("duke", "dead", "ledger", "guild", "floorboards"):
             self.assertNotIn(word, document)
 
-    def test_a_streamed_leak_is_recorded_and_the_turn_is_not_stored(self):
-        # The text is already on the wire when the guard runs, so it cannot be
-        # un-sent: the decision is recorded, the turn is left unstored and the
-        # payload reports the hits.
+    def test_a_streamed_leak_is_stopped_before_it_is_written(self):
         app, _character, conversation = boot("They found the duke dead this morning.")
-        handle = app.stream_message(conversation["id"], {"text": "What happened?"})
-        frames = list(handle.events)
-        self.assertIn("duke", "".join(
+        frames = list(
+            app.stream_message(conversation["id"], {"text": "What happened?"}).events
+        )
+        written = "".join(
             frame.get("text", "") for frame in frames if frame["event"] == "chunk"
-        ))
+        )
+        self.assertNotIn("duke", written)
         done = [frame for frame in frames if frame["event"] == "done"][0]["payload"]
         self.assertEqual(done["stored"], False)
         self.assertEqual(len(done["world_spoiler"]), 1)
+        self.assertEqual(done["reply"], "")
+        self.assertNotIn("duke", json.dumps(frames, ensure_ascii=False))
         self.assertEqual(decisions(app)[0]["outcome"], "blocked")
         roles = [row["role"] for row in app.repo.list_messages(conversation["id"])]
         self.assertNotIn("assistant", roles)
+
+    def test_a_leak_in_a_later_delta_stops_the_stream_mid_reply(self):
+        app, _character, conversation = boot("The market was busy.")
+        app.gateway = _DeltaGateway([
+            "The market was busy. ",
+            "They found the duke dead this morning. ",
+            "And then the lamps were lit.",
+        ])
+        frames = list(
+            app.stream_message(conversation["id"], {"text": "What happened?"}).events
+        )
+        written = "".join(
+            frame.get("text", "") for frame in frames if frame["event"] == "chunk"
+        )
+        self.assertIn("market", written)
+        self.assertNotIn("duke", written)
+        self.assertNotIn("lamps", written)
+        done = [frame for frame in frames if frame["event"] == "done"][0]["payload"]
+        self.assertEqual(done["reply"], "The market was busy. ")
+        self.assertNotIn("duke", json.dumps(frames, ensure_ascii=False))
+        self.assertEqual(len(decisions(app)), 1)
+
+    def test_a_finalisation_only_hit_never_repeats_the_fact_in_done(self):
+        # A fact the scanner did not see (the hidden set can grow while a turn
+        # streams) is still caught by the authoritative finalisation scan; the
+        # terminal payload must not repeat it.
+        app, _character, conversation = boot("They found the duke dead this morning.")
+        app._stream_spoiler_scanner = lambda _character_id: None
+        frames = list(
+            app.stream_message(conversation["id"], {"text": "What happened?"}).events
+        )
+        done = [frame for frame in frames if frame["event"] == "done"][0]["payload"]
+        self.assertEqual(done["stored"], False)
+        self.assertEqual(len(done["world_spoiler"]), 1)
+        self.assertEqual(done["reply"], "")
+        self.assertNotIn("duke", json.dumps(done, ensure_ascii=False))
 
 
 
