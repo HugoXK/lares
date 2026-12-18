@@ -1594,7 +1594,13 @@ def persona_spec_from_card(card: Any) -> Dict[str, Any]:
     if not isinstance(card, dict):
         return {}
     spec = card.get("spec") if isinstance(card.get("spec"), dict) else card
-    return spec.get("data") if isinstance(spec.get("data"), dict) else spec
+    data = spec.get("data") if isinstance(spec.get("data"), dict) else spec
+    if isinstance(data, dict) and "persona_drift" in data:
+        # Runtime drift history is persisted on a native card but is not part
+        # of the persona a version pins; saving a sample must not mint a new
+        # persona version.
+        data = {key: value for key, value in data.items() if key != "persona_drift"}
+    return data
 
 
 def _semver_tuple(semver: Any) -> Tuple[int, int, int]:

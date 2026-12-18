@@ -661,6 +661,9 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: Turn-scoped correction (P23b), built from aggregate z-scores only. It
+    #: is not part of the compiled spec or its hash, so it never accumulates.
+    correction: str = ""
     #: Voice exemplars selected for this turn (#27 P24c). Transient: never part
     #: of the card; empty leaves the prompt byte-for-byte prompt-only.
     voice_exemplars: List[Dict[str, Any]] = field(default_factory=list)
@@ -833,15 +836,22 @@ class PersonaSpec:
         return sections
 
     def render_system_prompt(self, max_chars: int = 6000) -> str:
-        """Render a bounded system prompt from the compiled sections."""
+        """Render the sections, reserving room for canary and correction.
+
+        Truncating a long persona can therefore never cut the leak marker or
+        the instruction that is meant to change the next reply.
+        """
 
         blocks = [f"## {title}\n{body}" for title, body in self.sections().items()]
         prompt = "\n\n".join(blocks)
-        marker = f"## System marker\n{self.canary}" if self.canary else ""
+        head = []
+        if self.correction:
+            head.append(f"## Style correction\n{self.correction}")
+        if self.canary:
+            head.append(f"## System marker\n{self.canary}")
+        marker = "\n\n".join(head)
         allowance = max_chars
         if max_chars > 0 and marker:
-            # Reserve the marker's room before truncating the persona, so a
-            # hash-like marker at the front can never be cut in half.
             allowance = max(0, max_chars - len(marker) - 2)
         if allowance > 0 and len(prompt) > allowance:
             prompt = prompt[: allowance - 1].rstrip() + "\u2026"
@@ -908,6 +918,15 @@ STYLE_FEATURES: Tuple[str, ...] = (
     "pronoun_style",
     "signature_ngram",
 )
+#: Human wording for the corrective prompt; a missing key is a bug.
+_FEATURE_LABELS: Dict[str, str] = {
+    "sentence_length": "sentence length",
+    "lexical_diversity": "word variety",
+    "emoji_tics_rate": "emoji and verbal tics",
+    "formality": "formality",
+    "pronoun_style": "pronoun style",
+    "signature_ngram": "signature phrasing",
+}
 BASELINE_REPLIES = 5
 DRIFT_ALPHA = 0.4
 DRIFT_THRESHOLD = 2.0
@@ -1058,6 +1077,44 @@ class DriftTracker:
             "threshold": self.threshold,
         }
 
+    def top_features(self, limit: int = 2) -> List[Tuple[str, float]]:
+        """The features moving the score most, weighted, largest first.
+
+        Ties keep ``STYLE_FEATURES`` order, so one state yields one list.
+        """
+
+        ordered = sorted(
+            STYLE_FEATURES,
+            key=lambda name: (
+                -abs(self.weights[name] * self.last_z[name]),
+                STYLE_FEATURES.index(name),
+            ),
+        )
+        return [(name, float(self.last_z[name])) for name in ordered[:limit]]
+
+    def correction_text(self) -> str:
+        """The corrective instruction for the next turn, empty without alarm.
+
+        It names the leading features and their direction, never text or exact
+        scores, and is a pure function of the persisted state.
+        """
+
+        if not self.alarm:
+            return ""
+        parts = [
+            "%s is far %s the baseline" % (
+                _FEATURE_LABELS[name],
+                "above" if z >= 0 else "below",
+            )
+            for name, z in self.top_features(2)
+        ]
+        return (
+            "Your recent replies drifted from your established voice: "
+            + "; ".join(parts)
+            + ". Return to the persona's voice and examples, matching the "
+            "baseline's rhythm, vocabulary and level of formality."
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "version": 1,
@@ -1079,27 +1136,60 @@ class DriftTracker:
 
     @classmethod
     def from_dict(cls, state: Dict[str, Any]) -> "DriftTracker":
+        """Read a persisted tracker defensively.
+
+        ``persona_drift`` lives in a user-supplied card, so a non-number,
+        NaN/inf, or out-of-range scalar falls back to the documented default
+        instead of breaking every turn that reads the card.
+        """
+
         tracker = cls()
         if not isinstance(state, dict):
             return tracker
-        tracker.baseline_size = max(1, int(state.get("baseline_size") or BASELINE_REPLIES))
-        tracker.baseline_count = max(0, int(state.get("baseline_count") or 0))
-        tracker.samples = max(0, int(state.get("samples") or 0))
-        tracker.ewma = float(state.get("ewma") or 0.0)
+
+        def number(value: Any, default: float) -> float:
+            try:
+                parsed = float(value)
+            except (TypeError, ValueError):
+                return default
+            return parsed if math.isfinite(parsed) else default
+
+        def integer(value: Any, default: int) -> int:
+            try:
+                return int(number(value, float(default)))
+            except (OverflowError, ValueError):
+                return default
+
+        tracker.baseline_size = max(
+            1, integer(state.get("baseline_size"), BASELINE_REPLIES)
+        )
+        tracker.baseline_count = max(0, integer(state.get("baseline_count"), 0))
+        tracker.samples = max(0, integer(state.get("samples"), 0))
+        tracker.ewma = number(state.get("ewma"), 0.0)
         tracker.alarm = bool(state.get("alarm"))
-        tracker.alpha = float(state.get("alpha") or DRIFT_ALPHA)
-        tracker.threshold = float(state.get("threshold") or DRIFT_THRESHOLD)
-        tracker.clear_ratio = float(state.get("clear_ratio") or DRIFT_CLEAR_RATIO)
+        tracker.alpha = min(1.0, max(0.0, number(state.get("alpha"), DRIFT_ALPHA)))
+        tracker.threshold = min(
+            DRIFT_MAX_THRESHOLD,
+            max(DRIFT_MIN_THRESHOLD, number(state.get("threshold"), DRIFT_THRESHOLD)),
+        )
+        tracker.clear_ratio = min(
+            1.0, max(0.0, number(state.get("clear_ratio"), DRIFT_CLEAR_RATIO))
+        )
         for name, target in (
             ("mean", tracker.mean), ("m2", tracker.m2), ("std", tracker.std),
-            ("weights", tracker.weights), ("last", tracker.last),
-            ("last_z", tracker.last_z),
+            ("weights", tracker.weights),
         ):
             source = state.get(name)
             if isinstance(source, dict):
                 for feature in STYLE_FEATURES:
                     if feature in source:
-                        target[feature] = float(source[feature])
+                        target[feature] = max(0.0, number(source[feature], 0.0))
+        for name, target in (("last", tracker.last), ("last_z", tracker.last_z)):
+            source = state.get(name)
+            if isinstance(source, dict):
+                for feature in STYLE_FEATURES:
+                    if feature in source:
+                        target[feature] = number(source[feature], 0.0)
         return tracker
 
 
@@ -1123,6 +1213,7 @@ def record_drift_reply(card: Dict[str, Any], reply: str) -> bool:
         return False
     card["persona_drift"] = tracker.to_dict()
     return True
+
 
 
 def set_drift_threshold(card: Dict[str, Any], threshold: Any) -> float:

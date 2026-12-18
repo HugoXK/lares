@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A drifting Lar is corrected on the next turn (#26)**: every delivered
+  reply now updates the persisted `persona_drift` baseline inside one
+  repository transaction, and the first reply to cross the alarm appends one
+  `persona.drift` event. The next prompt carries a bounded
+  `## Style correction` built from aggregate scores only, cleared by the same
+  hysteresis rule; regeneration applies it too, and a hand-edited card falls
+  back to defaults.
 - **Multi-character scenes (#33)**: migration v26 adds `scenes`, v27 adds the
   `scene_members` cast, both forward-only and mirrored in SQLite, Postgres and
   the in-memory store. `round_robin` selects the next speaker deterministically

@@ -221,6 +221,7 @@ from .persona import (
     PersonaSpec,
     compile_canon,
     load_drift,
+    record_drift_reply,
     relationship_trace_attributes,
     render_relationship_state,
     repair_spec,
@@ -5243,6 +5244,13 @@ class App:
         # memory writes, and the stored trace; a hit is a critical event.
         canary = new_canary()
         spec.canary = canary
+        # P23b: an alarm from the persisted tracker adds one corrective
+        # instruction to this turn's prompt. The tracker is read from the card,
+        # so the correction clears on the first turn after the EWMA leaves the
+        # hysteresis band; no extra table, model call or process memory.
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
         scene = optional_str(payload, "scene", max_length=MAX_NAME) or ""
@@ -5759,6 +5767,7 @@ class App:
         canon_raise: bool = True,
         partial: bool = False,
         used: Sequence[Any] = (),
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path.
 
@@ -5774,9 +5783,19 @@ class App:
         """
 
         resolved_engine = engine or self._engine_name()
-        if self._canary_in_reply(context, reply, "reply"):
+        leaked = self._canary_in_reply(context, reply, "reply")
+        if leaked:
             reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
+        # Only model-authored text is a style sample; a canary, policy or
+        # canon-greeting fallback would otherwise poison the baseline after
+        # one blocked turn.
+        sample = (
+            sample
+            and not leaked
+            and delivered == reply
+            and not context.get("canon_fallback")
+        )
         spoiler_hits = self._world_spoiler_hits(
             character_id=context["character"]["id"],
             conversation_id=context["conversation"]["id"],
@@ -5866,6 +5885,7 @@ class App:
             {"turn": turn, "engine": resolved_engine},
             session_id=context["conversation"]["id"],
         )
+        self._record_persona_drift(context, delivered, sample=sample)
         self._save_turn_record(
             conversation_id=context["conversation"]["id"],
             character_id=context["character"]["id"],
@@ -5899,6 +5919,54 @@ class App:
             "turn": turn,
             **({"canon_violations": canon_violations} if canon_violations else {}),
         }
+
+    def _record_persona_drift(
+        self, context: Dict[str, Any], reply: str, *, sample: bool = True
+    ) -> None:
+        """Fold one delivered reply into the character's drift baseline.
+
+        The read, the card write and the ``persona.drift`` event share one
+        transaction, so concurrent turns cannot lose a sample or persist an
+        alarm without its audit record. The event carries aggregate scores
+        only, never reply text or a user identifier.
+        """
+
+        if not sample:
+            return
+        character_id = str(context["character"]["id"])
+        tenant = current_tenant()
+        with self.repo.transaction():
+            character = self.repo.get_character(
+                character_id, tenant_id=tenant
+            )
+            # A turn that raced an erase must not resurrect the row. The reply
+            # is still delivered; it simply contributes no sample.
+            if character is None:
+                return
+            card = character.get("card")
+            if not isinstance(card, dict):
+                return
+            was_alarm = load_drift(card).alarm
+            if not record_drift_reply(card, reply):
+                return
+            self.repo.save_character(character)
+            context["character"]["card"] = card
+            tracker = load_drift(card)
+            if tracker.alarm and not was_alarm:
+                self._append_event(
+                    "persona.drift",
+                    {
+                        "character_id": character_id,
+                        "ewma": round(float(tracker.ewma), 6),
+                        "threshold": float(tracker.threshold),
+                        "features": [
+                            {"name": name, "z": round(z, 3)}
+                            for name, z in tracker.top_features(3)
+                        ],
+                    },
+                    session_id=context["conversation"]["id"],
+                    _in_transaction=True,
+                )
 
     def post_message(
         self,
@@ -6110,6 +6178,9 @@ class App:
         context["character"] = speaker
         context["spec"] = PersonaSpec.from_card(speaker["card"])
         context["spec"].canary = context["canary"]
+        drift = load_drift(speaker["card"])
+        if drift.alarm:
+            context["spec"].correction = drift.correction_text()
         context["scene_speaker"] = speaker_id
         context["scene_user_speaker"] = "user"
         trace = self._start_trace(context)
@@ -6864,7 +6935,8 @@ class App:
                         context, canon_blocked, evaluated=canon_evaluated)
                     return
                 reply = "".join(parts)
-                if not reply.strip():
+                sampled = bool(reply.strip())
+                if not sampled:
                     reply = STREAM_ERROR_REPLY
                     partial = False
                 elif not stream_finished and stream_error is None:
@@ -6883,6 +6955,7 @@ class App:
                         canon_raise=False,
                         partial=partial,
                         used=used,
+                        sample=sampled and not leaked,
                     )
                     payload["memories_used"] = [
                         memory.to_dict() for memory in used
@@ -7092,6 +7165,7 @@ class App:
         *,
         partial: bool = False,
         canon_raise: bool = True,
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
@@ -7104,6 +7178,7 @@ class App:
             partial=partial,
             canon_raise=canon_raise,
             used=used,
+            sample=sample,
         )
         payload.update(
             self._attribution(
@@ -7377,10 +7452,12 @@ class App:
                         close()
 
         raw = "".join(parts)
-        partial = bool(raw.strip())
-        if not raw.strip():
+        sampled = bool(raw.strip())
+        partial = sampled
+        if not sampled:
             raw = STREAM_ERROR_REPLY
-        if self._canary_in_reply(context, raw, "reply"):
+        leaked = self._canary_in_reply(context, raw, "reply")
+        if leaked:
             raw = CANARY_FALLBACK_REPLY
 
         if aborted:
@@ -7398,6 +7475,7 @@ class App:
                     used,
                     partial=partial,
                     canon_raise=False,
+                    sample=sampled and not leaked,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7416,6 +7494,7 @@ class App:
                     used,
                     partial=partial,
                     canon_raise=False,
+                    sample=sampled and not leaked,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7508,7 +7587,14 @@ class App:
             if not state["attempted"]:
                 state["attempted"] = True
                 state["result"] = self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context,
+                    raw,
+                    turn,
+                    engine,
+                    extraction,
+                    candidates,
+                    used,
+                    sample=sampled and not leaked,
                 )
             return state["result"]
 
@@ -7607,6 +7693,9 @@ class App:
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
         relationship = self.repo.decayed_relationship(
             character["id"], conversation["user_id"], self.now()
         )
@@ -7766,6 +7855,21 @@ class App:
                     "message.regenerated",
                     {"turn": turn},
                     session_id=conversation_id,
+                )
+                leaked = bool(
+                    spec.canary and scan_output(delivered, [spec.canary])
+                )
+                sample = (
+                    bool(delivered)
+                    and delivered == reply
+                    and screen_verdict["action"] == "allow"
+                    and not fallback
+                    and not leaked
+                )
+                self._record_persona_drift(
+                    {"character": character, "conversation": conversation},
+                    delivered,
+                    sample=sample,
                 )
                 self._save_turn_record(
                     conversation_id=conversation_id,
