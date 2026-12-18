@@ -166,6 +166,48 @@ class ConfigTests(unittest.TestCase):
             os.environ, {"LARES_STREAM_INCLUDE_USAGE": "1"}, clear=False
         ):
             self.assertTrue(Config.from_env().stream_include_usage)
+
+    def test_stream_replay_bounds_defaults(self):
+        config = Config()
+        self.assertEqual(config.stream_replay_ttl, 300.0)
+        self.assertEqual(config.stream_replay_max_frames, 1024)
+        self.assertEqual(config.stream_replay_max_turns, 64)
+
+    def test_stream_replay_bounds_from_env(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LARES_STREAM_REPLAY_TTL": "12.5",
+                "LARES_STREAM_REPLAY_MAX_FRAMES": "7",
+                "LARES_STREAM_REPLAY_MAX_TURNS": "3",
+            },
+            clear=False,
+        ):
+            config = Config.from_env()
+        self.assertEqual(config.stream_replay_ttl, 12.5)
+        self.assertEqual(config.stream_replay_max_frames, 7)
+        self.assertEqual(config.stream_replay_max_turns, 3)
+
+    def test_stream_replay_bounds_reject_invalid_values(self):
+        cases = [
+            ("LARES_STREAM_REPLAY_TTL", "0"),
+            ("LARES_STREAM_REPLAY_TTL", "-1"),
+            ("LARES_STREAM_REPLAY_TTL", "soon"),
+            ("LARES_STREAM_REPLAY_TTL", "nan"),
+            ("LARES_STREAM_REPLAY_TTL", "inf"),
+            ("LARES_STREAM_REPLAY_MAX_FRAMES", "0"),
+            ("LARES_STREAM_REPLAY_MAX_FRAMES", "-1"),
+            ("LARES_STREAM_REPLAY_MAX_FRAMES", "many"),
+            ("LARES_STREAM_REPLAY_MAX_TURNS", "0"),
+            ("LARES_STREAM_REPLAY_MAX_TURNS", "-1"),
+            ("LARES_STREAM_REPLAY_MAX_TURNS", "many"),
+        ]
+        for name, value in cases:
+            with self.subTest(name=name, value=value):
+                with patch.dict(os.environ, {name: value}, clear=False):
+                    with self.assertRaisesRegex(ValueError, name):
+                        Config.from_env()
+
     def test_budget_config(self):
         self.assertEqual(Config().budget_mode, "off")
         self.assertEqual(Config().budget_period, "month")

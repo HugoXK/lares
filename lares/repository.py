@@ -4015,6 +4015,7 @@ class Repository(Protocol):
         self,
         dimension: int,
         *,
+        tenant_id: Optional[str] = None,
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
@@ -7565,6 +7566,7 @@ class InMemoryRepository(
         self,
         dimension: int,
         *,
+        tenant_id: Optional[str] = None,
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
@@ -7575,9 +7577,10 @@ class InMemoryRepository(
         """The in-memory store scans exactly; there is no ANN index to build."""
 
         return {
-            "mode": "memory",
+            "mode": "json",
             "kind": str(kind).lower(),
             "dimension": int(dimension),
+            "tenant_id": None if tenant_id is None else str(tenant_id),
             "index": None,
             "created": False,
             "rebuilt": False,
@@ -13396,6 +13399,7 @@ class SqliteRepository(
         self,
         dimension: int,
         *,
+        tenant_id: Optional[str] = None,
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
@@ -13409,6 +13413,7 @@ class SqliteRepository(
             "mode": "json",
             "kind": str(kind).lower(),
             "dimension": int(dimension),
+            "tenant_id": None if tenant_id is None else str(tenant_id),
             "index": None,
             "created": False,
             "rebuilt": False,

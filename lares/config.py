@@ -7,6 +7,7 @@ only reaches a model provider when ``LARES_MODEL_BASE_URL`` is configured.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -59,6 +60,29 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except ValueError:
         return default
+
+
+def _env_strict_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be an integer") from error
+
+
+def _env_strict_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a number") from error
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    return value
 
 
 def _env_list(name: str, default: Tuple[str, ...] = ()) -> Tuple[str, ...]:
@@ -197,6 +221,11 @@ class Config:
     #: working; a partial provider config (one of base/key) always fails closed.
     model_required: bool = False
     stream_include_usage: bool = True
+    #: Bounds for the SSE replay window (#858). The local window and the
+    #: shared ``stream_frames`` retention use the TTL and per-turn frame cap.
+    stream_replay_ttl: float = 300.0
+    stream_replay_max_frames: int = 1024
+    stream_replay_max_turns: int = 64
     fixture_dir: str = "tests/fixtures/chat"
     fixture_mode: str = "off"
     usage_ledger: bool = False
@@ -318,6 +347,25 @@ class Config:
         world_spoiler_max_facts = _env_int("LARES_WORLD_SPOILER_MAX_FACTS", 500)
         if world_spoiler_max_facts < 1:
             raise ValueError("LARES_WORLD_SPOILER_MAX_FACTS must be at least 1")
+        stream_replay_ttl = _env_strict_float(
+            "LARES_STREAM_REPLAY_TTL", 300.0
+        )
+        if stream_replay_ttl <= 0:
+            raise ValueError("LARES_STREAM_REPLAY_TTL must be greater than 0")
+        stream_replay_max_frames = _env_strict_int(
+            "LARES_STREAM_REPLAY_MAX_FRAMES", 1024
+        )
+        if stream_replay_max_frames < 1:
+            raise ValueError(
+                "LARES_STREAM_REPLAY_MAX_FRAMES must be at least 1"
+            )
+        stream_replay_max_turns = _env_strict_int(
+            "LARES_STREAM_REPLAY_MAX_TURNS", 64
+        )
+        if stream_replay_max_turns < 1:
+            raise ValueError(
+                "LARES_STREAM_REPLAY_MAX_TURNS must be at least 1"
+            )
         return cls(
             host=os.getenv("LARES_HOST", "127.0.0.1"),
             port=_env_int("LARES_PORT", 8787),
@@ -367,6 +415,9 @@ class Config:
             model_fallback_name=os.getenv("LARES_MODEL_FALLBACK_NAME") or None,
             model_required=_env_bool("LARES_MODEL_REQUIRED", False),
             stream_include_usage=_env_bool("LARES_STREAM_INCLUDE_USAGE", True),
+            stream_replay_ttl=stream_replay_ttl,
+            stream_replay_max_frames=stream_replay_max_frames,
+            stream_replay_max_turns=stream_replay_max_turns,
             fixture_dir=os.getenv("LARES_FIXTURE_DIR") or "tests/fixtures/chat",
             fixture_mode=fixture_mode,
             usage_ledger=_env_bool("LARES_USAGE_LEDGER", False),

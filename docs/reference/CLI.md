@@ -167,7 +167,7 @@ Lares — agent-native companions that remember.
 - `-h, --help`: show this help message and exit
 - `{check,migrate,plan,repair,reindex}`: check: report schema facts; migrate: apply pending steps; plan: list the pending steps and write nothing (exit 3 when any); repair: report fixable drift and write nothing (exit 3 when any), with --apply apply only the safe repairs; reindex: re-embed relics for the active embedding model
 - `--apply`: with repair: apply the safe fixes instead of only reporting them
-- `--tenant`: with reindex: only re-embed relics in this tenant
+- `--tenant`: with reindex: only re-embed relics in this tenant and, with --index, build that tenant's ANN index
 - `--batch`: with reindex: relics per embedding call (default: 32)
 - `--dry-run`: with reindex: report the work that would run, write nothing
 - `--index`: with reindex: also create the ANN index for the embedding dimension

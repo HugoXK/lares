@@ -33,6 +33,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAX_BODY_BYTES` | `1000000` | request body limit |
 | `LARES_IDEMPOTENCY_TTL` | `86400` | idempotency key lifetime (seconds) |
 | `LARES_IDEMPOTENCY_LEASE` | `60` | in-flight reservation lease before a retry may take over (seconds) |
+| `LARES_STREAM_REPLAY_TTL` | `300` | seconds an SSE turn's frames stay replayable; applies to the local and shared `stream_frames` windows; must be greater than `0` |
+| `LARES_STREAM_REPLAY_MAX_FRAMES` | `1024` | frames kept per turn in the local window and shared `stream_frames` retention; must be at least `1` |
+| `LARES_STREAM_REPLAY_MAX_TURNS` | `64` | live turns the local SSE window holds before evicting the oldest; must be at least `1` |
 | `LARES_MODE` | `single-writer` | writer mode; `distributed` requires a repository another process can reach |
 | `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
 | `LARES_OIDC_ISSUER` | unset | OIDC issuer; with `_AUDIENCE`, enables JWT auth |
@@ -1158,6 +1161,36 @@ query on a pooled connection. All three must be positive integers;
 `Config.from_env()` fails startup naming the variable otherwise. The HNSW
 builder also refuses `m` outside 2..100 and `ef_construction` outside 4..1000.
 
+That is the global index. A large tenant can instead build a tenant-scoped
+partial index so its vectors do not share one index with every other tenant.
+`--tenant` with `--index` both narrows the reindex and names the index:
+
+```bash
+lares db reindex --tenant t1 --index
+```
+
+The name is `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>` and
+the predicate is `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`; the
+id is escaped and an empty one is refused. The validity check, the drop of an
+invalid build and the report all use that tenant-named index, so building or
+retrying one tenant never touches the global index or another tenant's.
+Without `--tenant`, `--index` is the global index exactly as before. Whether a
+tenant uses its own index is an operator choice: there is no automatic
+row-count threshold and no planner heuristic that switches between them.
+
+Check with `EXPLAIN` that the plan can use the index for the tenant (tiny
+tables may still choose a sequential scan until they grow):
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT memory_id
+FROM memory_embeddings e
+WHERE e.tenant_id = 't1' AND e.model = 'text-embedding-3-small'
+  AND e.embedding_dim = 1536
+ORDER BY e.vector::vector(1536) <=> '<query vector>'::vector(1536)
+LIMIT 8;
+```
+
 Index creation runs outside the adapter lock, and `CONCURRENTLY` keeps reads
 available while Postgres builds. A failed or interrupted build leaves an
 invalid index; the next `--index` run drops and rebuilds it. A plain Postgres
@@ -1165,8 +1198,9 @@ server (no `vector` extension), SQLite, and the in-memory store report
 `mode: json` with `created: false` — they never pretend an ANN index exists.
 
 Rollback is the index alone: `DROP INDEX CONCURRENTLY
-idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`) and stop passing `--index`.
-Vectors, reads, and the other model's rows are untouched.
+idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`; add `_t<digest>` for a
+tenant index) and stop passing `--index`. Vectors, reads, and the other model's
+rows are untouched.
 
 ### Retrieval recall gate (P14b-3)
 
@@ -1263,6 +1297,13 @@ with another. A journal write never fails a live stream: the local window still
 serves the frame, and the next cross-replica resume reports the truth (404 for
 an unknown turn, `stream_gap` for an evicted one). Erasing a subject removes
 their frames in the same operation because a frame carries the reply text.
+
+The bounds are deployment settings: `LARES_STREAM_REPLAY_TTL` (default
+`300` seconds), `LARES_STREAM_REPLAY_MAX_FRAMES` (default `1024`), and
+`LARES_STREAM_REPLAY_MAX_TURNS` (default `64`). The TTL and frame cap also
+apply to the shared copy; the turn cap bounds the local window. A TTL at or
+below zero, a cap below one, or a non-numeric value fails config loading with
+the variable named instead of silently reverting to the default.
 
 Ledger writes are best-effort: a database error increments
 `lares_usage_ledger_failures_total` and never fails the user's turn. Reports

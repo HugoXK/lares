@@ -135,6 +135,57 @@ class ReindexCliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertNotIn("index", json.loads(buffer.getvalue()))
 
+    def test_the_cli_passes_the_tenant_to_a_tenant_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "lares.sqlite3")
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            buffer = io.StringIO()
+            report = {
+                "mode": "json",
+                "kind": "hnsw",
+                "dimension": 3,
+                "tenant_id": "t1",
+                "index": None,
+                "created": False,
+                "rebuilt": False,
+                "reason": "exact scan; no ANN index",
+            }
+            with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
+                buffer
+            ), patch(
+                "lares.maintenance.ensure_embedding_index", return_value=report
+            ) as ensure:
+                code = cli.main(
+                    ["db", "reindex", "--tenant", "t1", "--index", "--json"]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(ensure.call_args.kwargs["tenant_id"], "t1")
+            self.assertEqual(json.loads(buffer.getvalue())["index"]["tenant_id"], "t1")
+
+    def test_the_cli_passes_no_tenant_for_the_global_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "lares.sqlite3")
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            buffer = io.StringIO()
+            report = {
+                "mode": "json",
+                "kind": "hnsw",
+                "dimension": 3,
+                "tenant_id": None,
+                "index": None,
+                "created": False,
+                "rebuilt": False,
+                "reason": "exact scan; no ANN index",
+            }
+            with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
+                buffer
+            ), patch(
+                "lares.maintenance.ensure_embedding_index", return_value=report
+            ) as ensure:
+                code = cli.main(["db", "reindex", "--index", "--json"])
+            self.assertEqual(code, 0)
+            self.assertIsNone(ensure.call_args.kwargs["tenant_id"])
+
     def test_the_cli_reports_the_exact_scan_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "lares.sqlite3")
@@ -199,13 +250,27 @@ class IndexLifecycleTests(unittest.TestCase):
                 self.assertIsNone(result["index"])
                 self.assertEqual(result["dimension"], 3)
                 self.assertIn("exact scan", result["reason"])
-                self.assertIn(result["mode"], ("memory", "json"))
+                self.assertEqual(result["mode"], "json")
+                self.assertIsNone(result["tenant_id"])
+                scoped = repo.ensure_embedding_index(3, tenant_id="t1")
+                self.assertEqual(scoped["tenant_id"], "t1")
+                self.assertEqual(scoped["mode"], "json")
+                self.assertFalse(scoped["created"])
 
     def test_the_helper_names_the_provider(self):
         app = App(embedding_provider=FixedProvider("model-a", [1.0, 0.0]))
         result = ensure_embedding_index(app, 2)
         self.assertEqual(result["model"], "model-a")
         self.assertFalse(result["created"])
+        self.assertIsNone(result["tenant_id"])
+
+    def test_the_helper_forwards_the_tenant_and_refuses_an_empty_one(self):
+        app = App(embedding_provider=FixedProvider("model-a", [1.0, 0.0]))
+        result = ensure_embedding_index(app, 2, tenant_id="t1")
+        self.assertEqual(result["tenant_id"], "t1")
+        for tenant in ("", "   "):
+            with self.assertRaises(ValueError):
+                ensure_embedding_index(app, 2, tenant_id=tenant)
 
     def test_the_helper_forwards_the_hnsw_knobs(self):
         class CapturingRepo:

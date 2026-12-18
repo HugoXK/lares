@@ -12,6 +12,7 @@ so it behaves the same as the SQLite reference.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -602,13 +603,20 @@ HNSW_EF_CONSTRUCTION_MIN, HNSW_EF_CONSTRUCTION_MAX = 4, 1000
 def embedding_index_ddl(
     dimension: int,
     *,
+    tenant_id: Optional[str] = None,
     kind: str = "hnsw",
     lists: int = 100,
     concurrent: bool = True,
     m: int = 16,
     ef_construction: int = 64,
 ) -> Tuple[str, str]:
-    """Validate the knobs and render ``(index_name, ddl)`` for one dimension."""
+    """Validate the knobs and render ``(index_name, ddl)`` for one dimension.
+
+    With ``tenant_id`` the index is a partial index for that tenant alone. The
+    name carries a deterministic digest of the id, and the predicate carries the
+    id as an escaped literal, so a hostile tenant id reaches neither the
+    identifier nor the SQL syntax.
+    """
 
     name_kind = str(kind or "").strip().lower()
     if name_kind not in EMBEDDING_INDEX_KINDS:
@@ -625,7 +633,17 @@ def embedding_index_ddl(
         raise ValueError(
             f"ivfflat lists must be 1..{MAX_IVFFLAT_LISTS}, got {count}"
         )
-    name = f"idx_memory_embeddings_{name_kind}_{dim}"
+    suffix = ""
+    predicate = f"WHERE embedding_dim = {dim}"
+    if tenant_id is not None:
+        tenant = str(tenant_id)
+        if not tenant.strip():
+            raise ValueError("embedding index tenant_id must not be empty")
+        digest = hashlib.sha256(tenant.encode("utf-8")).hexdigest()[:12]
+        suffix = f"_t{digest}"
+        literal = tenant.replace("'", "''")
+        predicate = f"WHERE tenant_id = '{literal}' AND embedding_dim = {dim}"
+    name = f"idx_memory_embeddings_{name_kind}_{dim}{suffix}"
     modifier = "CONCURRENTLY " if concurrent else ""
     if name_kind == "ivfflat":
         with_clause = f"WITH (lists = {count}) "
@@ -659,7 +677,7 @@ def embedding_index_ddl(
         f"ON memory_embeddings USING {name_kind} "
         f"((\"vector\"::vector({dim})) vector_cosine_ops) "
         f"{with_clause}"
-        f"WHERE embedding_dim = {dim}"
+        f"{predicate}"
     )
     return name, ddl
 
@@ -3021,6 +3039,7 @@ class PostgresRepository(SqliteRepository):
         self,
         dimension: int,
         *,
+        tenant_id: Optional[str] = None,
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
@@ -3032,8 +3051,12 @@ class PostgresRepository(SqliteRepository):
 
         pgvector indexes a fixed-dimension vector, so the JSON text is cast to
         ``vector(<dim>)`` in a partial index over ``embedding_dim = <dim>``;
-        the read uses the same cast so the planner can pick it. Without the
-        extension this is a no-op that reports ``mode: json``.
+        the read uses the same cast so the planner can pick it. With
+        ``tenant_id`` the plan targets that tenant's partial index only: the
+        validity check, the drop of an invalid build and the report all use the
+        tenant-named index, so a rebuild never touches the global one or another
+        tenant's. Without the extension this is a no-op that reports
+        ``mode: json``.
         """
 
         try:
@@ -3047,6 +3070,7 @@ class PostgresRepository(SqliteRepository):
         self._embedding_hnsw_ef_search = effective_ef_search
         name, ddl = embedding_index_ddl(
             dimension,
+            tenant_id=tenant_id,
             kind=kind,
             lists=lists,
             concurrent=concurrent,
@@ -3054,11 +3078,13 @@ class PostgresRepository(SqliteRepository):
             ef_construction=ef_construction,
         )
         dim = int(dimension)
+        tenant = None if tenant_id is None else str(tenant_id)
         if self._embedding_mode != "pgvector":
             return {
                 "mode": "json",
                 "kind": str(kind).lower(),
                 "dimension": dim,
+                "tenant_id": tenant,
                 "index": None,
                 "created": False,
                 "rebuilt": False,
@@ -3075,6 +3101,7 @@ class PostgresRepository(SqliteRepository):
                 "mode": "pgvector",
                 "kind": str(kind).lower(),
                 "dimension": dim,
+                "tenant_id": tenant,
                 "index": name,
                 "created": False,
                 "rebuilt": False,
@@ -3093,6 +3120,7 @@ class PostgresRepository(SqliteRepository):
             "mode": "pgvector",
             "kind": str(kind).lower(),
             "dimension": dim,
+            "tenant_id": tenant,
             "index": name,
             "created": True,
             "rebuilt": rebuilt,

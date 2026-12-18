@@ -121,6 +121,8 @@ class EmbeddingIndexPlanTests(unittest.TestCase):
             lambda: embedding_index_ddl(3, kind="flat"),
             lambda: embedding_index_ddl(3, kind="ivfflat", lists=0),
             lambda: embedding_index_ddl(3, kind="ivfflat", lists=40000),
+            lambda: embedding_index_ddl(3, tenant_id=""),
+            lambda: embedding_index_ddl(3, tenant_id="   "),
             lambda: embedding_index_ddl(3, m=1),
             lambda: embedding_index_ddl(3, m=101),
             lambda: embedding_index_ddl(3, ef_construction=3),
@@ -128,6 +130,42 @@ class EmbeddingIndexPlanTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 call()
+
+    def test_a_tenant_plan_is_named_after_the_digest_and_filtered_by_tenant(self):
+        digest = hashlib.sha256(b"t1").hexdigest()[:12]
+        name, ddl = embedding_index_ddl(1536, tenant_id="t1")
+        self.assertEqual(
+            name, f"idx_memory_embeddings_hnsw_1536_t{digest}"
+        )
+        self.assertIn(
+            "WHERE tenant_id = 't1' AND embedding_dim = 1536", ddl
+        )
+        self.assertIn('("vector"::vector(1536)) vector_cosine_ops', ddl)
+        self.assertIn("USING hnsw", ddl)
+
+    def test_a_tenant_quote_cannot_break_the_predicate(self):
+        name, ddl = embedding_index_ddl(3, tenant_id="t'1")
+        digest = hashlib.sha256(b"t'1").hexdigest()[:12]
+        self.assertEqual(name, f"idx_memory_embeddings_hnsw_3_t{digest}")
+        self.assertIn(
+            "WHERE tenant_id = 't''1' AND embedding_dim = 3", ddl
+        )
+        self.assertNotIn("tenant_id = 't'1'", ddl)
+
+    def test_a_tenant_ivfflat_plan_keeps_the_lists_hint(self):
+        name, ddl = embedding_index_ddl(
+            768, tenant_id="t1", kind="ivfflat", lists=64
+        )
+        self.assertIn("USING ivfflat", ddl)
+        self.assertIn("WITH (lists = 64)", ddl)
+        self.assertIn("tenant_id = 't1'", ddl)
+        self.assertTrue(name.startswith("idx_memory_embeddings_ivfflat_768_t"))
+
+    def test_the_global_plan_stays_as_it_was(self):
+        name, ddl = embedding_index_ddl(3)
+        self.assertEqual(name, "idx_memory_embeddings_hnsw_3")
+        self.assertNotIn("tenant_id", ddl)
+        self.assertTrue(ddl.endswith("WHERE embedding_dim = 3"))
 
 
 ERASED_TABLES = (
@@ -358,6 +396,7 @@ class PostgresRepositoryTests(
         # has no ANN, and a pgvector server must create (or find) the same
         # partial index the reader casts to.
         result = self.repo.ensure_embedding_index(3)
+        self.assertIsNone(result["tenant_id"])
         if self.repo.embedding_index_mode() == "pgvector":
             self.assertEqual(result["mode"], "pgvector")
             self.assertEqual(result["index"], "idx_memory_embeddings_hnsw_3")
@@ -368,6 +407,54 @@ class PostgresRepositoryTests(
         else:
             self.assertEqual(result["mode"], "json")
             self.assertFalse(result["created"])
+            self.assertIn("not installed", result["reason"])
+
+    def test_a_tenant_index_is_created_alone_and_leaves_the_global_one(self):
+        # #860: a large tenant may build its own partial index. The global
+        # index must survive that build, and the tenant index must be the one
+        # pg_indexes reports, with the tenant filter in its definition.
+        global_result = self.repo.ensure_embedding_index(3)
+        result = self.repo.ensure_embedding_index(3, tenant_id="t1")
+        self.assertEqual(result["tenant_id"], "t1")
+        self.assertEqual(result["dimension"], 3)
+        if self.repo.embedding_index_mode() == "pgvector":
+            digest = hashlib.sha256(b"t1").hexdigest()[:12]
+            expected = f"idx_memory_embeddings_hnsw_3_t{digest}"
+            self.assertEqual(result["mode"], "pgvector")
+            self.assertEqual(result["index"], expected)
+            self.assertTrue(result["created"] or result["rebuilt"])
+            row = self.repo._fetchone(
+                "SELECT pg_indexes.indexdef AS definition, "
+                "i.indisvalid AS valid "
+                "FROM pg_indexes "
+                "JOIN pg_class c ON c.relname = pg_indexes.indexname "
+                "JOIN pg_index i ON i.indexrelid = c.oid "
+                "WHERE pg_indexes.indexname = ?",
+                (expected,),
+            )
+            self.assertIsNotNone(row)
+            self.assertTrue(row["valid"])
+            self.assertIn("tenant_id = 't1'", row["definition"])
+            self.assertIn("embedding_dim = 3", row["definition"])
+            self.assertEqual(row["definition"].count("tenant_id"), 1)
+            # The build did not drop the global index, and the tenant index is
+            # not what the global check would find.
+            global_row = self.repo._fetchone(
+                "SELECT i.indisvalid AS valid FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = ?",
+                ("idx_memory_embeddings_hnsw_3",),
+            )
+            self.assertIsNotNone(global_row)
+            self.assertTrue(global_row["valid"])
+            self.assertEqual(global_result["tenant_id"], None)
+            again = self.repo.ensure_embedding_index(3, tenant_id="t1")
+            self.assertFalse(again["created"])
+            self.assertEqual(again["index"], expected)
+        else:
+            self.assertEqual(result["mode"], "json")
+            self.assertFalse(result["created"])
+            self.assertIsNone(result["index"])
             self.assertIn("not installed", result["reason"])
 
     def test_pgvector_orders_by_cosine_distance(self):

@@ -5192,7 +5192,10 @@ def build_parser() -> argparse.ArgumentParser:
     db_parser.add_argument(
         "--tenant",
         default=None,
-        help="with reindex: only re-embed relics in this tenant",
+        help=(
+            "with reindex: only re-embed relics in this tenant and, with "
+            "--index, build that tenant's ANN index"
+        ),
     )
     db_parser.add_argument(
         "--batch",
@@ -6548,6 +6551,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     report["index"] = ensure_embedding_index(
                         app,
                         config.embedding_dim,
+                        tenant_id=args.tenant,
                         kind=args.index_kind,
                         lists=args.index_lists,
                         m=config.embedding_hnsw_m,
