@@ -92,9 +92,79 @@ removed by the maintenance pass; `dsar.erased` is the only permanently retained
 event type (it keeps `user_id` and counts as proof of erasure). DSAR erase
 removes content and relationships, not these accountability records.
 
-- `lar_state` is retained per character: the G3a audit (#611) classifies every
-  persisted key and found no user-id or email shape, but whether the table is
-  in DSAR scope is still open in #120 G3.
+
+## Data subject requests (DSAR)
+
+`GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are
+owner/admin-gated. Both sides are driven by one table-driven inventory in
+`lares/dsar.py` — `ERASE_COVERED`, `ERASE_EXEMPTIONS`, `EXPORT_SECTIONS`,
+`EXPORT_EXEMPTIONS` and `ERASE_WITHOUT_EXPORT` — guarded by
+`tests/test_dsar_coverage.py`, which enumerates the runtime schema and fails
+when a table carries no recorded judgement. This section states the scope; the
+implementation detail is in `docs/OPERATIONS.md`.
+
+### Erased
+
+Every table named by `ERASE_COVERED` is covered by the erase in one transaction
+and counted in the erase result: memories and their embeddings, conversations and
+messages, scenes and their cast, relationships and relationship events, blocks,
+subscriptions, transactions, moderation logs, events, outbox and its consumer
+offsets, jobs, write decisions, usage records, idempotency keys, turn traces,
+turn records and retrievals, proactive events, decisions, outcomes, preferences
+and deliveries, inbox items, episodes, memory patterns, memory approvals, memory
+shares, stream replay frames, media assets and reviews, webhook deliveries and
+persona exposures. All of those rows are hard-deleted except `webhook_events`,
+which is retained as a dedupe row with a stubbed payload (see "Retained, and
+why"). The erase itself writes one row: the `dsar.erased` marker (subject id and
+the erase counts).
+
+### Exported
+
+`EXPORT_SECTIONS` maps the subject's tables to the sections of the export
+envelope: memories, conversations (each carrying its messages), relationships
+(with their relationship events), transactions, moderation, events, outbox,
+subscriptions, proactive (events, decisions, outcomes), usage, traces,
+retrievals, patterns, approvals and shares. A capped section requests at most
+`EXPORT_SECTION_CAP` (1000) rows and is reported in `truncated` when the cap is
+reached, because more rows may exist behind the window. A table absent from the
+envelope carries its reason in `EXPORT_EXEMPTIONS` (for example `messages`,
+which is nested under conversations), every omission is published in the
+envelope's `exemptions` list, and the counters in `ERASE_WITHOUT_EXPORT` name
+each erase class with no export section and why.
+
+### Retained, and why
+
+- `dsar.erased` is the only permanently retained event type: its `user_id` and
+  counts are proof that the erase ran and it carries no content.
+- `auth.session.issued` keeps `subject_user_id` for accountability over
+  privileged cross-tenant session issuance (ADR-lite 0001, the audit-retention
+  note above). It holds identifiers only, follows the normal event-retention
+  cutoff (`LARES_RETENTION_DAYS`, default 90 days) and is not exported today.
+- `audit_ledger` is append-only security evidence keyed by tenant and event:
+  ids and hashes, never subject text. Deleting a link would break every hash
+  after it; the events it chains are exported under `events`/`moderation`.
+- `webhook_events` keeps its `(provider, event_id)` dedupe row so a replayed
+  provider delivery is still rejected; erase overwrites `payload` with
+  `{"_erased": true, "reason": "dsar"}`
+  ([ADR 0002](docs/adr/0002-webhook-payload-erase.md)).
+- `lar_state` is per-character simulated state, out of both erase and export
+  scope: the audit (#611/#705) found no user-id or email shape and no user
+  linkage, the user-derived aggregates are not identifying, and the decision is
+  recorded in [ADR-lite 0018](docs/adr/0018-lar-state-dsar-scope.md) (#852).
+- Tenant and global configuration that belongs to no subject is untouched:
+  characters, lore entries, persona versions and experiments, voice exemplars,
+  worlds and their facts, character knowledge, API keys, webhook endpoints,
+  feature flags, model prices, queue fairness rows, rate-limit buckets and
+  leases. `ERASE_EXEMPTIONS` carries the reason for each.
+
+### Out of scope
+
+- Retention schedules, the legal basis per data class, and cross-border
+  questions (Owner/legal).
+- Media and voice storage: the `media_assets` rows are erased with the subject,
+  but no object store is deployed and a binary transfer path is a follow-up.
+- Tenant-wide admin export tooling (#67); this section covers one subject's
+  export and erase.
 
 ## Known limitations
 
