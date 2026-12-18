@@ -832,6 +832,7 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--batch`
 - `--rekey`: re-seal rows after rotating (default)
 - `--no-rekey`: rotate only; the retired key stays readable until a later rekey
+- `--json`
 
 ## lares lore
 
