@@ -53,6 +53,31 @@ _IBAN_GROUPED = re.compile(
     r"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+#: IBAN registry country codes and their standard lengths. A mod-97 pass on
+#: its own is not enough: ``pv_`` + 16 hex has a ~1-in-700 chance of passing
+#: mod-97 and used to be redacted as an IBAN (#846). A real IBAN always starts
+#: with one of these country codes and has exactly that country's length.
+_IBAN_LENGTHS = {
+    "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20,
+    "BE": 16, "BG": 22, "BH": 22, "BI": 27, "BR": 29, "BY": 28,
+    "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DJ": 27,
+    "DK": 18, "DO": 28, "EE": 20, "EG": 29, "ES": 24, "FI": 18,
+    "FK": 18, "FO": 18, "FR": 27, "GA": 27, "GB": 22, "GE": 22,
+    "GI": 23, "GL": 18, "GR": 27, "GT": 28, "HN": 28, "HR": 21,
+    "HU": 28, "IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27,
+    "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LI": 21,
+    "LT": 20, "LU": 20, "LV": 21, "LY": 25, "MC": 27, "MD": 24,
+    "ME": 22, "MK": 19, "MN": 20, "MR": 27, "MT": 31, "MU": 30,
+    "NI": 28, "NL": 18, "NO": 15, "OM": 23, "PK": 24, "PL": 28,
+    "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "RU": 33,
+    "SA": 24, "SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24,
+    "SM": 27, "SO": 23, "ST": 25, "SV": 28, "TL": 23, "TN": 24,
+    "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30,
+}
+#: Internal persona version ids are ``pv_`` + 16 hex. Even a suffix that
+#: spells a valid 16-character IBAN (e.g. ``BE`` + 14 hex) is still an
+#: opaque internal id and must not be redacted (#846).
+_PV_ID = re.compile(r"(?<![A-Za-z0-9_])pv_[0-9a-fA-F]{16}(?![A-Za-z0-9_])")
 
 _CN_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _CN_CHECK = "10X98765432"
@@ -130,7 +155,8 @@ def _valid_cn_id(value: str) -> bool:
 
 def _valid_iban(value: str) -> bool:
     compact = value.replace(" ", "").upper()
-    if not 15 <= len(compact) <= 34:
+    expected_length = _IBAN_LENGTHS.get(compact[:2])
+    if expected_length is None or len(compact) != expected_length:
         return False
     rearranged = compact[4:] + compact[:4]
     try:
@@ -216,11 +242,24 @@ def detect(text: str, min_confidence: float = 0.0) -> List[Dict[str, Any]]:
     for match in _CN_ID.finditer(normalized):
         if _valid_cn_id(match.group()):
             add("gov_id", match.start(), match.end(), 0.99)
+    persona_ids = [
+        (match.start(), match.end()) for match in _PV_ID.finditer(normalized)
+    ]
+
+    def inside_persona_id(start: int, end: int) -> bool:
+        return any(
+            pv_start <= start and end <= pv_end
+            for pv_start, pv_end in persona_ids
+        )
+
     for match in _IBAN.finditer(normalized):
-        if _valid_iban(match.group()):
+        if _valid_iban(match.group()) and not inside_persona_id(
+            match.start(), match.end()
+        ):
             add("iban", match.start(), match.end(), 0.98)
     for start, end in _grouped_iban_spans(normalized):
-        add("iban", start, end, 0.98)
+        if not inside_persona_id(start, end):
+            add("iban", start, end, 0.98)
     for match in _CARD.finditer(normalized):
         digits = re.sub(r"\D", "", match.group())
         # An all-zero run is a placeholder (``0000 0000 0000 0000``), not a
