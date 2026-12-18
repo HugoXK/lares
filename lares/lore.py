@@ -9,7 +9,28 @@ entry with empty content is skipped.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+import hashlib
+import re
+import unicodedata
+from typing import Any, Dict, List, Tuple
+
+from .multilingual import normalize
+
+LORE_BUDGET_TOKENS = 200
+#: Why an entry did or did not reach the prompt. Closed on purpose: a UI can
+#: group by these strings, and a new reason must be an explicit code change.
+LORE_REASONS = ("matched", "disabled", "no_match", "secondary_missing", "budget")
+_CJK_TEXT = re.compile(
+    "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]"
+)
+
+
+class LoreTrace(list):
+    """The per-turn activation rows plus the turn's hash (never its text)."""
+
+    def __init__(self, rows: List[Dict[str, Any]], text_hash: str) -> None:
+        super().__init__(rows)
+        self.text_hash = text_hash
 
 
 def _as_keys(value: Any) -> List[str]:
@@ -130,3 +151,103 @@ def entries_from_card(card: Dict[str, Any]) -> List[Dict[str, Any]]:
             }
         )
     return entries
+
+
+def estimate_tokens(text: Any) -> int:
+    """The project's conservative estimate: CJK per character, else /4."""
+
+    value = str(text or "")
+    if not value:
+        return 0
+    cjk = len(_CJK_TEXT.findall(value))
+    return int(cjk + -(-(len(value) - cjk) // 4))
+
+
+def _ascii_key(key: str) -> bool:
+    return any(char.isascii() and char.isalnum() for char in key)
+
+
+def _matches(key: str, text: str, text_norm: str) -> bool:
+    """One key against one turn; ASCII on word boundaries, CJK on bigrams."""
+
+    if _ascii_key(key):
+        needle = unicodedata.normalize("NFKC", key).casefold().strip()
+        if not needle:
+            return False
+        return re.search(
+            r"(?<![0-9a-z])" + re.escape(needle) + r"(?![0-9a-z])",
+            unicodedata.normalize("NFKC", text).casefold(),
+        ) is not None
+    key_norm = normalize(key)
+    if not key_norm:
+        return False
+    if len(key_norm) == 1:
+        return key_norm in text_norm
+    bigrams = {key_norm[index:index + 2] for index in range(len(key_norm) - 1)}
+    return all(bigram in text_norm for bigram in bigrams)
+
+
+def select(
+    entries: List[Dict[str, Any]],
+    text: str,
+    *,
+    budget_tokens: int = LORE_BUDGET_TOKENS,
+) -> Tuple[List[Dict[str, Any]], LoreTrace]:
+    """Select lore for one turn, with a trace row for every entry.
+
+    Deterministic and offline: no model, socket or clock. Order is priority
+    descending then ordinal ascending. An entry that would overrun the budget
+    is recorded as ``budget`` and the walk continues, so a cheaper later entry
+    can still fit. ``enabled=0`` never activates, and every secondary key must
+    match (Tavern's ``selective`` AND filter).
+    """
+
+    text_norm = normalize(str(text or ""))
+    text_hash = hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
+    limit = max(0, int(budget_tokens))
+    order = sorted(
+        enumerate(entries or []),
+        key=lambda pair: (-_as_int(pair[1].get("priority")), _as_int(pair[1].get("ordinal", pair[0]))),
+    )
+    selected: List[Dict[str, Any]] = []
+    trace = LoreTrace([], text_hash)
+    used = 0
+    for index, entry in order:
+        entry_id = str(entry.get("id") or "lore_" + str(entry.get("ordinal", index)))
+        tokens = estimate_tokens(entry.get("content"))
+        row = {
+            "entry_id": entry_id,
+            "matched_key": None,
+            "priority": _as_int(entry.get("priority")),
+            "position": _as_position(entry.get("position")),
+            "tokens": tokens,
+            "selected": False,
+            "reason": "no_match",
+        }
+        if not _flag(entry.get("enabled", 1)):
+            row["reason"] = "disabled"
+        else:
+            matched = next(
+                (key for key in _as_keys(entry.get("keys")) if _matches(key, text, text_norm)),
+                None,
+            )
+            secondary = _as_keys(entry.get("secondary_keys"))
+            if matched is None:
+                row["reason"] = "no_match"
+            elif not all(
+                _matches(key, text, text_norm) for key in secondary
+            ):
+                row["matched_key"] = matched
+                row["reason"] = "secondary_missing"
+            elif used + tokens > limit:
+                row["matched_key"] = matched
+                row["reason"] = "budget"
+            else:
+                row["matched_key"] = matched
+                row["selected"] = True
+                row["reason"] = "matched"
+                used += tokens
+                selected.append(entry)
+        trace.append(row)
+    return selected, trace
+

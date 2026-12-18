@@ -221,6 +221,7 @@ from .persona import (
     PersonaSpec,
     compile_canon,
     load_drift,
+    record_drift_reply,
     relationship_trace_attributes,
     render_relationship_state,
     repair_spec,
@@ -301,6 +302,7 @@ from .validation import (
     validate_card,
 )
 from .webhooks import enqueue_event_deliveries
+from .worldguard import StreamScanner, scan_reply
 
 # #67: how long a resolved flag value is trusted. One second is short enough that
 # a flip is visible to the next request and long enough that a hot path does not
@@ -361,6 +363,11 @@ POLICY_FALLBACK_REPLY = (
 )
 
 STREAM_ERROR_REPLY = "I lost my thread for a moment. Say that again?"
+
+# #30: the output-side knowledge guard. ``off`` never reads the hidden set,
+# ``audit`` records the decision and delivers, ``block`` withholds a reply that
+# states a fact the character may not know.
+WORLD_SPOILER_MODES = ("off", "audit", "block")
 
 # A chat response never carries the internal ranking row verbatim (#255).
 PUBLIC_CITATION_FIELDS = (
@@ -984,6 +991,8 @@ class App:
         media_scanner: Optional[Any] = None,
         media_policy: Optional[MediaPolicy] = None,
         at_rest_mode: Optional[str] = None,
+        world_spoiler_guard: str = "block",
+        world_spoiler_max_facts: int = 500,
         world_fact_max_tokens: int = 512,
     ) -> None:
         self.token = token
@@ -1036,6 +1045,18 @@ class App:
         self._scope_weights_raw = (
             None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
         )
+        # #30: an unknown mode is a configuration bug that must stop startup; a
+        # typo that silently fell back to ``off`` would turn the guard into a
+        # comment. The cap bounds the per-reply scan, and a truncation is
+        # visible in the decision record rather than silent.
+        if world_spoiler_guard not in WORLD_SPOILER_MODES:
+            raise ValueError(
+                "world_spoiler_guard must be one of %s" % (WORLD_SPOILER_MODES,)
+            )
+        if int(world_spoiler_max_facts) < 1:
+            raise ValueError("world_spoiler_max_facts must be at least 1")
+        self.world_spoiler_guard = world_spoiler_guard
+        self.world_spoiler_max_facts = int(world_spoiler_max_facts)
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -5114,6 +5135,87 @@ class App:
         self._record_canary_leak(context, surface)
         return True
 
+    def _stream_spoiler_scanner(self, character_id: str) -> Optional[StreamScanner]:
+        """The pre-delivery scanner for a streamed reply, or ``None``.
+
+        Only ``block`` stops a stream: ``audit`` records at finalisation and
+        delivers, and ``off`` never reads. A tenant with no hidden facts gets no
+        scanner, so the common deployment keeps its per-delta cost at zero.
+        """
+
+        if self.world_spoiler_guard != "block":
+            return None
+        hidden = self.repo.world_facts_hidden_for(
+            character_id, self.now(), tenant_id=current_tenant()
+        )
+        if not hidden:
+            return None
+        return StreamScanner(hidden[: self.world_spoiler_max_facts])
+
+    def _world_spoiler_hits(
+        self,
+        *,
+        character_id: str,
+        conversation_id: str,
+        turn: int,
+        reply: str,
+        surface: str,
+        record: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Facts in ``reply`` this character may not know (#30).
+
+        The read and the scan are both skipped when the guard is ``off`` or the
+        tenant has no hidden facts, so a deployment without a world bible pays
+        nothing and records nothing. One decision is written per scanned reply,
+        including a clean one, so an operator can answer "did the guard run on
+        this turn" and not only "did it fire".
+        """
+
+        if self.world_spoiler_guard == "off":
+            return []
+        hidden = self.repo.world_facts_hidden_for(
+            character_id, self.now(), tenant_id=current_tenant()
+        )
+        if not hidden:
+            return []
+        scanned = hidden[: self.world_spoiler_max_facts]
+        hits = scan_reply(reply, scanned)
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(),
+            actor="api",
+            action="world_spoiler",
+            subject=conversation_id,
+            inputs={
+                "script": "world_spoiler",
+                "conversation_id": conversation_id,
+                "character_id": character_id,
+                "surface": surface,
+                "turn": int(turn),
+                "mode": self.world_spoiler_guard,
+            },
+            # The mode *is* the policy that was applied, and the stored document
+            # keeps only the inputs hash -- so the mode is carried here or an
+            # operator could not tell a blocked turn from an audited one.
+            policy_version="p27-worldguard-v1/%s" % self.world_spoiler_guard,
+            model_version="deterministic-v1",
+            scores={
+                "hidden_count": float(len(hidden)),
+                "scanned_count": float(len(scanned)),
+                "hit_count": float(len(hits)),
+                "max_score": float(max([hit["score"] for hit in hits], default=0.0)),
+            },
+            outcome=(
+                "blocked"
+                if hits and self.world_spoiler_guard == "block"
+                else "allowed"
+            ),
+            trace_id=current_trace_id() or new_request_id(),
+            created_at=self.now(),
+        )
+        if record:
+            record_decision(self.repo, decision, session_id=conversation_id)
+        return hits
+
     def _scan_stored_trace(self, context: Dict[str, Any]) -> None:
         """Belt-and-braces: the persisted trace must not carry the marker."""
 
@@ -5142,6 +5244,13 @@ class App:
         # memory writes, and the stored trace; a hit is a critical event.
         canary = new_canary()
         spec.canary = canary
+        # P23b: an alarm from the persisted tracker adds one corrective
+        # instruction to this turn's prompt. The tracker is read from the card,
+        # so the correction clears on the first turn after the EWMA leaves the
+        # hysteresis band; no extra table, model call or process memory.
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
         scene = optional_str(payload, "scene", max_length=MAX_NAME) or ""
@@ -5658,6 +5767,7 @@ class App:
         canon_raise: bool = True,
         partial: bool = False,
         used: Sequence[Any] = (),
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path.
 
@@ -5673,9 +5783,49 @@ class App:
         """
 
         resolved_engine = engine or self._engine_name()
-        if self._canary_in_reply(context, reply, "reply"):
+        leaked = self._canary_in_reply(context, reply, "reply")
+        if leaked:
             reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
+        # Only model-authored text is a style sample; a canary, policy or
+        # canon-greeting fallback would otherwise poison the baseline after
+        # one blocked turn.
+        sample = (
+            sample
+            and not leaked
+            and delivered == reply
+            and not context.get("canon_fallback")
+        )
+        spoiler_hits = self._world_spoiler_hits(
+            character_id=context["character"]["id"],
+            conversation_id=context["conversation"]["id"],
+            turn=turn,
+            reply=delivered,
+            surface="reply",
+        )
+        if spoiler_hits and self.world_spoiler_guard == "block":
+            # The text never reaches storage and never reaches a later prompt.
+            # The streaming shape cannot un-send what is already on the wire, so
+            # it reports the hits and leaves the turn unstored, exactly as a
+            # streamed canon violation does.
+            if canon_raise:
+                raise ApiError(
+                    422,
+                    "world_spoiler",
+                    "reply states a world fact this character may not know",
+                    extra={"violations": spoiler_hits},
+                )
+            return {
+                "reply": delivered,
+                "engine": resolved_engine,
+                "stored": False,
+                "extraction": {"status": "skipped"},
+                "memories_used": [],
+                "memory_written": [],
+                "relationship": None,
+                "turn": turn,
+                "world_spoiler": spoiler_hits,
+            }
         canon_violations: List[Dict[str, Any]] = []
         if enforce_canon and screen_verdict["action"] == "allow":
             try:
@@ -5735,6 +5885,7 @@ class App:
             {"turn": turn, "engine": resolved_engine},
             session_id=context["conversation"]["id"],
         )
+        self._record_persona_drift(context, delivered, sample=sample)
         self._save_turn_record(
             conversation_id=context["conversation"]["id"],
             character_id=context["character"]["id"],
@@ -5768,6 +5919,54 @@ class App:
             "turn": turn,
             **({"canon_violations": canon_violations} if canon_violations else {}),
         }
+
+    def _record_persona_drift(
+        self, context: Dict[str, Any], reply: str, *, sample: bool = True
+    ) -> None:
+        """Fold one delivered reply into the character's drift baseline.
+
+        The read, the card write and the ``persona.drift`` event share one
+        transaction, so concurrent turns cannot lose a sample or persist an
+        alarm without its audit record. The event carries aggregate scores
+        only, never reply text or a user identifier.
+        """
+
+        if not sample:
+            return
+        character_id = str(context["character"]["id"])
+        tenant = current_tenant()
+        with self.repo.transaction():
+            character = self.repo.get_character(
+                character_id, tenant_id=tenant
+            )
+            # A turn that raced an erase must not resurrect the row. The reply
+            # is still delivered; it simply contributes no sample.
+            if character is None:
+                return
+            card = character.get("card")
+            if not isinstance(card, dict):
+                return
+            was_alarm = load_drift(card).alarm
+            if not record_drift_reply(card, reply):
+                return
+            self.repo.save_character(character)
+            context["character"]["card"] = card
+            tracker = load_drift(card)
+            if tracker.alarm and not was_alarm:
+                self._append_event(
+                    "persona.drift",
+                    {
+                        "character_id": character_id,
+                        "ewma": round(float(tracker.ewma), 6),
+                        "threshold": float(tracker.threshold),
+                        "features": [
+                            {"name": name, "z": round(z, 3)}
+                            for name, z in tracker.top_features(3)
+                        ],
+                    },
+                    session_id=context["conversation"]["id"],
+                    _in_transaction=True,
+                )
 
     def post_message(
         self,
@@ -5979,6 +6178,9 @@ class App:
         context["character"] = speaker
         context["spec"] = PersonaSpec.from_card(speaker["card"])
         context["spec"].canary = context["canary"]
+        drift = load_drift(speaker["card"])
+        if drift.alarm:
+            context["spec"].correction = drift.correction_text()
         context["scene_speaker"] = speaker_id
         context["scene_user_speaker"] = "user"
         trace = self._start_trace(context)
@@ -6611,9 +6813,12 @@ class App:
             # cannot reach the wire before it is recognised.
             canary = str(context.get("canary") or "")
             pending = ""
+            emitted: List[str] = []
             leaked = False
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
+            spoiler_scanner = self._stream_spoiler_scanner(context["character"]["id"])
+            spoiler_stream_blocked = False
             canon_evaluated: Optional[Sequence[Any]] = None
             try:
                 stream = streamer(
@@ -6637,7 +6842,15 @@ class App:
                         canon_blocked = [violation]
                         canon_evaluated = guard.prefix_rules
                         break
+                    if spoiler_scanner is not None and spoiler_scanner.feed(delta):
+                        # Stop before the rest of the reply can be written. The
+                        # finalisation scan is authoritative: it re-reads the
+                        # whole reply, records the one decision and leaves the
+                        # turn unstored, so this only has to stop the wire.
+                        spoiler_stream_blocked = True
+                        break
                     if not canary:
+                        emitted.append(delta)
                         yield {"event": "chunk", "text": delta}
                         continue
                     pending += delta
@@ -6653,31 +6866,34 @@ class App:
                     if len(pending) > keep:
                         chunk = pending[: len(pending) - keep]
                         pending = pending[len(pending) - keep :] if keep else ""
+                        emitted.append(chunk)
                         yield {"event": "chunk", "text": chunk}
-                stream_finished = True
-                if canary and not leaked and pending:
-                    yield {"event": "chunk", "text": pending}
-                if canon_blocked is None and not leaked:
-                    violation = guard.finish()
-                    if violation is not None:
-                        canon_blocked = [violation]
-                        canon_evaluated = guard.rules
-                if canon_blocked is None and not leaked and rules:
-                    # Whole-reply rules (must_mention, timeline, ...) can only
-                    # be decided once the reply is complete. Like the
-                    # non-streaming gate, a reply the safety screen replaces
-                    # is not judged against canon.
-                    screened, screen_verdict = self._screen_reply(
-                        "".join(parts)
-                    )
-                    if screen_verdict["action"] == "allow":
-                        canon_blocked = [
-                            item
-                            for item in validate_reply(screened, {}, rules)
-                            if item["severity"] == "hard"
-                        ] or None
-                        if canon_blocked is not None:
-                            canon_evaluated = rules
+                stream_finished = not spoiler_stream_blocked
+                if not spoiler_stream_blocked:
+                    if canary and not leaked and pending:
+                        emitted.append(pending)
+                        yield {"event": "chunk", "text": pending}
+                    if canon_blocked is None and not leaked:
+                        violation = guard.finish()
+                        if violation is not None:
+                            canon_blocked = [violation]
+                            canon_evaluated = guard.rules
+                    if canon_blocked is None and not leaked and rules:
+                        # Whole-reply rules (must_mention, timeline, ...) can only
+                        # be decided once the reply is complete. Like the
+                        # non-streaming gate, a reply the safety screen replaces
+                        # is not judged against canon.
+                        screened, screen_verdict = self._screen_reply(
+                            "".join(parts)
+                        )
+                        if screen_verdict["action"] == "allow":
+                            canon_blocked = [
+                                item
+                                for item in validate_reply(screened, {}, rules)
+                                if item["severity"] == "hard"
+                            ] or None
+                            if canon_blocked is not None:
+                                canon_evaluated = rules
                 if canon_blocked is not None:
                     # Same terminal shape as the rest of the streaming paths
                     # (#774): the text is already on the wire, so the answer is
@@ -6686,7 +6902,7 @@ class App:
                     yield {
                         "event": "done",
                         "payload": {
-                            "reply": "".join(parts),
+                            "reply": "".join(emitted),
                             "engine": engine,
                             "stored": False,
                             "canon_violations": canon_blocked,
@@ -6719,7 +6935,8 @@ class App:
                         context, canon_blocked, evaluated=canon_evaluated)
                     return
                 reply = "".join(parts)
-                if not reply.strip():
+                sampled = bool(reply.strip())
+                if not sampled:
                     reply = STREAM_ERROR_REPLY
                     partial = False
                 elif not stream_finished and stream_error is None:
@@ -6738,6 +6955,7 @@ class App:
                         canon_raise=False,
                         partial=partial,
                         used=used,
+                        sample=sampled and not leaked,
                     )
                     payload["memories_used"] = [
                         memory.to_dict() for memory in used
@@ -6753,6 +6971,17 @@ class App:
                         ]
                     else:
                         payload["memory_written"] = []
+                    if payload.get("world_spoiler"):
+                        # The finalisation scan reads the whole candidate reply,
+                        # but the client only ever saw the emitted prefix. Never
+                        # repeat the blocked tail (a hidden fact) in the terminal
+                        # payload; a hit the scanner did not stop is omitted
+                        # outright because the emitted text already carried it.
+                        payload["reply"] = (
+                            "".join(emitted) if spoiler_stream_blocked else ""
+                        )
+                    elif payload.get("canon_violations"):
+                        payload["reply"] = "".join(emitted)
                     payload.update(
                         self._attribution(
                             payload["reply"],
@@ -6935,6 +7164,8 @@ class App:
         used: Sequence[Any],
         *,
         partial: bool = False,
+        canon_raise: bool = True,
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
@@ -6945,7 +7176,9 @@ class App:
             engine=engine,
             extraction=extraction,
             partial=partial,
+            canon_raise=canon_raise,
             used=used,
+            sample=sample,
         )
         payload.update(
             self._attribution(
@@ -7219,10 +7452,12 @@ class App:
                         close()
 
         raw = "".join(parts)
-        partial = bool(raw.strip())
-        if not raw.strip():
+        sampled = bool(raw.strip())
+        partial = sampled
+        if not sampled:
             raw = STREAM_ERROR_REPLY
-        if self._canary_in_reply(context, raw, "reply"):
+        leaked = self._canary_in_reply(context, raw, "reply")
+        if leaked:
             raw = CANARY_FALLBACK_REPLY
 
         if aborted:
@@ -7239,6 +7474,8 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
+                    sample=sampled and not leaked,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7256,6 +7493,8 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
+                    sample=sampled and not leaked,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -7311,6 +7550,36 @@ class App:
                 extra={"violations": hard, "rules_hash": rules.rules_hash},
             )
 
+        # The compat route buffers the whole reply before the first frame, so
+        # the world guard can run before any delta is written. A blocked reply
+        # is refused here; the decision is recorded once, by the pre-check.
+        spoiler_hits = self._world_spoiler_hits(
+            character_id=context["character"]["id"],
+            conversation_id=conversation_id,
+            turn=turn,
+            reply=delivered,
+            surface="reply",
+            record=False,
+        )
+        if spoiler_hits and self.world_spoiler_guard == "block":
+            self._world_spoiler_hits(
+                character_id=context["character"]["id"],
+                conversation_id=conversation_id,
+                turn=turn,
+                reply=delivered,
+                surface="reply",
+            )
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(
+                ApiError(
+                    422,
+                    "world_spoiler",
+                    "reply states a world fact this character may not know",
+                    extra={"violations": spoiler_hits},
+                )
+            )
+
         deltas = openai_compat.delta_parts(delivered)
         state: Dict[str, Any] = {"attempted": False, "result": None}
 
@@ -7318,7 +7587,14 @@ class App:
             if not state["attempted"]:
                 state["attempted"] = True
                 state["result"] = self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context,
+                    raw,
+                    turn,
+                    engine,
+                    extraction,
+                    candidates,
+                    used,
+                    sample=sampled and not leaked,
                 )
             return state["result"]
 
@@ -7417,6 +7693,9 @@ class App:
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
         relationship = self.repo.decayed_relationship(
             character["id"], conversation["user_id"], self.now()
         )
@@ -7520,6 +7799,20 @@ class App:
                     canary=spec.canary,
                 )
                 delivered, screen_verdict = self._screen_reply(reply)
+                spoiler_hits = self._world_spoiler_hits(
+                    character_id=character["id"],
+                    conversation_id=conversation_id,
+                    turn=turn,
+                    reply=delivered,
+                    surface="regenerate",
+                )
+                if spoiler_hits and self.world_spoiler_guard == "block":
+                    raise ApiError(
+                        422,
+                        "world_spoiler",
+                        "reply states a world fact this character may not know",
+                        extra={"violations": spoiler_hits},
+                    )
                 canon_violations: List[Dict[str, Any]] = []
                 if screen_verdict["action"] == "allow":
                     canon_violations = self._enforce_canon(
@@ -7562,6 +7855,21 @@ class App:
                     "message.regenerated",
                     {"turn": turn},
                     session_id=conversation_id,
+                )
+                leaked = bool(
+                    spec.canary and scan_output(delivered, [spec.canary])
+                )
+                sample = (
+                    bool(delivered)
+                    and delivered == reply
+                    and screen_verdict["action"] == "allow"
+                    and not fallback
+                    and not leaked
+                )
+                self._record_persona_drift(
+                    {"character": character, "conversation": conversation},
+                    delivered,
+                    sample=sample,
                 )
                 self._save_turn_record(
                     conversation_id=conversation_id,

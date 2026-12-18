@@ -911,6 +911,7 @@ before parsing JSON.
 | `message.assistant` | An assistant message was generated. |
 | `message.regenerated` | An assistant message was regenerated. |
 | `message.user` | A user message was accepted. |
+| `persona.drift` | A character's reply style crossed the drift alarm threshold. |
 | `replay.committed` | An operator committed a stored-turn replay. |
 | `residency.rejected` | An explicit cross-region write was refused. |
 | `security.critical` | A security invariant, such as canary secrecy, was violated. |
