@@ -1104,6 +1104,7 @@ def _crisis(args: argparse.Namespace) -> int:
 
 def _crypto_rekey(args: argparse.Namespace) -> int:
     from .config import Config
+    from .crypto import CryptoError, tenant_name
     from .factory import build_raw_repository, build_repository
     from .rekey import rekey
 
@@ -1115,9 +1116,26 @@ def _crypto_rekey(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    raw = build_raw_repository(config)
-    sealed = build_repository(config)
+    if args.batch <= 0:
+        print("error: --batch must be positive", file=sys.stderr)
+        return 2
     try:
+        tenant_name(args.tenant)
+    except CryptoError as error:
+        print("error: %s" % error, file=sys.stderr)
+        return 2
+
+    raw = sealed = None
+    try:
+        # Build both seams before re-sealing: a dev cipher or a missing key
+        # directory must fail cleanly here, and the raw handle opened first
+        # has to be closed on that error path too.
+        try:
+            raw = build_raw_repository(config)
+            sealed = build_repository(config)
+        except CryptoError as error:
+            print("error: %s" % error, file=sys.stderr)
+            return 2
         report = rekey(
             raw,
             sealed,
@@ -1126,8 +1144,10 @@ def _crypto_rekey(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
         )
     finally:
-        sealed.close()
-        raw.close()
+        if sealed is not None:
+            sealed.close()
+        if raw is not None:
+            raw.close()
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
     elif report["dry_run"]:

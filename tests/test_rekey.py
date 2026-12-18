@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -481,6 +482,71 @@ class RekeyTests(unittest.TestCase):
             self.assertIn("rotated acme to key kid-4", err.getvalue())
             self.assertIn("lares crypto rekey --tenant acme", err.getvalue())
             self.assertEqual(Keyring(keys).load("acme").key_id, "kid-4")
+
+    def test_the_rekey_cli_refuses_bad_arguments_and_closes_the_raw_handle(self):
+        from lares import factory
+        from lares.cli import main
+
+        directory = tempfile.mkdtemp(prefix="lares-rekey-cli-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        keys = os.path.join(directory, "keys")
+        os.makedirs(keys, mode=0o700)
+        path = os.path.join(directory, "cli.db")
+        env = {
+            "LARES_DATABASE_URL": "sqlite:///" + path,
+            "LARES_AT_REST": "seal",
+            "LARES_CIPHER": "aead",
+            "LARES_KEY_DIR": keys,
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            for batch in ("0", "-1"):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(
+                        main(
+                            [
+                                "crypto", "rekey", "--tenant", "acme",
+                                "--batch", batch,
+                            ]
+                        ),
+                        2,
+                    )
+                self.assertIn("--batch must be positive", err.getvalue())
+
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(
+                    main(["crypto", "rekey", "--tenant", "../bad"]), 2
+                )
+            self.assertIn("tenant id must be", err.getvalue())
+
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                main(["crypto", "rekey"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--tenant", err.getvalue())
+
+            original = factory.build_raw_repository
+            opened = []
+
+            def capture(config, **kwargs):
+                repository = original(config, **kwargs)
+                opened.append(repository)
+                return repository
+
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"LARES_CIPHER": "dev"}, clear=False
+            ), mock.patch(
+                "lares.factory.build_raw_repository", side_effect=capture
+            ), redirect_stderr(err):
+                self.assertEqual(
+                    main(["crypto", "rekey", "--tenant", "acme"]), 2
+                )
+            self.assertIn("LARES_INSECURE_KEYS", err.getvalue())
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened[0]._connection.execute("SELECT 1")
 
     def test_an_erased_conversation_is_not_resurrected(self):
         self.seed()
