@@ -1671,7 +1671,12 @@ class LaresServer(ThreadingHTTPServer):
             if hasattr(repository, "append_stream_frame")
             else None
         )
-        self.stream_replay = StreamReplay(store=shared)
+        self.stream_replay = StreamReplay(
+            max_frames=self.config.stream_replay_max_frames,
+            max_turns=self.config.stream_replay_max_turns,
+            ttl=self.config.stream_replay_ttl,
+            store=shared,
+        )
         # #545: erasing a subject removes the conversations their turns belong
         # to, so the window subscribes to that event. The seam sits on the
         # ``App`` side (``conversation_erase_hooks``) because ``service`` must

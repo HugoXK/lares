@@ -544,6 +544,15 @@ record.
   instead of failing a live stream. `lares_stream_resumes_total` and
   `lares_stream_gaps_total` count both outcomes; erase drops the shared rows.
 
+- **SSE replay bounds are configurable (#858, #9)**:
+  `LARES_STREAM_REPLAY_TTL` (default `300` seconds),
+  `LARES_STREAM_REPLAY_MAX_FRAMES` (default `1024`), and
+  `LARES_STREAM_REPLAY_MAX_TURNS` (default `64`) replace the hard-coded local
+  window and shared `stream_frames` retention. The TTL and per-turn frame cap
+  apply to both copies, the turn cap bounds the local live window, and a zero,
+  negative, non-numeric or non-finite value fails config loading with the
+  variable named instead of silently reverting to the default.
+
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
   `<tenant>.key.shredding`, appends `tenant.key_shredded` with the tenant id and
