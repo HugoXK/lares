@@ -163,6 +163,54 @@ class _FaultyConnection:
         return getattr(self._real, name)
 
 
+class _PausingCursor:
+    """Cursor proxy that pauses before one exact statement."""
+
+    def __init__(self, real, target, entered, release):
+        self._real = real
+        self._target = target
+        self._entered = entered
+        self._release = release
+
+    def execute(self, sql, *args, **kwargs):
+        if isinstance(sql, str) and sql == self._target:
+            self._entered.set()
+            if not self._release.wait(10):
+                raise RuntimeError("paused statement was never released")
+        return self._real.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self._real.close()
+        return False
+
+
+class _PausingConnection:
+    """Connection proxy handing out pausing cursors while keeping transactions."""
+
+    def __init__(self, real, target, entered, release):
+        self._real = real
+        self._target = target
+        self._entered = entered
+        self._release = release
+
+    def cursor(self, *args, **kwargs):
+        return _PausingCursor(
+            self._real.cursor(*args, **kwargs),
+            self._target,
+            self._entered,
+            self._release,
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
 @unittest.skipUnless(
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
@@ -398,6 +446,14 @@ class PostgresRepositoryTests(
         pool.recycle(lambda: self.faulty_connection(make(), fail_on))
         return lambda: pool.recycle(make)
 
+    def install_pausing_connection(self, repo, target, entered, release):
+        pool = repo._connections
+        make = pool._connect
+        pool.recycle(
+            lambda: _PausingConnection(make(), target, entered, release)
+        )
+        return lambda: pool.recycle(make)
+
     def count_rows(self, table):
         row = self.repo._fetchone(f"SELECT COUNT(*) AS n FROM {table}")
         return int((row or {})["n"])
@@ -478,6 +534,92 @@ class PostgresRepositoryTests(
                 for event in self.repo.list_events(limit=10)
             )
         )
+
+    def test_trace_committed_inside_erase_window_leaves_no_orphan(self):
+        from lares.postgres import PostgresRepository
+
+        conversation_id = "conv_603_race"
+        self.repo.save_conversation(
+            {
+                "id": conversation_id,
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "default",
+            }
+        )
+        # Build the writer before the erase pauses: a constructor runs
+        # migration DDL that would queue behind the paused transaction.
+        writer = PostgresRepository(DSN)
+        self.addCleanup(writer.close)
+        entered, release = threading.Event(), threading.Event()
+        restore = self.install_pausing_connection(
+            self.repo,
+            "DELETE FROM conversations WHERE user_id = %s",
+            entered,
+            release,
+        )
+        errors = []
+
+        def run_erase():
+            try:
+                self.repo.hard_delete_user_data("u1")
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append(error)
+
+        eraser = threading.Thread(target=run_erase)
+        eraser.start()
+        self.assertTrue(entered.wait(10), "erase never reached conversation delete")
+        trace = {
+            "turn_id": conversation_id + ":1",
+            "tenant_id": "default",
+            "user_id": "u1",
+            "conversation_id": conversation_id,
+            "turn": 1,
+            "trace_id": "e" * 32,
+            "spans": [
+                {
+                    "name": "chat.turn",
+                    "span_id": "f" * 16,
+                    "attributes": {"tool.argument_preview": "inside erase window"},
+                }
+            ],
+            "prompt_hash": "hash",
+            "prompt_preview": "inside erase window",
+            "status": "ok",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+        committed = None
+        visible_during_window = None
+        try:
+            committed = writer.merge_turn_trace_if_conversation_exists(trace)
+            visible_during_window = [
+                row["turn_id"] for row in writer.list_turn_traces(user_id="u1")
+            ]
+        finally:
+            release.set()
+            eraser.join(10)
+            restore()
+
+        self.assertFalse(eraser.is_alive(), "erase did not finish after release")
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(committed)
+        self.assertEqual(visible_during_window, [conversation_id + ":1"])
+        self.assertEqual(writer.list_turn_traces(user_id="u1"), [])
+        row = writer._fetchone(
+            "SELECT COUNT(*) AS n FROM turn_traces WHERE conversation_id = %s",
+            (conversation_id,),
+        )
+        self.assertEqual(int(row["n"]), 0)
+        app = App(repository=writer)
+        status, export = app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn("inside erase window", json.dumps(export))
 
     @staticmethod
     def _decoded(payload):
@@ -1248,6 +1390,62 @@ class PostgresEraseWindowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(export["traces"], [])
         self.assertNotIn(self.TEXT, json.dumps(export))
+
+    def test_v41_removes_orphan_traces_and_adds_the_cascade_foreign_key(self):
+        from lares.postgres import PostgresRepository
+
+        repository = self.repository
+        repository.save_conversation(
+            {
+                "id": "conv_v41_live",
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "default",
+            }
+        )
+        repository._execute(
+            "ALTER TABLE turn_traces "
+            "DROP CONSTRAINT IF EXISTS turn_traces_conversation_fk"
+        )
+        repository._execute("DELETE FROM schema_migrations WHERE version = 41")
+        columns = (
+            "turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+            "spans_json, prompt_hash, prompt_preview, status, created_at, "
+            "updated_at"
+        )
+        for turn_id, conversation_id, trace_id in (
+            ("live:1", "conv_v41_live", "a" * 32),
+            ("orphan:1", "conv_v41_missing", "b" * 32),
+        ):
+            repository._execute(
+                "INSERT INTO turn_traces (" + columns + ") "
+                "VALUES (?, 'default', 'u1', ?, 1, ?, '[]', 'hash', "
+                "'user: hi', 'ok', 1.0, 1.0)",
+                (turn_id, conversation_id, trace_id),
+            )
+
+        upgraded = PostgresRepository(DSN)
+        self.addCleanup(upgraded.close)
+        rows = upgraded._fetchall(
+            "SELECT turn_id FROM turn_traces ORDER BY turn_id"
+        )
+        self.assertEqual([row["turn_id"] for row in rows], ["live:1"])
+        constraint = upgraded._fetchone(
+            "SELECT c.confdeltype FROM pg_constraint c "
+            "JOIN pg_class t ON t.oid = c.conrelid "
+            "WHERE c.conname = 'turn_traces_conversation_fk' "
+            "AND t.relname = 'turn_traces'"
+        )
+        self.assertIsNotNone(constraint)
+        self.assertEqual(constraint["confdeltype"], "c")
+        recorded = upgraded._fetchone(
+            "SELECT version FROM schema_migrations WHERE version = 41"
+        )
+        self.assertEqual(int(recorded["version"]), 41)
 
 
 @unittest.skipUnless(

@@ -2584,10 +2584,14 @@ class PostgresRepository(SqliteRepository):
         conversation was already gone when the statement ran, which is what
         keeps ``prompt_preview`` out of the subject's export after an erase.
 
-        The residual this does not cover is ordering with an erase that has
-        already swept ``turn_traces`` inside its own transaction and commits
-        after this statement; closing that needs a foreign key with
-        ``ON DELETE CASCADE``, which is the schema change filed separately.
+        The residual ordering -- a trace committed after an erase has swept
+        ``turn_traces`` but before it deletes the conversation -- is closed by
+        the cascading foreign key from migration v41 (ADR 0017): the insert
+        takes a key-share lock on the conversation row, the erase's delete
+        waits for it, and the cascade removes the trace. If the delete wins the
+        lock instead, the insert raises a foreign-key violation (``23503``)
+        after the delete commits; this returns ``None`` for that race so the
+        caller drops the trace exactly as for an already-missing conversation.
         """
 
         value = _normalize_turn_trace(trace)
@@ -2603,51 +2607,56 @@ class PostgresRepository(SqliteRepository):
             ):
                 return None
             return self._merge_turn_trace_without_conversation(value)
-        with self._lock:
-            with self._transaction_scope():
-                row = self._fetchone(
-                    "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
-                    (value["turn_id"],),
-                )
-                if row is not None:
-                    value = _normalize_turn_trace(
-                        merge_trace_records(self._turn_trace_row(row), value)
+        try:
+            with self._lock:
+                with self._transaction_scope():
+                    row = self._fetchone(
+                        "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
+                        (value["turn_id"],),
                     )
-                written = self._execute_count(
-                    "INSERT INTO turn_traces "
-                    "(turn_id, tenant_id, user_id, conversation_id, turn, "
-                    "trace_id, spans_json, prompt_hash, prompt_preview, status, "
-                    "created_at, updated_at) "
-                    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
-                    "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
-                    "ON CONFLICT (turn_id) DO UPDATE SET "
-                    "tenant_id = EXCLUDED.tenant_id, "
-                    "user_id = EXCLUDED.user_id, "
-                    "conversation_id = EXCLUDED.conversation_id, "
-                    "turn = EXCLUDED.turn, "
-                    "trace_id = EXCLUDED.trace_id, "
-                    "spans_json = EXCLUDED.spans_json, "
-                    "prompt_hash = EXCLUDED.prompt_hash, "
-                    "prompt_preview = EXCLUDED.prompt_preview, "
-                    "status = EXCLUDED.status, "
-                    "created_at = EXCLUDED.created_at, "
-                    "updated_at = EXCLUDED.updated_at",
-                    (
-                        value["turn_id"],
-                        value["tenant_id"],
-                        value["user_id"],
-                        value["conversation_id"],
-                        value["turn"],
-                        value["trace_id"],
-                        self._trace_spans_json(value),
-                        value["prompt_hash"],
-                        value["prompt_preview"],
-                        value["status"],
-                        value["created_at"],
-                        value["updated_at"],
-                        conversation_id,
-                    ),
-                )
+                    if row is not None:
+                        value = _normalize_turn_trace(
+                            merge_trace_records(self._turn_trace_row(row), value)
+                        )
+                    written = self._execute_count(
+                        "INSERT INTO turn_traces "
+                        "(turn_id, tenant_id, user_id, conversation_id, turn, "
+                        "trace_id, spans_json, prompt_hash, prompt_preview, status, "
+                        "created_at, updated_at) "
+                        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                        "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
+                        "ON CONFLICT (turn_id) DO UPDATE SET "
+                        "tenant_id = EXCLUDED.tenant_id, "
+                        "user_id = EXCLUDED.user_id, "
+                        "conversation_id = EXCLUDED.conversation_id, "
+                        "turn = EXCLUDED.turn, "
+                        "trace_id = EXCLUDED.trace_id, "
+                        "spans_json = EXCLUDED.spans_json, "
+                        "prompt_hash = EXCLUDED.prompt_hash, "
+                        "prompt_preview = EXCLUDED.prompt_preview, "
+                        "status = EXCLUDED.status, "
+                        "created_at = EXCLUDED.created_at, "
+                        "updated_at = EXCLUDED.updated_at",
+                        (
+                            value["turn_id"],
+                            value["tenant_id"],
+                            value["user_id"],
+                            value["conversation_id"],
+                            value["turn"],
+                            value["trace_id"],
+                            self._trace_spans_json(value),
+                            value["prompt_hash"],
+                            value["prompt_preview"],
+                            value["status"],
+                            value["created_at"],
+                            value["updated_at"],
+                            conversation_id,
+                        ),
+                    )
+        except Exception as error:
+            if getattr(error, "sqlstate", None) == "23503":
+                return None
+            raise
         if written <= 0:
             return None
         return value

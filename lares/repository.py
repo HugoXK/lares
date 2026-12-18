@@ -63,6 +63,8 @@ from .migrations import (
     MIGRATION_STEPS,
     OUTBOX_SCHEMA,
     SCHEMA_VERSION,
+    TURN_TRACES_INDEX_SQL,
+    TURN_TRACES_TABLE_SQL,
     SqliteMigrationConnection,
     canonical_spec_hash,
     canonical_spec_json,
@@ -405,30 +407,9 @@ def pending_migration_steps(
 # the checksummed migration engine is #8. A turn row is bounded by the
 # collector before it reaches this port; the adapter still validates the shape
 # so a caller cannot store an unbounded blob.
-TRACE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS turn_traces (
-    turn_id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL DEFAULT 'default',
-    user_id TEXT,
-    conversation_id TEXT,
-    turn INTEGER NOT NULL DEFAULT 0,
-    trace_id TEXT NOT NULL,
-    spans_json TEXT NOT NULL,
-    prompt_hash TEXT,
-    prompt_preview TEXT,
-    status TEXT NOT NULL DEFAULT 'ok',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_turn_traces_tenant_created
-    ON turn_traces(tenant_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_turn_traces_user_created
-    ON turn_traces(user_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_turn_traces_conversation
-    ON turn_traces(conversation_id, turn);
-CREATE INDEX IF NOT EXISTS idx_turn_traces_trace
-    ON turn_traces(trace_id);
-"""
+TRACE_SCHEMA = (
+    ";\n".join((TURN_TRACES_TABLE_SQL,) + TURN_TRACES_INDEX_SQL) + ";"
+)
 
 # P16 retrieval inspection. The service writes one immutable snapshot per chat
 # turn; it is the evidence behind citations, not the retrieval corpus. Bounded
