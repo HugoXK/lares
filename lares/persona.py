@@ -677,11 +677,16 @@ class PersonaSpec:
     relationship_state: str = ""
 
     @classmethod
-    def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
+    def from_card(
+        cls, card: Dict[str, Any], *, flatten_book: bool = True
+    ) -> "PersonaSpec":
         """Compile a native card or a SillyTavern V2/V3 card.
 
         SillyTavern cards wrap character data in ``spec.data`` (V2) or
-        ``data`` (V1). Native cards use the top-level fields directly.
+        ``data`` (V1). Native cards use the top-level fields directly. With
+        ``flatten_book=False`` the ``character_book`` is left out of ``canon``:
+        the service uses that once the book has lore rows, so selection, not
+        canon, decides which entries reach the prompt.
         """
 
         if not isinstance(card, dict):
@@ -721,7 +726,7 @@ class PersonaSpec:
         if isinstance(data.get("canon_rules"), Mapping):
             canon_rules = _merge_rules(canon_rules, data["canon_rules"])
         book = data.get("character_book")
-        if isinstance(book, dict):
+        if flatten_book and isinstance(book, dict):
             entries = book.get("entries", [])
             for entry in entries:
                 if not isinstance(entry, dict):

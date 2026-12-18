@@ -20,6 +20,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Sequence
 
 from .config import Config
@@ -50,6 +51,61 @@ VOICE_EXEMPLAR_K = 3
 VOICE_EXEMPLAR_UTILITY = 0.01
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
 LOGGER = logging.getLogger("lares.llm")
+
+#: The lore rows selected for the turn being assembled (#31). The service
+#: publishes them around the gateway call, exactly as ``tracing`` publishes its
+#: collector, so no gateway signature changes. Empty by default.
+_LORE_ENTRIES: ContextVar[tuple] = ContextVar("lares_lore_entries", default=())
+
+
+@contextlib.contextmanager
+def capture_lore(entries: Sequence[Mapping[str, Any]]) -> Iterator[None]:
+    """Publish the selected lore to prompt assembly for one turn."""
+
+    token = _LORE_ENTRIES.set(tuple(entries or ()))
+    try:
+        yield
+    finally:
+        _LORE_ENTRIES.reset(token)
+
+
+def current_lore() -> List[Mapping[str, Any]]:
+    """The lore rows selected for the turn being assembled, if any."""
+
+    return list(_LORE_ENTRIES.get())
+
+
+def _lore_text(position: str) -> str:
+    """One lore section, or ``""`` when no selected entry has that position."""
+
+    blocks = [
+        str(entry.get("content") or "").strip()
+        for entry in _LORE_ENTRIES.get()
+        if str(entry.get("position") or "after") == position
+    ]
+    blocks = [block for block in blocks if block]
+    if not blocks:
+        return ""
+    return "## Lore\n" + "\n\n".join(blocks)
+
+
+def _system_prompt(spec: PersonaSpec) -> str:
+    """The pinned system text: before-lore, persona, after-lore.
+
+    The persona block stays in the middle so ``position="after"`` reads as
+    below it, and empty lore sections leave the prompt byte for byte unchanged.
+    """
+
+    parts = [
+        part
+        for part in (
+            _lore_text("before"),
+            spec.render_system_prompt(),
+            _lore_text("after"),
+        )
+        if part
+    ]
+    return "\n\n".join(parts)
 
 
 def provider_hint(status: Optional[int]) -> Optional[str]:
@@ -197,7 +253,7 @@ def _legacy_messages(
 ) -> List[Dict[str, str]]:
     """The pre-P20a assembly: one character cap on history and nothing else."""
 
-    system = spec.render_system_prompt()
+    system = _system_prompt(spec)
     if memories:
         system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
     facts = world_fact_snapshot(spec)
@@ -237,7 +293,7 @@ def _budgeted_messages(
     turns = _history_turns(history)
     relics = list(memories or ())
     exemplars = voice_exemplar_snapshot(spec)
-    system_prompt = spec.render_system_prompt()
+    system_prompt = _system_prompt(spec)
     facts = world_fact_snapshot(spec)
     if facts:
         # #30 P27b: already capped at its own token budget by the service, so it

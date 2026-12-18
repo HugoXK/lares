@@ -148,6 +148,7 @@ from .llm import (
     VOICE_EXEMPLAR_K,
     DeterministicGateway,
     ModelGateway,
+    capture_lore,
     voice_exemplar_cost,
     world_fact_cost,
     world_fact_header_cost,
@@ -3820,6 +3821,10 @@ class App:
 
     # -------------------------------------------------------------- characters
     def create_character(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        # ``lore`` imports ``multilingual``, which imports the demo card, which
+        # imports this module: the mapping is loaded here, at call time.
+        from .lore import entries_from_card
+
         payload = payload or {}
         card = payload.get("card")
         if card is not None:
@@ -3855,6 +3860,11 @@ class App:
             "tenant_id": current_tenant(),
         }
         self.repo.save_character(character)
+        # The card's character_book is stored alongside the character so the
+        # turn path can select per user text (#31). Once these rows exist the
+        # turn path stops flattening the same book into canon, so selection
+        # owns visibility. A card without a book writes nothing.
+        self.repo.save_lore_entries(character["id"], entries_from_card(card))
         self.repo.save_state(LarState(lar_id=character["id"]))
         return self._character_summary(character)
 
@@ -4304,7 +4314,15 @@ class App:
                     409, "persona_version_mismatch",
                     "persona version belongs to another character",
                 )
-        spec = PersonaSpec.from_card(version["spec"] if version else character["card"])
+        card = version["spec"] if version else character["card"]
+        spec = PersonaSpec.from_card(card)
+        # #31 slice 3: once the book lives in lore rows, selection owns what
+        # reaches the prompt. Flattening it into canon as well would render
+        # every entry on every turn and duplicate the matched ones.
+        from .lore import entries_from_card
+
+        if entries_from_card(card) and self.repo.list_lore_entries(character["id"]):
+            spec = PersonaSpec.from_card(card, flatten_book=False)
         return character, spec, version
 
     def _attach_world_facts(
@@ -6074,6 +6092,29 @@ class App:
             conversation_id=conversation_id,
             user_id=context["user_id"],
         )
+        lore_entries = self.repo.list_lore_entries(context["character"]["id"])
+        selected_lore: List[Dict[str, Any]] = []
+        lore_trace = None
+        if lore_entries:
+            # Lazy, like ``create_character``: the module cycle is real.
+            from .lore import select
+
+            selected_lore, lore_trace = select(lore_entries, context["text"])
+        span = contextlib.nullcontext()
+        collector = current_collector()
+        if lore_trace is not None and collector is not None:
+            span = collector.span(
+                "lore.activate",
+                {
+                    "text_hash": lore_trace.text_hash,
+                    "selected_ids": [
+                        row.get("id") or row.get("entry_id") for row in selected_lore
+                    ],
+                    "dropped": len(lore_trace) - len(selected_lore),
+                    "trace": list(lore_trace),
+                },
+            )
+
         def generate(target: PersonaSpec) -> str:
             with usage_context(
                 tenant_id=current_tenant(),
@@ -6090,12 +6131,13 @@ class App:
                     history=context["history"],
                 )
 
-        reply, _repairs, fallback = self._repair_canon(
-            context["spec"],
-            generate(context["spec"]),
-            generate,
-            canary=str(context.get("canary") or ""),
-        )
+        with capture_lore(selected_lore), span:
+            reply, _repairs, fallback = self._repair_canon(
+                context["spec"],
+                generate(context["spec"]),
+                generate,
+                canary=str(context.get("canary") or ""),
+            )
         if fallback:
             context["canon_fallback"] = True
         result = self._finalize_reply(
@@ -6582,6 +6624,7 @@ class App:
             self._finish_trace(trace)
             raise
 
+        lore_span = contextlib.nullcontext()
         with capture_trace(trace):
             self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, context["turn"], now)
@@ -6595,6 +6638,31 @@ class App:
                 conversation_id=conversation_id,
                 user_id=context["user_id"],
             )
+            # The selection and its span are made here, but the activation is
+            # consumed later: the generator below is lazy, so capture_lore
+            # must wrap its body, not this function.
+            lore_entries = self.repo.list_lore_entries(context["character"]["id"])
+            selected_lore: List[Dict[str, Any]] = []
+            lore_trace = None
+            if lore_entries:
+                # Lazy, like ``create_character``: the module cycle is real.
+                from .lore import select
+
+                selected_lore, lore_trace = select(lore_entries, context["text"])
+            collector = current_collector()
+            if lore_trace is not None and collector is not None:
+                lore_span = collector.span(
+                    "lore.activate",
+                    {
+                        "text_hash": lore_trace.text_hash,
+                        "selected_ids": [
+                            row.get("id") or row.get("entry_id")
+                            for row in selected_lore
+                        ],
+                        "dropped": len(lore_trace) - len(selected_lore),
+                        "trace": list(lore_trace),
+                    },
+                )
 
         streamer = getattr(self.gateway, "stream_reply", None)
         if streamer is None:
@@ -6633,6 +6701,8 @@ class App:
                     extraction=extraction,
                     trace=trace,
                     candidates=candidates,
+                    selected_lore=selected_lore,
+                    lore_span=lore_span,
                 )
             ),
         )
@@ -6723,20 +6793,12 @@ class App:
         extraction: Optional[Dict[str, Any]] = None,
         trace: Optional[Any] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
+        selected_lore: Sequence[Dict[str, Any]] = (),
+        lore_span: Optional[Any] = None,
     ) -> Iterator[Dict[str, Any]]:
+        span = lore_span if lore_span is not None else contextlib.nullcontext()
         if trace is None:
-            yield from self._stream_events_inner(
-                context,
-                used,
-                streamer,
-                engine,
-                rules=rules,
-                extraction=extraction,
-                candidates=candidates,
-            )
-            return
-        with capture_trace(trace):
-            try:
+            with capture_lore(selected_lore), span:
                 yield from self._stream_events_inner(
                     context,
                     used,
@@ -6746,6 +6808,22 @@ class App:
                     extraction=extraction,
                     candidates=candidates,
                 )
+            return
+        with capture_trace(trace):
+            try:
+                # The span is scoped to the generation and exits before the
+                # trace is finished, because finishing a trace pops its span
+                # stack.
+                with capture_lore(selected_lore), span:
+                    yield from self._stream_events_inner(
+                        context,
+                        used,
+                        streamer,
+                        engine,
+                        rules=rules,
+                        extraction=extraction,
+                        candidates=candidates,
+                    )
             except BaseException:
                 trace.status = "error"
                 raise
