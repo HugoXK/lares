@@ -2942,6 +2942,22 @@ class PostgresRepository(SqliteRepository):
             (tenant_id or "default", user_id, target_id, time.time()),
         )
 
+    def list_blocks(
+        self, user_id: str, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
+        sql = (
+            "SELECT tenant_id, user_id, target_id, created_at FROM blocks "
+            "WHERE user_id = ? "
+            "ORDER BY created_at DESC, tenant_id ASC, target_id ASC"
+        )
+        params: List[Any] = [user_id]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return self._fetchall(sql, params)
+
     # -------------------------------------------------------------- embeddings
     def _probe_embedding_index_mode(self) -> str:
         """``pgvector`` when the ``vector`` extension is installed, else ``json``.

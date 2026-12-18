@@ -680,6 +680,11 @@ class InventoryGuardTests(unittest.TestCase):
     def test_export_inventory_covers_every_table(self):
         self.assertEqual(dsar.missing_export(_sqlite_tables()), [])
 
+    def test_blocks_is_exported_and_not_exempt(self):
+        self.assertEqual(dsar.EXPORT_SECTIONS.get("blocks"), "blocks")
+        self.assertNotIn("blocks", dsar.EXPORT_EXEMPTIONS)
+        self.assertNotIn("blocks", dsar.ERASE_WITHOUT_EXPORT)
+
     def test_new_table_without_export_entry_turns_the_guard_red(self):
         missing = dsar.missing_export(_sqlite_tables() + ["dsar_probe"])
         self.assertEqual(missing, ["dsar_probe"])
@@ -1201,6 +1206,7 @@ CAP = 1000  # mirrors the export cap in ``App.dsar_export`` (#149)
 TRUNCATED_SECTIONS = {
     "transactions": False,
     "moderation": False,
+    "blocks": False,
     "events": False,
     "outbox": False,
     "proactive": False,
@@ -1351,6 +1357,19 @@ class ExportTruncationTests(unittest.TestCase):
             payload["truncated"], {**TRUNCATED_SECTIONS, "transactions": True}
         )
         self.assertEqual(len(payload["transactions"]), CAP)
+
+    def test_blocks_at_the_cap_are_reported(self):
+        for index in range(CAP):
+            self.repo.add_block(
+                "u-1", f"target-cap-{index}", tenant_id="default"
+            )
+
+        payload = self._payload()
+
+        self.assertEqual(
+            payload["truncated"], {**TRUNCATED_SECTIONS, "blocks": True}
+        )
+        self.assertEqual(len(payload["blocks"]), CAP)
 
     def test_moderation_is_measured_before_the_reporter_filter(self):
         # The subject's row is oldest; CAP rows from other reporters fill the

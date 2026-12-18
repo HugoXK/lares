@@ -3772,6 +3772,9 @@ class Repository(Protocol):
     def is_blocked(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> bool: ...
+    def list_blocks(
+        self, user_id: str, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]: ...
     def save_media_asset(self, asset: Dict[str, Any]) -> None: ...
     def get_media_asset(
         self, asset_id: str, tenant_id: Optional[str] = None
@@ -4081,7 +4084,7 @@ class InMemoryRepository(
         self.feature_flags: Dict[str, Dict[str, Any]] = {}
         self.media_assets: Dict[str, Dict[str, Any]] = {}
         self.media_reviews: Dict[str, Dict[str, Any]] = {}
-        self.blocks: set = set()
+        self.blocks: Dict[Tuple[str, str, str], float] = {}
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
         # name -> {"name", "owner", "expires_at"}; the named single-writer
@@ -6228,19 +6231,43 @@ class InMemoryRepository(
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> None:
-        self.blocks.add((tenant_id or "default", user_id, target_id))
+        self.blocks[(tenant_id or "default", user_id, target_id)] = time.time()
 
     def is_blocked(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> bool:
         if tenant_id is None:
             # Snapshot before iterating: ``add_block`` is unlocked, and a writer
-            # growing the set mid-loop raises "Set changed size during iteration".
+            # growing the mapping mid-loop raises "dictionary changed size".
             return any(
                 candidate_user == user_id and candidate_target == target_id
                 for (_, candidate_user, candidate_target) in tuple(self.blocks)
             )
         return (tenant_id, user_id, target_id) in self.blocks
+
+    def list_blocks(
+        self, user_id: str, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
+        rows = [
+            {
+                "tenant_id": tenant_id,
+                "user_id": owner_id,
+                "target_id": target_id,
+                "created_at": created_at,
+            }
+            for (tenant_id, owner_id, target_id), created_at in self.blocks.items()
+            if owner_id == user_id
+        ]
+        rows.sort(
+            key=lambda row: (
+                -row["created_at"],
+                row["tenant_id"],
+                row["target_id"],
+            )
+        )
+        return rows if limit is None else rows[:limit]
 
     def get_idempotency(self, key: str) -> Optional[Dict[str, Any]]:
         with self._list_lock:
@@ -7202,7 +7229,7 @@ class InMemoryRepository(
 
         block_keys = [key for key in list(self.blocks) if key[1] == user_id]
         for key in block_keys:
-            self.blocks.discard(key)
+            self.blocks.pop(key, None)
         erased["blocks"] = len(block_keys)
 
         idempotency_keys = _idempotency_keys_for_user(
@@ -11827,6 +11854,22 @@ class SqliteRepository(
                 (tenant_id, user_id, target_id),
             )
         return row is not None
+
+    def list_blocks(
+        self, user_id: str, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
+        sql = (
+            "SELECT tenant_id, user_id, target_id, created_at FROM blocks "
+            "WHERE user_id = ? "
+            "ORDER BY created_at DESC, tenant_id ASC, target_id ASC"
+        )
+        params: List[Any] = [user_id]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(row) for row in self._fetchall(sql, params)]
 
     # ------------------------------------------------------------- idempotency
     def get_idempotency(self, key: str) -> Optional[Dict[str, Any]]:

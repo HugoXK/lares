@@ -193,6 +193,7 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "relationship_events": "relationships",
     "transactions": "transactions",
     "moderation_logs": "moderation",
+    "blocks": "blocks",
     "events": "events",
     "outbox": "outbox",
     "subscriptions": "subscriptions",
@@ -299,10 +300,6 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "idempotency_keys": (
         "server-side idempotency cache; no repository list API (erase still "
         "clears it)"
-    ),
-    "blocks": (
-        "erase clears blocks but the repository has no list API to enumerate "
-        "them; export omits them until one exists (#120 follow-up)"
     ),
     "schema_migrations": "global migration ledger; holds no subject content",
     "proactive_prefs": (
@@ -436,7 +433,6 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
         "routing, not part of the subject record (#33 P30a)"
     ),
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
-    "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
     "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
     "proactive_prefs": (
         "proactive_prefs: erase clears the per-user controls; no list or export "
