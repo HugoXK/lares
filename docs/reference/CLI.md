@@ -814,6 +814,17 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--dry-run`
 - `--json`
 
+## lares lore
+
+- `-h, --help`: show this help message and exit
+
+## lares lore test
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--text`
+- `--json`
+
 ## lares keys
 
 - `-h, --help`: show this help message and exit
