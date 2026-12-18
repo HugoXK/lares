@@ -252,10 +252,10 @@ a { color: var(--terracotta-deep); }
 .check { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
 .check input { accent-color: var(--terracotta); }
 
-.new-lar form { display: grid; gap: 10px; max-width: 900px; }
+.new-lar form, .edit-lar form { display: grid; gap: 10px; max-width: 900px; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
-.new-lar label { display: flex; flex-direction: column; gap: 4px; font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
-.new-lar input, .new-lar textarea {
+.new-lar label, .edit-lar label { display: flex; flex-direction: column; gap: 4px; font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.new-lar input, .new-lar textarea, .edit-lar input, .edit-lar textarea {
   background: var(--plaster-high);
   border: 1px solid var(--rule-strong);
   padding: 8px 10px;
@@ -267,6 +267,14 @@ a { color: var(--terracotta-deep); }
   resize: vertical;
 }
 .form-foot { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.edit-lar { padding: 0 30px 14px; }
+.edit-lar summary { cursor: pointer; font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.edit-lar form { margin-top: 10px; }
+.conflicts { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--terracotta); background: var(--hearth-glow); }
+.conflicts[hidden] { display: none; }
+.conflicts-title { margin: 0; font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--terracotta-deep); }
+.conflicts-detail { margin: 0; font-size: 12.5px; color: var(--ink-soft); }
+.conflict-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 
 .note { min-height: 16px; margin: 0; font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .note[data-error="true"] { color: var(--terracotta-deep); }

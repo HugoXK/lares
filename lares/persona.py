@@ -69,6 +69,8 @@ CANON_RULE_TYPES = (
     "custom",
 )
 CANON_SEVERITIES = ("hard", "soft")
+CANON_POLICY_MODES = ("enforce", "shadow")
+CANON_POLICY_KEYS = ("mode", "overrides")
 _COMPOUND_FIELDS = {
     "attribute_equals": ("entity", "field", "value"),
     "relationship_allowed": ("a", "b", "type"),
@@ -78,6 +80,10 @@ _COMPOUND_FIELDS = {
 
 class CanonConflict(ValueError):
     """Two rules in one spec can never both be satisfied."""
+
+    def __init__(self, message: str, *, rule_ids: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.rule_ids = tuple(rule_ids)
 
 
 @dataclass(frozen=True)
@@ -214,19 +220,73 @@ def _string_rules(strings: Sequence[Any]) -> List[CanonRule]:
     return rules
 
 
+def _canon_policy(raw: Any) -> Tuple[str, Dict[str, str]]:
+    """Validate the per-character severity policy from a card (#25)."""
+
+    if raw is None:
+        return "enforce", {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("canon_policy must be an object")
+    unknown = sorted(set(raw) - set(CANON_POLICY_KEYS))
+    if unknown:
+        raise ValueError(
+            "unknown canon_policy key(s): " + ", ".join(str(key) for key in unknown)
+        )
+    mode_raw = raw.get("mode", "enforce")
+    if not isinstance(mode_raw, str):
+        raise ValueError("canon_policy.mode must be a string")
+    mode = mode_raw.strip().lower()
+    if mode not in CANON_POLICY_MODES:
+        raise ValueError(
+            "canon_policy.mode must be one of " + ", ".join(CANON_POLICY_MODES)
+        )
+    raw_overrides = raw.get("overrides", {})
+    if raw_overrides is None:
+        raw_overrides = {}
+    if not isinstance(raw_overrides, Mapping):
+        raise ValueError("canon_policy.overrides must be an object")
+    overrides: Dict[str, str] = {}
+    for key, value in raw_overrides.items():
+        name = str(key or "").strip()
+        if not name:
+            raise ValueError("canon_policy.overrides keys must be non-empty")
+        severity = str(value or "").strip().lower()
+        if severity not in CANON_SEVERITIES:
+            raise ValueError(
+                f"canon_policy.overrides[{name!r}] has unknown severity {value!r}"
+            )
+        overrides[name] = severity
+    return mode, overrides
+
+
+def _policy_rule(rule: CanonRule, mode: str, overrides: Mapping[str, str]) -> CanonRule:
+    if mode == "shadow":
+        severity = "soft"
+    else:
+        severity = overrides.get(rule.rule_id, overrides.get(rule.type, rule.severity))
+    if severity == rule.severity:
+        return rule
+    return CanonRule(rule.rule_id, rule.type, severity, rule.term, rule.params)
+
+
 def compile_canon(source: Any) -> CompiledCanon:
     """Compile a spec, card, rules mapping or canon list into typed rules.
 
     The structured canon (``{"canon": {"must_mention": [...]}}``), a plain
     rules mapping, a ``PersonaSpec`` and a legacy string canon are accepted.
-    Unknown types, severities and malformed parameters are rejected here.
+    Unknown types, severities, policy keys and malformed parameters are
+    rejected here. ``canon_policy`` can switch a character to shadow mode or
+    override severities by rule type or exact rule id.
     """
 
     mapping: Dict[str, Any] = {}
     strings: Sequence[Any] = ()
+    policy: Any = None
     if isinstance(source, PersonaSpec):
         mapping, strings = dict(source.canon_rules), source.canon
+        policy = source.canon_policy
     elif isinstance(source, Mapping):
+        policy = source.get("canon_policy")
         if "canon" in source:
             inner = source["canon"]
             if isinstance(inner, Mapping):
@@ -241,6 +301,7 @@ def compile_canon(source: Any) -> CompiledCanon:
     elif isinstance(source, (list, tuple)):
         strings = list(source)
 
+    mode, overrides = _canon_policy(policy)
     unknown = [key for key in mapping if key not in CANON_RULE_TYPES]
     if unknown:
         raise ValueError("unknown canon rule type(s): " + ", ".join(sorted(unknown)))
@@ -250,6 +311,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         for item in mapping.get(rule_type, [])
     ]
     rules.extend(_string_rules(strings))
+    if mode != "enforce" or overrides:
+        rules = [_policy_rule(rule, mode, overrides) for rule in rules]
     mentioned = {
         _phrase(rule.term): rule for rule in rules if rule.type == "must_mention"
     }
@@ -257,7 +320,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         other = mentioned.get(_phrase(rule.term))
         if rule.type == "must_not_contain" and other is not None:
             raise CanonConflict(
-                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold"
+                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold",
+                rule_ids=(other.rule_id, rule.rule_id),
             )
     payload = [{"rule_id": rule.rule_id, "type": rule.type,
                 "severity": rule.severity, "term": rule.term,
@@ -495,6 +559,88 @@ def _as_list(value: Any) -> List[str]:
     return [str(value).strip()]
 
 
+RELATIONSHIP_INSTRUCTIONS: Dict[str, str] = {
+    "new": (
+        "You are still getting to know the keeper. Be courteous, curious, "
+        "and dependable."
+    ),
+    "familiar": (
+        "You feel at ease with the keeper. Be warm and familiar without "
+        "presuming more closeness than you have earned."
+    ),
+    "steady": (
+        "You have built steady trust with the keeper. Be reliable, candid, "
+        "and attentive to what they need."
+    ),
+    "close": (
+        "You and the keeper share deep trust and closeness. Be warm and "
+        "steady, and do not take that bond for granted."
+    ),
+    "guarded": (
+        "The keeper is wary and some tension lingers. Be patient, keep your "
+        "word, and give them room."
+    ),
+    "tense": (
+        "There is unresolved tension between you and the keeper. Acknowledge "
+        "it gently, stay calm, and repair rather than pretending nothing "
+        "happened."
+    ),
+}
+
+
+def _relationship_unit(state: Mapping[str, Any], name: str) -> float:
+    """Read one relationship dimension, clamping legacy or bad input safely."""
+
+    try:
+        value = float((state or {}).get(name) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return min(1.0, max(0.0, value))
+
+
+def relationship_mode(state: Mapping[str, Any]) -> str:
+    """Name the current relationship posture without exposing raw numbers."""
+
+    trust = _relationship_unit(state, "trust")
+    intimacy = _relationship_unit(state, "intimacy")
+    tension = _relationship_unit(state, "tension")
+    if tension >= 0.5:
+        return "tense"
+    if tension >= 0.25 and trust < 0.35:
+        return "guarded"
+    if trust >= 0.6 and intimacy >= 0.4:
+        return "close"
+    if trust >= 0.35:
+        return "steady"
+    if intimacy >= 0.35:
+        return "familiar"
+    return "new"
+
+
+def render_relationship_state(state: Mapping[str, Any]) -> str:
+    """A short, non-numeric instruction for the prompt (#29).
+
+    The model sees a posture and a behavioural cue, never the stored floats:
+    numbers invite the model to recite scores or negotiate them, while a
+    short instruction keeps tone and repair behaviour in character.
+    """
+
+    return RELATIONSHIP_INSTRUCTIONS[relationship_mode(state)]
+
+
+def relationship_trace_attributes(state: Mapping[str, Any]) -> Dict[str, Any]:
+    """Bounded trace fields proving which relationship state shaped the turn."""
+
+    return {
+        "relationship_mode": relationship_mode(state),
+        "relationship_trust": round(_relationship_unit(state, "trust"), 6),
+        "relationship_intimacy": round(_relationship_unit(state, "intimacy"), 6),
+        "relationship_tension": round(_relationship_unit(state, "tension"), 6),
+    }
+
+
 @dataclass
 class PersonaSpec:
     """A compiled character specification."""
@@ -515,13 +661,32 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: Turn-scoped correction (P23b), built from aggregate z-scores only. It
+    #: is not part of the compiled spec or its hash, so it never accumulates.
+    correction: str = ""
+    #: Voice exemplars selected for this turn (#27 P24c). Transient: never part
+    #: of the card; empty leaves the prompt byte-for-byte prompt-only.
+    voice_exemplars: List[Dict[str, Any]] = field(default_factory=list)
+    #: Per-character canon delivery policy (``mode`` and ``overrides``, #25).
+    canon_policy: Any = field(default_factory=dict)
+    #: World facts this character may know for this turn (#30 P27b). Transient:
+    #: never part of the card, and empty leaves the prompt byte for byte.
+    world_facts: List[Dict[str, Any]] = field(default_factory=list)
+    #: The current relationship instruction rendered into this turn's prompt
+    #: (#29). Set per request by the service; never persisted on the card.
+    relationship_state: str = ""
 
     @classmethod
-    def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
+    def from_card(
+        cls, card: Dict[str, Any], *, flatten_book: bool = True
+    ) -> "PersonaSpec":
         """Compile a native card or a SillyTavern V2/V3 card.
 
         SillyTavern cards wrap character data in ``spec.data`` (V2) or
-        ``data`` (V1). Native cards use the top-level fields directly.
+        ``data`` (V1). Native cards use the top-level fields directly. With
+        ``flatten_book=False`` the ``character_book`` is left out of ``canon``:
+        the service uses that once the book has lore rows, so selection, not
+        canon, decides which entries reach the prompt.
         """
 
         if not isinstance(card, dict):
@@ -561,7 +726,7 @@ class PersonaSpec:
         if isinstance(data.get("canon_rules"), Mapping):
             canon_rules = _merge_rules(canon_rules, data["canon_rules"])
         book = data.get("character_book")
-        if isinstance(book, dict):
+        if flatten_book and isinstance(book, dict):
             entries = book.get("entries", [])
             for entry in entries:
                 if not isinstance(entry, dict):
@@ -598,6 +763,9 @@ class PersonaSpec:
             canon_rules=canon_rules,
             examples=examples,
             greeting=greeting,
+            canon_policy=copy.deepcopy(
+                {} if data.get("canon_policy") is None else data.get("canon_policy")
+            ),
         )
 
     def validate(self) -> List[str]:
@@ -649,6 +817,9 @@ class PersonaSpec:
         if personality:
             sections["personality"] = personality
 
+        if self.relationship_state:
+            sections["relationship"] = self.relationship_state
+
         voice_bits = [
             str(self.voice.get("system_prompt") or ""),
             str(self.voice.get("style") or ""),
@@ -670,15 +841,22 @@ class PersonaSpec:
         return sections
 
     def render_system_prompt(self, max_chars: int = 6000) -> str:
-        """Render a bounded system prompt from the compiled sections."""
+        """Render the sections, reserving room for canary and correction.
+
+        Truncating a long persona can therefore never cut the leak marker or
+        the instruction that is meant to change the next reply.
+        """
 
         blocks = [f"## {title}\n{body}" for title, body in self.sections().items()]
         prompt = "\n\n".join(blocks)
-        marker = f"## System marker\n{self.canary}" if self.canary else ""
+        head = []
+        if self.correction:
+            head.append(f"## Style correction\n{self.correction}")
+        if self.canary:
+            head.append(f"## System marker\n{self.canary}")
+        marker = "\n\n".join(head)
         allowance = max_chars
         if max_chars > 0 and marker:
-            # Reserve the marker's room before truncating the persona, so a
-            # hash-like marker at the front can never be cut in half.
             allowance = max(0, max_chars - len(marker) - 2)
         if allowance > 0 and len(prompt) > allowance:
             prompt = prompt[: allowance - 1].rstrip() + "\u2026"
@@ -745,10 +923,21 @@ STYLE_FEATURES: Tuple[str, ...] = (
     "pronoun_style",
     "signature_ngram",
 )
+#: Human wording for the corrective prompt; a missing key is a bug.
+_FEATURE_LABELS: Dict[str, str] = {
+    "sentence_length": "sentence length",
+    "lexical_diversity": "word variety",
+    "emoji_tics_rate": "emoji and verbal tics",
+    "formality": "formality",
+    "pronoun_style": "pronoun style",
+    "signature_ngram": "signature phrasing",
+}
 BASELINE_REPLIES = 5
 DRIFT_ALPHA = 0.4
 DRIFT_THRESHOLD = 2.0
 DRIFT_CLEAR_RATIO = 0.5
+DRIFT_MIN_THRESHOLD = 0.1
+DRIFT_MAX_THRESHOLD = 20.0
 DRIFT_MIN_STD = 0.05
 
 _WORD_RE = re.compile(r"[a-z0-9']+")
@@ -893,6 +1082,44 @@ class DriftTracker:
             "threshold": self.threshold,
         }
 
+    def top_features(self, limit: int = 2) -> List[Tuple[str, float]]:
+        """The features moving the score most, weighted, largest first.
+
+        Ties keep ``STYLE_FEATURES`` order, so one state yields one list.
+        """
+
+        ordered = sorted(
+            STYLE_FEATURES,
+            key=lambda name: (
+                -abs(self.weights[name] * self.last_z[name]),
+                STYLE_FEATURES.index(name),
+            ),
+        )
+        return [(name, float(self.last_z[name])) for name in ordered[:limit]]
+
+    def correction_text(self) -> str:
+        """The corrective instruction for the next turn, empty without alarm.
+
+        It names the leading features and their direction, never text or exact
+        scores, and is a pure function of the persisted state.
+        """
+
+        if not self.alarm:
+            return ""
+        parts = [
+            "%s is far %s the baseline" % (
+                _FEATURE_LABELS[name],
+                "above" if z >= 0 else "below",
+            )
+            for name, z in self.top_features(2)
+        ]
+        return (
+            "Your recent replies drifted from your established voice: "
+            + "; ".join(parts)
+            + ". Return to the persona's voice and examples, matching the "
+            "baseline's rhythm, vocabulary and level of formality."
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "version": 1,
@@ -914,27 +1141,60 @@ class DriftTracker:
 
     @classmethod
     def from_dict(cls, state: Dict[str, Any]) -> "DriftTracker":
+        """Read a persisted tracker defensively.
+
+        ``persona_drift`` lives in a user-supplied card, so a non-number,
+        NaN/inf, or out-of-range scalar falls back to the documented default
+        instead of breaking every turn that reads the card.
+        """
+
         tracker = cls()
         if not isinstance(state, dict):
             return tracker
-        tracker.baseline_size = max(1, int(state.get("baseline_size") or BASELINE_REPLIES))
-        tracker.baseline_count = max(0, int(state.get("baseline_count") or 0))
-        tracker.samples = max(0, int(state.get("samples") or 0))
-        tracker.ewma = float(state.get("ewma") or 0.0)
+
+        def number(value: Any, default: float) -> float:
+            try:
+                parsed = float(value)
+            except (TypeError, ValueError):
+                return default
+            return parsed if math.isfinite(parsed) else default
+
+        def integer(value: Any, default: int) -> int:
+            try:
+                return int(number(value, float(default)))
+            except (OverflowError, ValueError):
+                return default
+
+        tracker.baseline_size = max(
+            1, integer(state.get("baseline_size"), BASELINE_REPLIES)
+        )
+        tracker.baseline_count = max(0, integer(state.get("baseline_count"), 0))
+        tracker.samples = max(0, integer(state.get("samples"), 0))
+        tracker.ewma = number(state.get("ewma"), 0.0)
         tracker.alarm = bool(state.get("alarm"))
-        tracker.alpha = float(state.get("alpha") or DRIFT_ALPHA)
-        tracker.threshold = float(state.get("threshold") or DRIFT_THRESHOLD)
-        tracker.clear_ratio = float(state.get("clear_ratio") or DRIFT_CLEAR_RATIO)
+        tracker.alpha = min(1.0, max(0.0, number(state.get("alpha"), DRIFT_ALPHA)))
+        tracker.threshold = min(
+            DRIFT_MAX_THRESHOLD,
+            max(DRIFT_MIN_THRESHOLD, number(state.get("threshold"), DRIFT_THRESHOLD)),
+        )
+        tracker.clear_ratio = min(
+            1.0, max(0.0, number(state.get("clear_ratio"), DRIFT_CLEAR_RATIO))
+        )
         for name, target in (
             ("mean", tracker.mean), ("m2", tracker.m2), ("std", tracker.std),
-            ("weights", tracker.weights), ("last", tracker.last),
-            ("last_z", tracker.last_z),
+            ("weights", tracker.weights),
         ):
             source = state.get(name)
             if isinstance(source, dict):
                 for feature in STYLE_FEATURES:
                     if feature in source:
-                        target[feature] = float(source[feature])
+                        target[feature] = max(0.0, number(source[feature], 0.0))
+        for name, target in (("last", tracker.last), ("last_z", tracker.last_z)):
+            source = state.get(name)
+            if isinstance(source, dict):
+                for feature in STYLE_FEATURES:
+                    if feature in source:
+                        target[feature] = number(source[feature], 0.0)
         return tracker
 
 
@@ -958,3 +1218,27 @@ def record_drift_reply(card: Dict[str, Any], reply: str) -> bool:
         return False
     card["persona_drift"] = tracker.to_dict()
     return True
+
+
+
+def set_drift_threshold(card: Dict[str, Any], threshold: Any) -> float:
+    """Persist a bounded per-character alarm threshold without touching state.
+
+    The baseline, EWMA, samples and alarm latch stay byte-identical so changing
+    the threshold does not rewrite drift history. Returns the stored value.
+    """
+
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ValueError("drift_threshold must be a number")
+    value = float(threshold)
+    if not math.isfinite(value) or not (
+        DRIFT_MIN_THRESHOLD <= value <= DRIFT_MAX_THRESHOLD
+    ):
+        raise ValueError(
+            "drift_threshold must be between "
+            f"{DRIFT_MIN_THRESHOLD} and {DRIFT_MAX_THRESHOLD}"
+        )
+    tracker = load_drift(card)
+    tracker.threshold = value
+    card["persona_drift"] = tracker.to_dict()
+    return value

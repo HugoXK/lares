@@ -62,6 +62,9 @@ PINNED_DIGESTS = {
     36: "fc5f8ff8db0e49e9c853467e9a99dfa07941acea49e4a210b8b52012b24b5040",
     37: "e164dacf38d93617bd853bef783d1d836fe86ec918b64ce60c9368ef2442bc1a",
     38: "4308ede79826c53ded9ac3c28241eb0a72a01736885e3a5dc08f06d0f01e2265",
+    39: "71518b957d1e2697b948c600c9978ef625ad4150fdad84ac69c13534751b73ab",
+    40: "367c87ba8624a40bf889a4d2d61ab926a0518fe22bd34aa6b64fdad468d1ef9a",
+    41: "c48ab26b1d3c3b34c2aae83f216531358e709a6a110589747dd3a1420b4c56e7",
 }
 
 # The Postgres ladder is not a textual clone: v1 has no counterpart, so a step
@@ -105,6 +108,9 @@ PINNED_POSTGRES_DIGESTS = {
     36: "79a9f9b4226008f7a856adf1d1f5a0dfed6313dfa461ec48d38382d204705eb3",
     37: "a1bfb8704176e4d1910826545c865ff7010d46eacaf8fee64b98b3995c6425b7",
     38: "51ec98bc4c5d37c9d314865a4e3c7b0659c21aa674f0fe8c3bdabc501fb67d70",
+    39: "78b791a4e43b858d7f1effe67dbf212a5f8e120ae87c8059d04de14414bdd762",
+    40: "12b904b7bb233fcd27eca2dbbbfe4256cbc8b67bb4f18b41325cd5972e7ba452",
+    41: "b43b42849320b70dd50b1f293100dfce3ddd346331a36089211249f3fe96395b",
 }
 
 
@@ -161,6 +167,7 @@ class RegistryShapeTests(unittest.TestCase):
             [
                 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
                 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+                39, 40, 41,
             ],
             "v1 (core schema) has no Postgres step",
         )
@@ -199,6 +206,9 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 36, "name": "voice exemplars"},
                 {"version": 37, "name": "media quarantine store"},
                 {"version": 38, "name": "media review chain"},
+                {"version": 39, "name": "persona experiments and exposure ledger"},
+                {"version": 40, "name": "scene cast"},
+                {"version": 41, "name": "cascading turn traces"},
             ],
         )
         self.assertEqual(pending_migrations(()), [
@@ -809,3 +819,165 @@ class LadderBehaviourTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TurnTraceCascadeMigrationTests(unittest.TestCase):
+    """#603 / ADR 0017: v41 adds the cascading conversation FK to turn_traces."""
+
+    LEGACY_TRACE_SCHEMA = """
+CREATE TABLE turn_traces (
+    turn_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    conversation_id TEXT,
+    turn INTEGER NOT NULL DEFAULT 0,
+    trace_id TEXT NOT NULL,
+    spans_json TEXT NOT NULL,
+    prompt_hash TEXT,
+    prompt_preview TEXT,
+    status TEXT NOT NULL DEFAULT 'ok',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX idx_turn_traces_tenant_created
+    ON turn_traces(tenant_id, created_at);
+CREATE INDEX idx_turn_traces_user_created
+    ON turn_traces(user_id, created_at);
+CREATE INDEX idx_turn_traces_conversation
+    ON turn_traces(conversation_id, turn);
+CREATE INDEX idx_turn_traces_trace
+    ON turn_traces(trace_id);
+"""
+    INDEX_NAMES = {
+        "idx_turn_traces_tenant_created",
+        "idx_turn_traces_user_created",
+        "idx_turn_traces_conversation",
+        "idx_turn_traces_trace",
+    }
+
+    def _conversation(self, conversation_id):
+        return {
+            "id": conversation_id,
+            "character_id": "lar_1",
+            "user_id": "u1",
+            "branch_id": "main",
+            "parent_id": None,
+            "turn": 1,
+            "created_at": 1.0,
+        }
+
+    def _trace(self, turn_id, conversation_id):
+        return {
+            "turn_id": turn_id,
+            "tenant_id": "default",
+            "user_id": "u1",
+            "conversation_id": conversation_id,
+            "turn": 1,
+            "trace_id": "a" * 32,
+            "spans": [],
+            "prompt_hash": "hash",
+            "prompt_preview": "user: hi",
+            "status": "ok",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+
+    def _assert_cascade_fk(self, repo):
+        rows = repo._connection.execute(
+            "PRAGMA foreign_key_list(turn_traces)"
+        ).fetchall()
+        self.assertTrue(
+            any(
+                row["table"] == "conversations"
+                and row["from"] == "conversation_id"
+                and str(row["on_delete"]).upper() == "CASCADE"
+                for row in rows
+            ),
+            rows,
+        )
+
+    def test_fresh_schema_has_cascade_and_deleting_a_conversation_removes_its_traces(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        repo.save_conversation(self._conversation("conv_1"))
+        repo.save_turn_trace(self._trace("conv_1:1", "conv_1"))
+        repo.save_turn_trace(self._trace("loose:1", None))
+        self._assert_cascade_fk(repo)
+
+        repo._execute("DELETE FROM conversations WHERE id = ?", ("conv_1",))
+
+        self.assertIsNone(repo.get_turn_trace("conv_1:1"))
+        self.assertIsNotNone(repo.get_turn_trace("loose:1"))
+        self.assertEqual(
+            [row["turn_id"] for row in repo.list_turn_traces()],
+            ["loose:1"],
+        )
+
+    def test_v41_rebuilds_a_legacy_table_removing_orphans_and_keeping_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "legacy.db")
+            repo = SqliteRepository(path)
+            repo.save_conversation(self._conversation("conv_live"))
+            repo.close()
+
+            connection = sqlite3.connect(path)
+            connection.row_factory = sqlite3.Row
+            connection.execute("DROP TABLE turn_traces")
+            connection.executescript(self.LEGACY_TRACE_SCHEMA)
+            connection.executemany(
+                "INSERT INTO turn_traces (turn_id, tenant_id, user_id, "
+                "conversation_id, turn, trace_id, spans_json, prompt_hash, "
+                "prompt_preview, status, created_at, updated_at) "
+                "VALUES (?, 'default', 'u1', ?, 1, ?, '[]', 'hash', "
+                "'user: hi', 'ok', 1.0, 1.0)",
+                [
+                    ("live:1", "conv_live", "a" * 32),
+                    ("orphan:1", "conv_missing", "b" * 32),
+                    ("loose:1", None, "c" * 32),
+                ],
+            )
+            connection.execute("DELETE FROM schema_migrations WHERE version = 41")
+            connection.commit()
+            connection.close()
+
+            upgraded = SqliteRepository(path)
+            self.addCleanup(upgraded.close)
+            rows = {
+                row["turn_id"]
+                for row in upgraded._fetchall("SELECT turn_id FROM turn_traces")
+            }
+            self.assertEqual(rows, {"live:1", "loose:1"})
+            self._assert_cascade_fk(upgraded)
+            indexes = {
+                row["name"]
+                for row in upgraded._fetchall(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type = 'index' AND tbl_name = 'turn_traces'"
+                )
+            }
+            self.assertTrue(self.INDEX_NAMES <= indexes, indexes)
+            recorded = upgraded._fetchone(
+                "SELECT version FROM schema_migrations WHERE version = 41"
+            )
+            self.assertIsNotNone(recorded)
+            upgraded.close()
+
+            # Replaying v41 on an already-cascading table is a no-op for data.
+            connection = sqlite3.connect(path)
+            connection.execute("DELETE FROM schema_migrations WHERE version = 41")
+            connection.commit()
+            connection.close()
+            replayed = SqliteRepository(path)
+            self.addCleanup(replayed.close)
+            self.assertEqual(
+                {
+                    row["turn_id"]
+                    for row in replayed._fetchall("SELECT turn_id FROM turn_traces")
+                },
+                {"live:1", "loose:1"},
+            )
+            self.assertIsNotNone(
+                replayed._fetchone(
+                    "SELECT version FROM schema_migrations WHERE version = 41"
+                )
+            )

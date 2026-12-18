@@ -504,6 +504,18 @@ class SealedTraceTests(unittest.TestCase):
     def test_the_durable_adapter_round_trips_the_same_way(self):
         repo = SqliteRepository(":memory:")
         self.addCleanup(repo.close)
+        repo.save_conversation(
+            {
+                "id": "conv_1",
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "acme",
+            }
+        )
         traces = SealedTraces(repo, AtRest(FakeCipher()))
         traces.save_turn_trace(self.trace("durable"))
         self.assertTrue(

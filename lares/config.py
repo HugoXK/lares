@@ -191,6 +191,7 @@ class Config:
     embedding_model: Optional[str] = None
     embedding_dim: int = 256
     embedding_timeout: float = 5.0
+    voice_scene_embeddings: bool = False
     async_extraction: bool = False
     trace_enabled: bool = True
     trace_sample_rate: float = 1.0
@@ -207,6 +208,13 @@ class Config:
     #: One token budget for the whole turn (persona/canon, relics, history and
     #: the user turn). ``None`` keeps the legacy ``history_max_chars`` cap.
     context_budget_tokens: Optional[int] = None
+    #: #27 P24c: characters opted into prompt exemplar injection; empty keeps
+    #: every prompt prompt-only. Rollout is an explicit per-character review.
+    voice_exemplar_characters: Tuple[str, ...] = ()
+    voice_exemplar_max_tokens: int = 256
+    #: Token budget one turn's world-knowledge section may spend (#30 P27b).
+    #: ``0`` keeps the section off; the default fits a few dozen short facts.
+    world_fact_max_tokens: int = 512
     openai_models: Tuple[Tuple[str, str], ...] = ()
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
@@ -220,6 +228,12 @@ class Config:
     age_gate_mode: str = "off"
     age_region: str = "US"
     age_matrix_path: Optional[str] = None
+    #: #30: the output-side knowledge guard. ``off`` never reads the hidden
+    #: set, ``audit`` records the decision and delivers, ``block`` withholds a
+    #: reply that states a fact the character may not know.
+    world_spoiler_guard: str = "block"
+    #: Upper bound on the hidden facts one reply is scanned against.
+    world_spoiler_max_facts: int = 500
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -264,6 +278,19 @@ class Config:
         if age_gate_mode not in ("off", "require"):
             raise ValueError("LARES_AGE_GATE must be off or require")
         age_region = os.getenv("LARES_AGE_REGION", "US").strip().upper()
+        # #30: an unknown mode must fail here, at startup, not on the first
+        # chat call -- a typo that silently reverted to ``off`` would turn the
+        # output-side knowledge guard into a comment.
+        world_spoiler_guard = os.getenv(
+            "LARES_WORLD_SPOILER_GUARD", "block"
+        ).strip().lower()
+        if world_spoiler_guard not in ("off", "audit", "block"):
+            raise ValueError(
+                "LARES_WORLD_SPOILER_GUARD must be off, audit, or block"
+            )
+        world_spoiler_max_facts = _env_int("LARES_WORLD_SPOILER_MAX_FACTS", 500)
+        if world_spoiler_max_facts < 1:
+            raise ValueError("LARES_WORLD_SPOILER_MAX_FACTS must be at least 1")
         return cls(
             host=os.getenv("LARES_HOST", "127.0.0.1"),
             port=_env_int("LARES_PORT", 8787),
@@ -347,6 +374,11 @@ class Config:
             otlp_headers=_env_headers("LARES_OTLP_HEADERS"),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
             context_budget_tokens=_env_int("LARES_CONTEXT_BUDGET_TOKENS", 0) or None,
+            voice_exemplar_characters=_env_list("LARES_VOICE_EXEMPLAR_CHARACTERS"),
+            voice_exemplar_max_tokens=max(
+                0, _env_int("LARES_VOICE_EXEMPLAR_MAX_TOKENS", 256)
+            ),
+            world_fact_max_tokens=_env_int("LARES_WORLD_FACT_MAX_TOKENS", 512),
             openai_models=_env_str_map("LARES_OPENAI_MODELS"),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(
@@ -357,6 +389,7 @@ class Config:
             embedding_model=os.getenv("LARES_EMBEDDING_MODEL") or None,
             embedding_dim=max(16, _env_int("LARES_EMBEDDING_DIM", 256)),
             embedding_timeout=max(0.1, _env_float("LARES_EMBEDDING_TIMEOUT", 5.0)),
+            voice_scene_embeddings=_env_bool("LARES_VOICE_SCENE_EMBEDDINGS", False),
             retention_days=max(0.0, _env_float("LARES_RETENTION_DAYS", 90.0)),
             tool_writes_per_turn=max(
                 0, _env_int("LARES_TOOL_WRITES_PER_TURN", 3)
@@ -364,6 +397,8 @@ class Config:
             age_gate_mode=age_gate_mode,
             age_region=age_region,
             age_matrix_path=os.getenv("LARES_AGE_MATRIX") or None,
+            world_spoiler_guard=world_spoiler_guard,
+            world_spoiler_max_facts=world_spoiler_max_facts,
         )
 
     @property

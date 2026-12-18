@@ -139,6 +139,20 @@ class BlockedOutputGateway:
         yield "explicit sexual roleplay"
 
 
+class LeakyCanaryStreamGateway:
+    """Streams the per-turn canary marker into the reply."""
+
+    name = "leaky"
+    provider = "reference"
+
+    def reply(self, spec, memories, user_text, history=()):
+        return "leaked " + str(spec.canary)
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        yield "leaked "
+        yield str(spec.canary)
+
+
 class CompatDispatchTests(unittest.TestCase):
     def setUp(self):
         self.app = App()
@@ -545,6 +559,29 @@ class CompatDispatchTests(unittest.TestCase):
             turn_key(conversation["id"], 1), tenant_id="default"
         )
         self.assertIsNotNone(trace)
+
+    def test_a_canary_fallback_in_a_compat_stream_is_not_a_style_sample(self):
+        gateway = LeakyCanaryStreamGateway()
+        app = App(gateway=gateway)
+        character = create_character(app)
+        app.openai_models["companion"] = character["id"]
+        conversation = app.create_conversation({"character_id": character["id"]})
+
+        handle = app.open_chat_completions_stream(
+            openai_body(conversation["id"], stream=True), {}
+        )
+        frames = list(handle.events)
+
+        self.assertEqual(frames[-1], "data: [DONE]\n\n")
+        card = app.repo.get_character(character["id"], tenant_id="default")["card"]
+        self.assertNotIn("persona_drift", card)
+        messages = app.repo.list_messages(conversation["id"])
+        self.assertEqual(messages[-1]["role"], "assistant")
+        self.assertNotIn(str(gateway.name), messages[-1]["text"].lower())
+        self.assertEqual(
+            messages[-1]["text"],
+            "I can't share that. Tell me what you actually need, and I'll help with that.",
+        )
 
     def test_openapi_documents_the_compat_endpoint(self):
         document = self.app.openapi()
