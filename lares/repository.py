@@ -3498,6 +3498,7 @@ class Repository(Protocol):
         subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        actions: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Newest-first events, optionally bounded to ``since <= created_at <= until``.
 
@@ -5112,6 +5113,7 @@ class InMemoryRepository(
         subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        actions: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
@@ -5135,6 +5137,13 @@ class InMemoryRepository(
                 event
                 for event in values
                 if (event.get("payload") or {}).get("subject") == subject
+            ]
+        if actions is not None:
+            allowed = set(actions)
+            values = [
+                event
+                for event in values
+                if (event.get("payload") or {}).get("action") in allowed
             ]
         if owner_id is not None:
             conversation_ids = {
@@ -9836,6 +9845,7 @@ class SqliteRepository(
         subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        actions: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
@@ -9856,6 +9866,13 @@ class SqliteRepository(
         if subject is not None:
             clauses.append("json_extract(payload, '$.subject') = ?")
             params.append(subject)
+        if actions is not None:
+            allowed = list(actions)
+            if not allowed:
+                return []
+            marks = ", ".join("?" for _ in allowed)
+            clauses.append(f"json_extract(payload, '$.action') IN ({marks})")
+            params.extend(allowed)
         sql = "SELECT * FROM events"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)

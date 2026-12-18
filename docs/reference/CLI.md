@@ -719,6 +719,14 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares voice audit
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--limit`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit

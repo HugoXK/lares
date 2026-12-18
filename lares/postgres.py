@@ -1737,6 +1737,7 @@ class PostgresRepository(SqliteRepository):
         subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        actions: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
@@ -1757,6 +1758,13 @@ class PostgresRepository(SqliteRepository):
         if subject is not None:
             clauses.append("(payload::jsonb ->> 'subject') = ?")
             params.append(subject)
+        if actions is not None:
+            allowed = list(actions)
+            if not allowed:
+                return []
+            marks = ", ".join("?" for _ in allowed)
+            clauses.append(f"(payload::jsonb ->> 'action') IN ({marks})")
+            params.extend(allowed)
         sql = "SELECT * FROM events"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
