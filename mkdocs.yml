@@ -77,6 +77,7 @@ nav:
       - "0015 No runtime third-party translation": adr/0015-no-runtime-third-party-translation.md
       - "0016 Branch owner scoping": adr/0016-branch-owner-scoping.md
       - "0017 Cascading turn traces": adr/0017-turn-trace-cascade.md
+      - "0018 Lar state DSAR scope": adr/0018-lar-state-dsar-scope.md
 
 markdown_extensions:
   - admonition

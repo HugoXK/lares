@@ -137,7 +137,7 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "character-owned immutable experiment definitions; no user_id column "
         "and a subject erase has no row to select (#28)"
     ),
-    "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    "lar_state": "per-character simulated runtime state; retained outside DSAR erase scope (ADR 0018)",
     # #27 P24a: exemplar text is keyed by character_id and carries no user_id,
     # the same class as characters/lore; a subject erase has no row to select.
     "voice_exemplars": (
@@ -193,6 +193,7 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "relationship_events": "relationships",
     "transactions": "transactions",
     "moderation_logs": "moderation",
+    "blocks": "blocks",
     "events": "events",
     "outbox": "outbox",
     "subscriptions": "subscriptions",
@@ -300,10 +301,6 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "server-side idempotency cache; no repository list API (erase still "
         "clears it)"
     ),
-    "blocks": (
-        "erase clears blocks but the repository has no list API to enumerate "
-        "them; export omits them until one exists (#120 follow-up)"
-    ),
     "schema_migrations": "global migration ledger; holds no subject content",
     "proactive_prefs": (
         "per-user fatigue, mute and snooze controls: erase clears them, but they "
@@ -341,7 +338,7 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "worlds": "tenant-owned world name; belongs to no single subject (#30)",
     "world_facts": "world truth read by a whole scene, not one subject (#30)",
     "character_knowledge": "a character's secret edges; exporting them would leak scene secrets (#30)",
-    "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    "lar_state": "per-character simulated runtime state; retained outside DSAR export scope (ADR 0018)",
     "voice_exemplars": (
         "character-owned voice examples keyed by character_id; there is no user "
         "linkage to export for one subject (#27 P24a)"
@@ -436,7 +433,6 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
         "routing, not part of the subject record (#33 P30a)"
     ),
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
-    "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
     "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
     "proactive_prefs": (
         "proactive_prefs: erase clears the per-user controls; no list or export "

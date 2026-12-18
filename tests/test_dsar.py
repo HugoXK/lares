@@ -116,6 +116,31 @@ class DsarTests(unittest.TestCase):
         )
         self.assertEqual(other_conversation["user_id"], "u2")
 
+    def test_export_returns_only_the_subjects_blocks_across_tenants(self):
+        self.app.repo.add_block("u1", "target-a", tenant_id="tenant-a")
+        self.app.repo.add_block("u1", "target-b", tenant_id="tenant-b")
+        self.app.repo.add_block("u2", "target-c", tenant_id="tenant-a")
+        # The subject is only the target here: those rows are not theirs.
+        self.app.repo.add_block("u2", "u1", tenant_id="tenant-b")
+
+        status, payload = self._dispatch("GET", "/v1/dsar/u1/export")
+
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["truncated"]["blocks"])
+        self.assertEqual(
+            {
+                (row["tenant_id"], row["user_id"], row["target_id"])
+                for row in payload["blocks"]
+            },
+            {("tenant-a", "u1", "target-a"), ("tenant-b", "u1", "target-b")},
+        )
+        self.assertEqual(len(payload["blocks"]), 2)
+        for row in payload["blocks"]:
+            self.assertEqual(
+                set(row), {"tenant_id", "user_id", "target_id", "created_at"}
+            )
+            self.assertIsInstance(row["created_at"], float)
+
     def _seed_scoped_relics(self, app, user_id="u1"):
         relics = {}
         for scope, text in (

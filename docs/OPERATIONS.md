@@ -2727,8 +2727,13 @@ user-derived (interaction sentiment and timing), and `pending` as unknown
 (free text, today only `life-event:<epoch>` stamps). Seeded rows carry no
 user-id or email shape, and `tests/test_dsar_lar_state_audit.py` fails if
 `LarState` grows an unclassified key or if a positive control goes undetected.
-Whether the table stays exempt or moves into erase is still open in #120 G3;
-this audit changes no behaviour.
+[ADR 0018](adr/0018-lar-state-dsar-scope.md) records the decision: `lar_state`
+is out of DSAR subject erase/export scope and is retained per character. There
+is no subject linkage to select on, the two user-derived values are aggregates
+with no user-id or email shape, and deleting the row would reset shared
+character state for every user of that character. Both exemption maps cite it,
+`erased["lar_state"]` stays 0, and `tests/test_dsar_lar_state_audit.py` remains
+the drift guard.
 
 On Postgres (#118) the `erased` payload has an `outbox` key (an
 integer) alongside the keys it already returned. Erase deletes the subject's

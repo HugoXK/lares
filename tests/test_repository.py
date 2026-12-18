@@ -1319,6 +1319,67 @@ class RepositoryContract:
         self.assertTrue(self.repo.is_blocked("u", "target"))
         self.assertFalse(self.repo.is_blocked("target", "u"))
 
+    def test_list_blocks_returns_created_at_and_refreshes_it(self):
+        self.repo.add_block("u", "target", tenant_id="a")
+        first = self.repo.list_blocks("u")[0]["created_at"]
+        self.assertIsInstance(first, float)
+
+        time.sleep(0.01)
+        self.repo.add_block("u", "target", tenant_id="a")
+
+        rows = self.repo.list_blocks("u")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(
+            (rows[0]["tenant_id"], rows[0]["user_id"], rows[0]["target_id"]),
+            ("a", "u", "target"),
+        )
+        self.assertGreater(rows[0]["created_at"], first)
+        self.assertTrue(self.repo.is_blocked("u", "target"))
+        self.assertTrue(self.repo.is_blocked("u", "target", "a"))
+        self.assertFalse(self.repo.is_blocked("u", "target", "b"))
+
+    def test_list_blocks_spans_tenants_filters_owner_orders_and_limits(self):
+        with mock.patch("time.time", side_effect=[100.0, 200.0, 300.0]):
+            self.repo.add_block("u", "older", tenant_id="a")
+            self.repo.add_block("u", "newest", tenant_id="b")
+            self.repo.add_block("other", "secret", tenant_id="b")
+
+        rows = self.repo.list_blocks("u")
+        self.assertEqual(
+            [(row["tenant_id"], row["user_id"], row["target_id"]) for row in rows],
+            [("b", "u", "newest"), ("a", "u", "older")],
+        )
+        self.assertEqual(self.repo.list_blocks("u", limit=1), rows[:1])
+        self.assertEqual(self.repo.list_blocks("u", limit=0), [])
+        self.assertEqual(self.repo.list_blocks("nobody"), [])
+
+    def test_list_blocks_tie_breaks_on_ids(self):
+        with mock.patch("time.time", return_value=100.0):
+            self.repo.add_block("u", "z", tenant_id="b")
+            self.repo.add_block("u", "a", tenant_id="b")
+            self.repo.add_block("u", "m", tenant_id="a")
+
+        self.assertEqual(
+            [
+                (row["tenant_id"], row["target_id"])
+                for row in self.repo.list_blocks("u")
+            ],
+            [("a", "m"), ("b", "a"), ("b", "z")],
+        )
+
+    def test_failed_transaction_restores_blocks(self):
+        self.repo.add_block("u", "kept")
+        with self.assertRaises(RuntimeError):
+            with self.repo.transaction():
+                self.repo.add_block("u", "rolled-back")
+                raise RuntimeError("rollback")
+
+        self.assertEqual(
+            [row["target_id"] for row in self.repo.list_blocks("u")], ["kept"]
+        )
+        self.assertTrue(self.repo.is_blocked("u", "kept"))
+        self.assertFalse(self.repo.is_blocked("u", "rolled-back"))
+
     def test_billing_tenant_scope(self):
         self.repo.save_subscription(
             {
@@ -1481,6 +1542,10 @@ class RepositoryContract:
         )
         self.assertFalse(self.repo.is_blocked("u1", "enemy"))
         self.assertTrue(self.repo.is_blocked("u2", "friend"))
+        self.assertEqual(self.repo.list_blocks("u1"), [])
+        self.assertEqual(
+            [row["target_id"] for row in self.repo.list_blocks("u2")], ["friend"]
+        )
         self.assertIsNone(self.repo.get_idempotency("k-u1"))
         self.assertIsNotNone(self.repo.get_idempotency("k-u2"))
         self.assertIsNone(self.repo.get_subscription("u1"))
@@ -4940,15 +5005,33 @@ class InMemoryReaderConcurrencyTests(unittest.TestCase):
             repo.add_block("u-1", "lar_%d" % index)
 
         def write(index):
-            # ``add_block`` is the public writer; the discard only keeps the
+            # ``add_block`` is the public writer; the pop only keeps the
             # container small so 100,000 reads fit in the deadline.
             repo.add_block("u-2", "lar_live_%d" % index)
-            repo.blocks.discard(("default", "u-2", "lar_live_%d" % (index - 4)))
+            repo.blocks.pop(("default", "u-2", "lar_live_%d" % (index - 4)), None)
 
         self._race(write, lambda: repo.is_blocked("nobody", "nothing"))
 
         self.assertTrue(repo.is_blocked("u-1", "lar_0"))
         self.assertTrue(repo.is_blocked("u-1", "lar_3"))
+
+    def test_list_blocks_reads_a_snapshot_while_blocks_grow(self):
+        repo = InMemoryRepository()
+        for index in range(4):
+            repo.add_block("u-1", "lar_%d" % index)
+
+        def write(index):
+            # ``add_block`` is the public writer; the pop only keeps the
+            # container small so 100,000 reads fit in the deadline.
+            repo.add_block("u-2", "lar_live_%d" % index)
+            repo.blocks.pop(("default", "u-2", "lar_live_%d" % (index - 4)), None)
+
+        self._race(write, lambda: repo.list_blocks("u-1"))
+
+        self.assertEqual(
+            {row["target_id"] for row in repo.list_blocks("u-1")},
+            {"lar_0", "lar_1", "lar_2", "lar_3"},
+        )
 
     def test_get_subscription_reads_a_snapshot_while_subscriptions_grow(self):
         repo = InMemoryRepository()

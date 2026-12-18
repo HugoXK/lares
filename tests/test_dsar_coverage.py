@@ -80,15 +80,17 @@ EXPORT_SECTIONS = dsar.EXPORT_SECTIONS
 EXPORT_EXEMPTIONS = dsar.EXPORT_EXEMPTIONS
 
 # Research slices that still sit in ERASE_EXEMPTIONS and must name their
-# slice. ``jobs`` left this list when #174 made it a covered erase class.
-G_RESEARCH = ("lar_state",)
+# slice. ``jobs`` left this list when #174 made it a covered erase class;
+# ``lar_state`` left it when ADR 0018 recorded the out-of-scope decision (#852).
+G_RESEARCH = ()
 
-# Exemptions whose reason is a permanent property of the table rather than a
-# follow-up slice. Every other exemption must cite ``#<issue>`` so the entry
-# cannot outlive the card that removes it. Permanent entries still may not use
-# temporary language: "exempt for now" is never a reason.
+# Exemptions whose reason is a permanent property of the table or a recorded
+# scope decision, rather than a follow-up slice. Every other exemption must cite
+# ``#<issue>`` so the entry cannot outlive the card that removes it. "Permanent"
+# is this guard's citation category, not a claim that the audit covers values:
+# a new field/key or a value-shape change still needs re-review.
 PERMANENT_EXEMPTIONS = frozenset(
-    {"schema_migrations", "characters", "model_prices"}
+    {"schema_migrations", "characters", "model_prices", "lar_state"}
 )
 
 # Export exemptions whose reason is structural (a row that is derived, nested,
@@ -659,6 +661,17 @@ class InventoryGuardTests(unittest.TestCase):
     def test_permanent_exemptions_are_declared_exemptions(self):
         self.assertLessEqual(set(PERMANENT_EXEMPTIONS), set(EXEMPTIONS))
 
+    def test_lar_state_is_a_recorded_permanent_exemption(self):
+        # "Permanent" here is the guard's citation category: the decision is
+        # recorded and has no follow-up issue. Field/key drift is still caught
+        # by the audit test; value content in ``pending`` is a writer-level risk
+        # recorded in ADR 0018, not something this citation check can see.
+        self.assertNotIn("lar_state", G_RESEARCH)
+        self.assertIn("lar_state", PERMANENT_EXEMPTIONS)
+        self.assertIn("lar_state", PERMANENT_EXPORT_EXEMPTIONS)
+        self.assertIn("ADR 0018", EXEMPTIONS["lar_state"])
+        self.assertIn("ADR 0018", EXPORT_EXEMPTIONS["lar_state"])
+
     def test_temporary_wording_turns_the_guard_red(self):
         exemptions = dict(EXEMPTIONS)
         exemptions["schema_migrations"] = "temporarily exempt for now, revisit later"
@@ -679,6 +692,11 @@ class InventoryGuardTests(unittest.TestCase):
 
     def test_export_inventory_covers_every_table(self):
         self.assertEqual(dsar.missing_export(_sqlite_tables()), [])
+
+    def test_blocks_is_exported_and_not_exempt(self):
+        self.assertEqual(dsar.EXPORT_SECTIONS.get("blocks"), "blocks")
+        self.assertNotIn("blocks", dsar.EXPORT_EXEMPTIONS)
+        self.assertNotIn("blocks", dsar.ERASE_WITHOUT_EXPORT)
 
     def test_new_table_without_export_entry_turns_the_guard_red(self):
         missing = dsar.missing_export(_sqlite_tables() + ["dsar_probe"])
@@ -1201,6 +1219,7 @@ CAP = 1000  # mirrors the export cap in ``App.dsar_export`` (#149)
 TRUNCATED_SECTIONS = {
     "transactions": False,
     "moderation": False,
+    "blocks": False,
     "events": False,
     "outbox": False,
     "proactive": False,
@@ -1351,6 +1370,19 @@ class ExportTruncationTests(unittest.TestCase):
             payload["truncated"], {**TRUNCATED_SECTIONS, "transactions": True}
         )
         self.assertEqual(len(payload["transactions"]), CAP)
+
+    def test_blocks_at_the_cap_are_reported(self):
+        for index in range(CAP):
+            self.repo.add_block(
+                "u-1", f"target-cap-{index}", tenant_id="default"
+            )
+
+        payload = self._payload()
+
+        self.assertEqual(
+            payload["truncated"], {**TRUNCATED_SECTIONS, "blocks": True}
+        )
+        self.assertEqual(len(payload["blocks"]), CAP)
 
     def test_moderation_is_measured_before_the_reporter_filter(self):
         # The subject's row is oldest; CAP rows from other reporters fill the
