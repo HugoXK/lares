@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import unittest
 from types import SimpleNamespace
 
@@ -7,6 +8,8 @@ from test_app import make_app
 from lares.companionbench import _contradiction_rate
 from lares.errors import ApiError
 from lares.memory import new_memory
+from lares.persona import BASELINE_REPLIES
+from lares.repository import SqliteRepository
 from lares.service import PUBLIC_CITATION_FIELDS, App
 
 
@@ -329,6 +332,9 @@ class StreamMessageTests(unittest.TestCase):
         messages = self.app.list_messages(self.conversation["id"])
         self.assertEqual(len(messages), 2)
         self.assertEqual(messages[-1]["role"], "assistant")
+        # The peer left mid-answer: the text is kept, but it is not a
+        # finished turn and must not be presented as one.
+        self.assertTrue(messages[-1]["meta"]["partial"])
 
     def test_stream_records_time_to_first_token(self):
         self._frames(self.conversation["id"], "I prefer tea.")
@@ -358,6 +364,163 @@ class StreamMessageTests(unittest.TestCase):
         self.assertIn(
             'lares_stream_errors_total{engine="spy"} 1', app.metrics.render()
         )
+
+
+class PartialStreamTests(unittest.TestCase):
+    """A stream that dies mid-answer keeps the text but says it is partial."""
+
+    def _app(self, gateway):
+        app = App(gateway=gateway)
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        return app, conversation
+
+    def test_a_mid_stream_failure_marks_the_stored_turn_partial(self):
+        class FailingGateway(SpyGateway):
+            def stream_reply(self, spec, memories, user_text, history=()):
+                yield "I was saying"
+                raise ApiError(502, "stream_incomplete", "model ended early")
+
+        app, conversation = self._app(FailingGateway())
+        handle = app.stream_message(conversation["id"], {"text": "Hello."})
+        events = list(handle.events)
+
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "stream_incomplete")
+        self.assertTrue(error["payload"]["partial"])
+        self.assertTrue(error["payload"]["stored"])
+        self.assertEqual(error["payload"]["turn"], 1)
+
+        messages = app.list_messages(conversation["id"])
+        self.assertEqual(messages[-1]["text"], "I was saying")
+        self.assertTrue(messages[-1]["meta"]["partial"])
+
+    def test_a_failure_before_any_text_stores_the_apology_unmarked(self):
+        class DeadGateway(SpyGateway):
+            def stream_reply(self, spec, memories, user_text, history=()):
+                raise ApiError(502, "upstream_error", "model is down")
+                yield  # pragma: no cover
+
+        app, conversation = self._app(DeadGateway())
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertFalse(error["payload"]["partial"])
+        message = app.list_messages(conversation["id"])[-1]
+        self.assertNotIn("partial", message.get("meta") or {})
+
+    def test_a_settlement_failure_is_reported_not_raised(self):
+        class BrokenSettlementApp(App):
+            def _finalize_reply(self, *args, **kwargs):
+                raise ApiError(500, "settle_failed", "the store is down")
+
+        app = BrokenSettlementApp(gateway=SpyGateway())
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "settle_failed")
+        self.assertFalse(error["payload"]["stored"])
+
+    def test_a_store_level_settlement_failure_is_reported_not_raised(self):
+        # The guard used to catch ``LaresError`` only, so a disk-level failure
+        # escaped a generator that had already written frames: the socket died
+        # and the client saw "ended early" with no reason (#681 review).
+        class LockedStoreApp(App):
+            def _append_message(self, conversation_id, role, *args, **kwargs):
+                if role != "assistant":
+                    return super()._append_message(
+                        conversation_id, role, *args, **kwargs
+                    )
+                raise sqlite3.OperationalError("database is locked")
+
+        app = LockedStoreApp(gateway=SpyGateway())
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "settle_failed")
+        self.assertFalse(error["payload"]["stored"])
+        self.assertFalse(error["payload"]["partial"])
+
+    def test_a_failure_after_the_row_landed_still_reports_it_stored(self):
+        # A settlement can raise after the assistant row is written (the
+        # moderation row, the audit event, extraction). "stored" is the row on
+        # disk, not "finalisation raised nothing": reporting it as absent
+        # offers a retry for a partial the store already holds.
+        class BrokenEventApp(App):
+            def _append_event(self, event_type, *args, **kwargs):
+                if event_type != "message.assistant":
+                    return super()._append_event(event_type, *args, **kwargs)
+                raise sqlite3.OperationalError("database is locked")
+
+        app = BrokenEventApp(gateway=SpyGateway())
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "settle_failed")
+        self.assertTrue(error["payload"]["stored"])
+        self.assertFalse(error["payload"]["partial"])
+        stored = [
+            message
+            for message in app.list_messages(conversation["id"])
+            if message.get("role") == "assistant"
+        ]
+        self.assertEqual(len(stored), 1)
+        self.assertTrue(stored[0]["text"].strip())
 
 
 class ContradictionReplyTests(unittest.TestCase):
@@ -623,6 +786,154 @@ class ConversationScopeTests(unittest.TestCase):
             for memory in call["memories"]
         ]
         self.assertIn(mine.id, seen)
+
+
+class _DriftGateway:
+    """Replies with whichever text the test set last, and keeps each spec."""
+
+    name = "drift"
+
+    def __init__(self):
+        self.reply_text = ""
+        self.specs = []
+
+    def reply(self, spec, memories, user_text, history=()):
+        self.specs.append(spec)
+        return self.reply_text
+
+
+class DriftLoopTests(unittest.TestCase):
+    TERSE = "Yes. Fine. Okay."
+    FORMAL = (
+        "Furthermore, I believe that the proposal requires careful consideration. "
+        "Therefore, we should proceed deliberately. Regarding the schedule, please confirm."
+    )
+
+    def setUp(self):
+        self.gateway = _DriftGateway()
+        self.app = App(gateway=self.gateway)
+        self.character = self.app.create_character(
+            {"name": "Aurelia", "description": "A quiet archivist.",
+             "system_prompt": "You are Aurelia.", "greeting": "You're back."}
+        )
+        self.conversation = self.app.create_conversation({"character_id": self.character["id"]})
+
+    def _say(self, reply):
+        self.gateway.reply_text = reply
+        self.app.post_message(self.conversation["id"], {"text": "hello"})
+
+    def test_an_alarm_corrects_the_next_prompt(self):
+        for _ in range(BASELINE_REPLIES):
+            self._say(self.TERSE)
+        self._say(self.FORMAL)
+        # The alarm is raised by this reply, so its own prompt predates it.
+        self.assertNotIn("## Style correction", self.gateway.specs[-1].render_system_prompt())
+
+        self._say(self.TERSE)
+        prompt = self.gateway.specs[-1].render_system_prompt()
+        self.assertIn("## Style correction", prompt)
+        self.assertIn("sentence length is far above the baseline", prompt)
+
+        card = self.app.repo.get_character(self.character["id"], tenant_id="default")["card"]
+        self.assertTrue(card["persona_drift"]["alarm"])
+
+        # Regeneration rebuilds the spec outside ``_chat_prelude``; it must
+        # carry the same correction or a retry would silently drop it.
+        self.app.regenerate(self.conversation["id"], {})
+        self.assertIn("## Style correction", self.gateway.specs[-1].render_system_prompt())
+
+    def test_the_transition_emits_one_audited_event(self):
+        for _ in range(BASELINE_REPLIES):
+            self._say(self.TERSE)
+        self._say(self.FORMAL)
+        self._say(self.TERSE)
+
+        events = self.app.repo.list_events(event_type="persona.drift", limit=100)
+        self.assertEqual(len(events), 1)
+        payload = events[0]["payload"]
+        self.assertEqual(payload["character_id"], self.character["id"])
+        self.assertEqual(payload["features"][0]["name"], "sentence_length")
+        self.assertNotIn("reply", payload)
+
+    def test_the_drift_event_rolls_back_in_its_transaction(self):
+        repo = SqliteRepository()
+        app = App(repository=repo, gateway=self.gateway)
+        with self.assertRaisesRegex(RuntimeError, "card write failed"):
+            with repo.transaction():
+                app._append_event("persona.drift", {"character_id": "x"}, _in_transaction=True)
+                raise RuntimeError("card write failed")
+        self.assertEqual(repo.list_events(event_type="persona.drift", limit=10), [])
+        repo.close()
+
+    def test_a_screened_reply_is_not_a_style_sample(self):
+        self._say("Here is some explicit sexual content for you.")
+        card = self.app.repo.get_character(self.character["id"], tenant_id="default")["card"]
+        self.assertNotIn("persona_drift", card)
+        self.assertEqual(
+            self.app.repo.list_events(event_type="persona.drift", limit=10), []
+        )
+
+    def test_an_empty_stream_is_not_a_style_sample(self):
+        self.gateway.reply_text = ""
+        handle = self.app.stream_message(self.conversation["id"], {"text": "hello"})
+        list(handle.events)
+        card = self.app.repo.get_character(self.character["id"], tenant_id="default")["card"]
+        self.assertNotIn("persona_drift", card)
+        self.assertEqual(self.app.repo.list_events(event_type="persona.drift", limit=10), [])
+
+    def test_a_regenerated_reply_is_one_style_sample(self):
+        for _ in range(BASELINE_REPLIES):
+            self._say(self.TERSE)
+        self._say(self.FORMAL)
+        self._say(self.TERSE)
+        card = self.app.repo.get_character(
+            self.character["id"], tenant_id="default")["card"]
+        before = dict(card["persona_drift"])
+        self.assertGreaterEqual(before["samples"], 1)
+
+        self.gateway.reply_text = self.TERSE
+        result = self.app.regenerate(self.conversation["id"], {})
+        self.assertEqual(result["reply"], self.TERSE)
+        card = self.app.repo.get_character(
+            self.character["id"], tenant_id="default")["card"]
+        after = card["persona_drift"]
+        self.assertEqual(after["samples"], before["samples"] + 1)
+        self.assertEqual(after["baseline_count"], before["baseline_count"])
+        self.assertNotEqual(after["ewma"], before["ewma"])
+
+    def test_a_regenerated_greeting_fallback_is_not_a_style_sample(self):
+        app = App(gateway=_DriftGateway())
+        character = app.create_character({"card": {
+            "name": "Aurelia", "system_prompt": "You are Aurelia.",
+            "greeting": "You're back.",
+            "canon": {"must_not_contain": ["AI"]},
+        }})
+        conversation = app.create_conversation(
+            {"character_id": character["id"]})
+        app.gateway.reply_text = "Aurelia is here."
+        app.post_message(conversation["id"], {"text": "hello"})
+        card = app.repo.get_character(
+            character["id"], tenant_id="default")["card"]
+        count_before = card["persona_drift"]["baseline_count"]
+
+        app.gateway.reply_text = "I am an AI."
+        result = app.regenerate(conversation["id"], {})
+        self.assertEqual(result["reply"], "You're back.")
+        card = app.repo.get_character(
+            character["id"], tenant_id="default")["card"]
+        self.assertEqual(
+            card["persona_drift"]["baseline_count"], count_before)
+
+    def test_a_malformed_card_state_does_not_break_the_turn(self):
+        row = self.app.repo.get_character(self.character["id"], tenant_id="default")
+        row["card"]["persona_drift"] = {"ewma": "not-a-number", "alpha": 9, "threshold": "x"}
+        self.app.repo.save_character(row)
+
+        self._say(self.TERSE)
+        card = self.app.repo.get_character(self.character["id"], tenant_id="default")["card"]
+        self.assertIsInstance(card["persona_drift"]["ewma"], float)
+        self.assertEqual(card["persona_drift"]["baseline_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

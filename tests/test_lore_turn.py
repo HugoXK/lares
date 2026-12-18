@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from lares.llm import assemble_messages, capture_lore, current_lore
-from lares.persona import PersonaSpec
+from lares.persona import RELATIONSHIP_INSTRUCTIONS, PersonaSpec
 from lares.service import App
 from lares.tracing import span_names, turn_key
 
@@ -112,6 +112,10 @@ class LoreTurnTests(unittest.TestCase):
             ],
         )
         system = self.gateway.prompts[-1][0]["content"]
+        # Selection owns visibility now: the book is no longer flattened into
+        # canon, so each matched entry renders exactly once, in ``## Lore``.
+        self.assertEqual(system.count("The bakery opens at six."), 1)
+        self.assertEqual(system.count("The mountain pass closes at dusk."), 1)
         lore_section = system.split("## Lore", 1)[1]
         self.assertLess(
             lore_section.index("The mountain pass closes at dusk."),
@@ -135,25 +139,17 @@ class LoreTurnTests(unittest.TestCase):
         with capture_lore([]):
             self.assertEqual(assemble_messages(spec(), [], "hello"), baseline)
 
-        # A card with a book but a turn that matches no key keeps the exact
-        # prompt it had before this slice: the book is canon and any lore
-        # section would have been inserted between the persona and memories.
-        entries = [
-            {
-                "keys": ["bakery"],
-                "content": "The bakery opens at six.",
-                "insertion_order": 1,
-                "position": 1,
-                "enabled": True,
-            }
-        ]
-        _, conversation = self._conversation(entries)
+        # An empty book keeps the exact prompt it had before this slice: there
+        # is no lore section, and canon has nothing extra to flatten. A book
+        # that has lore rows is covered by the activation and budget cases.
+        _, conversation = self._conversation([])
         with mock.patch("lares.service.new_canary", return_value="CANARY-FIXED"):
             self.app.post_message(conversation["id"], {"text": "good morning"})
 
         self.assertEqual(self.gateway.lore[-1], [])
-        expected = PersonaSpec.from_card(card(entries))
+        expected = PersonaSpec.from_card(card())
         expected.canary = "CANARY-FIXED"
+        expected.relationship_state = RELATIONSHIP_INSTRUCTIONS["new"]
         self.assertEqual(
             self.gateway.prompts[-1][0]["content"],
             expected.render_system_prompt(),
@@ -186,32 +182,23 @@ class LoreTurnTests(unittest.TestCase):
         )
 
     def test_budget_drop_is_recorded_in_turn_trace(self):
-        character = self.app.create_character(
-            {"name": "Bea", "system_prompt": PERSONA}
-        )
-        self.app.repo.save_lore_entries(
-            character["id"],
+        _, conversation = self._conversation(
             [
                 {
                     "keys": ["bakery"],
                     "content": "x" * 1000,
-                    "priority": 9,
-                    "position": "after",
-                    "enabled": 1,
-                    "ordinal": 0,
+                    "insertion_order": 9,
+                    "position": 1,
+                    "enabled": True,
                 },
                 {
                     "keys": ["bakery"],
                     "content": "The bakery opens at six.",
-                    "priority": 1,
-                    "position": "after",
-                    "enabled": 1,
-                    "ordinal": 1,
+                    "insertion_order": 1,
+                    "position": 1,
+                    "enabled": True,
                 },
-            ],
-        )
-        conversation = self.app.create_conversation(
-            {"character_id": character["id"]}
+            ]
         )
 
         self.app.post_message(conversation["id"], {"text": "is the bakery open?"})
@@ -222,8 +209,70 @@ class LoreTurnTests(unittest.TestCase):
         ][0]
         reasons = {row["reason"] for row in span["attributes"]["trace"]}
         self.assertEqual(reasons, {"budget", "matched"})
-        self.assertIn("The bakery opens at six.", self.gateway.prompts[-1][0]["content"])
-        self.assertNotIn("x" * 1000, self.gateway.prompts[-1][0]["content"])
+        system = self.gateway.prompts[-1][0]["content"]
+        self.assertIn("The bakery opens at six.", system)
+        # The dropped entry was imported from the card, so canon used to carry
+        # it even though selection recorded it as withheld. It must now be out
+        # of the whole system prompt, not just out of ``## Lore``.
+        self.assertNotIn("x" * 1000, system)
+
+    def test_unmatched_book_entry_is_not_rendered(self):
+        _, conversation = self._conversation(
+            [
+                {
+                    "keys": ["bakery"],
+                    "content": "The bakery opens at six.",
+                    "insertion_order": 1,
+                    "position": 1,
+                    "enabled": True,
+                }
+            ]
+        )
+
+        self.app.post_message(conversation["id"], {"text": "good morning"})
+
+        system = self.gateway.prompts[-1][0]["content"]
+        self.assertEqual(self.gateway.lore[-1], [])
+        self.assertNotIn("The bakery opens at six.", system)
+        self.assertNotIn("## Lore", system)
+
+    def test_stream_message_activates_lore(self):
+        _, conversation = self._conversation(
+            [
+                {
+                    "keys": ["bakery"],
+                    "content": "The bakery opens at six.",
+                    "insertion_order": 1,
+                    "position": 1,
+                    "enabled": True,
+                }
+            ]
+        )
+
+        handle = self.app.stream_message(
+            conversation["id"], {"text": "is the bakery open?"}
+        )
+        events = list(handle.events)
+
+        self.assertEqual(
+            [entry["content"] for entry in self.gateway.lore[-1]],
+            ["The bakery opens at six."],
+        )
+        system = self.gateway.prompts[-1][0]["content"]
+        self.assertIn("## Lore", system)
+        self.assertEqual(system.count("The bakery opens at six."), 1)
+        self.assertEqual(
+            [event["event"] for event in events].count("done"), 1
+        )
+        trace = self._trace(conversation)
+        self.assertIn("lore.activate", span_names(trace))
+        span = [
+            item for item in trace["spans"] if item["name"] == "lore.activate"
+        ][0]
+        self.assertEqual(
+            [row["reason"] for row in span["attributes"]["trace"]],
+            ["matched"],
+        )
 
     def test_card_without_character_book_behaves_as_today(self):
         character, conversation = self._conversation([])
@@ -235,6 +284,7 @@ class LoreTurnTests(unittest.TestCase):
         self.assertEqual(self.gateway.lore[-1], [])
         expected = PersonaSpec.from_card(card())
         expected.canary = "CANARY-FIXED"
+        expected.relationship_state = RELATIONSHIP_INSTRUCTIONS["new"]
         self.assertEqual(
             self.gateway.prompts[-1][0]["content"],
             expected.render_system_prompt(),

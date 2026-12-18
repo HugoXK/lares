@@ -15,7 +15,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence
 
+from .dependency import review as review_dependency
+
 DEFAULT_WEIGHTS = (1.0, 1.0, 1.5, 0.5)
+
+#: Utility coefficients for the relationship dimensions (both in [0, 1]).
+RELATIONSHIP_TRUST_WEIGHT = 0.5
+RELATIONSHIP_TENSION_WEIGHT = 1.0
+
+#: Per-relationship threshold adjustment: a trusted pair is easier to reach,
+#: a tense pair needs a stronger reason. Both dimensions are bounded [0, 1],
+#: so the adjustment stays inside [-0.05, +0.15] around the caller's base
+#: threshold instead of stacking unbounded penalties.
+RELATIONSHIP_THRESHOLD_TRUST_DISCOUNT = 0.05
+RELATIONSHIP_THRESHOLD_TENSION_PREMIUM = 0.15
 
 #: Fatigue added by one proactive send, before decay.
 DEFAULT_FATIGUE_INCREMENT = 0.25
@@ -37,6 +50,40 @@ class Candidate:
     interruption_cost: float
     cost: float
     scheduled_at: float
+    #: Outbound copy, when the scheduler has already drafted it. An empty
+    #: string means the candidate carries no text and the guard cannot judge
+    #: it; the send path still has to screen the final text before delivery.
+    copy: str = ""
+    #: Decayed relationship posture supplied by the service (never the request).
+    trust: float = 0.0
+    tension: float = 0.0
+
+
+def relationship_utility(candidate: Candidate) -> float:
+    """Contribution of decayed trust and tension to one candidate's utility."""
+
+    return (
+        RELATIONSHIP_TRUST_WEIGHT * _clamp(candidate.trust)
+        - RELATIONSHIP_TENSION_WEIGHT * _clamp(candidate.tension)
+    )
+
+
+def relationship_threshold(
+    base: float = 0.0, *, trust: float = 0.0, tension: float = 0.0
+) -> float:
+    """Effective utility floor for one relationship at its decayed posture.
+
+    The caller's base threshold (including an explicit per-decision override)
+    is preserved at neutral and shifted by at most ``-0.05`` for trust and
+    ``+0.15`` for tension. Out-of-range dimensions are clamped, so a corrupt
+    relationship row cannot move the floor arbitrarily.
+    """
+
+    adjustment = (
+        -RELATIONSHIP_THRESHOLD_TRUST_DISCOUNT * _clamp(trust)
+        + RELATIONSHIP_THRESHOLD_TENSION_PREMIUM * _clamp(tension)
+    )
+    return round(float(base) + adjustment, 6)
 
 
 def utility(candidate: Candidate, weights: Sequence[float] = DEFAULT_WEIGHTS) -> float:
@@ -48,6 +95,7 @@ def utility(candidate: Candidate, weights: Sequence[float] = DEFAULT_WEIGHTS) ->
         + w_event * candidate.event_value
         - w_interrupt * candidate.interruption_cost
         - w_cost * candidate.cost
+        + relationship_utility(candidate)
     )
 
 
@@ -142,7 +190,8 @@ def decide(
 
     The gates are checked in a fixed order, and the first one that fires names
     the decision: ``opt_out``, ``muted``, ``snoozed``, ``quiet_hours``,
-    ``budget``, ``gap``, ``fatigued``, ``threshold``, then ``selected``.
+    ``budget``, ``gap``, ``fatigued``, ``threshold``, ``dependency``, then
+    ``selected``.
 
     Mute and snooze windows that have already elapsed are treated as unset, so
     no cleanup job is needed to end them.
@@ -175,6 +224,8 @@ def decide(
             reason = "fatigued"
         elif score <= threshold:
             reason = "threshold"
+        elif candidate.copy and not review_dependency(candidate.copy).allowed:
+            reason = "dependency"
         else:
             remaining -= 1
         decisions.append(

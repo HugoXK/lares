@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 from lares import cli
+from lares.auth import reset_principal, set_principal
 from lares.config import Config
+from lares.errors import ApiError
 from lares.factory import build_repository
 from lares.memory import new_memory
 from lares.repository import SCHEMA_VERSION, SqliteRepository
@@ -759,6 +761,7 @@ class MemoryWhyCliTests(unittest.TestCase):
         self.assertIn("turn         1", output)
         self.assertIn(self.conversation_id, output)
         self.assertIn("preference", output)
+        self.assertNotIn("fixture", output)
 
     def test_a_manual_relic_reports_manual_instead_of_a_turn(self):
         code, output, _ = self._run(["memory", "why", self.manual.id])
@@ -782,6 +785,190 @@ class MemoryWhyCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(output, "")
         self.assertIn("not_found", err)
+
+
+class MemoryShareServiceTests(unittest.TestCase):
+    """``App.grant/revoke/list_memory_shares`` contract (#617).
+
+    Covers both the service layer and the ``lares memory shares`` CLI surface
+    that this slice adds, so the class carries the small CLI harness too.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        self.repository = SqliteRepository(self.path)
+        self.addCleanup(self.repository.close)
+        self.app = App(repository=self.repository)
+        self.character = self.app.create_character({"name": "Ada"})
+        self.relic = new_memory(
+            "preference",
+            "the user drinks tea",
+            meta={"character_id": self.character["id"], "user_id": "u1"},
+        )
+        self.repository.save_memory(self.relic)
+
+    def _grant(self):
+        return self.app.grant_memory_share(
+            self.relic.id, self.character["id"]
+        )
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_grant_lists_the_share_for_the_subject(self):
+        result = self._grant()
+        self.assertEqual(result["share"]["grantee_id"], self.character["id"])
+        self.assertEqual(result["share"]["granted_by"], "operator")
+        listed = self.app.list_memory_shares("u1")
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["shares"][0]["memory_id"], self.relic.id)
+        self.assertEqual(self.app.list_memory_shares("u2")["count"], 0)
+
+    def test_an_operator_omitting_the_subject_sees_the_tenant(self):
+        # #702 F1: a static/admin principal carries ``sub='service'``; omitting
+        # the argument must still mean "the tenant", not "the operator's own".
+        self._grant()
+        token = set_principal(
+            {
+                "sub": "service",
+                "mode": "static",
+                "roles": ["admin"],
+                "tenant_id": "default",
+            }
+        )
+        try:
+            listed = self.app.list_memory_shares()
+            named = self.app.list_memory_shares("u1")
+            elsewhere = self.app.list_memory_shares("u2")
+        finally:
+            reset_principal(token)
+        self.assertIsNone(listed["user_id"])
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["shares"][0]["memory_id"], self.relic.id)
+        self.assertEqual(named["count"], 1)
+        self.assertEqual(elsewhere["count"], 0)
+
+    def test_a_member_without_an_argument_lists_only_its_own_subject(self):
+        self._grant()
+        token = set_principal({"sub": "u2", "mode": "session", "roles": []})
+        try:
+            listed = self.app.list_memory_shares()
+        finally:
+            reset_principal(token)
+        self.assertEqual(listed["user_id"], "u2")
+        self.assertEqual(listed["count"], 0)
+
+    def test_the_tenant_listing_reads_no_relic_one_by_one(self):
+        # #702 F4: the subject filter must not be an N+1 over the shares.
+        self._grant()
+        token = set_principal(
+            {
+                "sub": "service",
+                "mode": "static",
+                "roles": ["admin"],
+                "tenant_id": "default",
+            }
+        )
+        try:
+            with patch.object(
+                self.repository,
+                "get_memory",
+                side_effect=AssertionError("per-share relic read"),
+            ):
+                listed = self.app.list_memory_shares()
+        finally:
+            reset_principal(token)
+        self.assertEqual(listed["count"], 1)
+
+    def test_revoke_removes_the_share_and_keeps_the_relic(self):
+        self._grant()
+        result = self.app.revoke_memory_share(
+            self.relic.id, self.character["id"]
+        )
+        self.assertTrue(result["revoked"])
+        self.assertEqual(self.app.list_memory_shares("u1")["count"], 0)
+        self.assertIsNotNone(
+            self.repository.get_memory(self.relic.id, tenant_id="default")
+        )
+        self.assertFalse(
+            self.app.revoke_memory_share(
+                self.relic.id, self.character["id"]
+            )["revoked"]
+        )
+
+    def test_revoking_an_unknown_relic_is_404(self):
+        # #702 F3: same answer as grant, instead of a silent ``revoked: False``.
+        with self.assertRaises(ApiError) as raised:
+            self.app.revoke_memory_share("mem_absent", self.character["id"])
+        self.assertEqual(raised.exception.status, 404)
+
+    def test_grant_over_another_subjects_relic_is_403(self):
+        token = set_principal({"sub": "u2", "mode": "session", "roles": []})
+        try:
+            with self.assertRaises(ApiError) as raised:
+                self._grant()
+        finally:
+            reset_principal(token)
+        self.assertEqual(raised.exception.status, 403)
+
+    def test_grant_to_a_foreign_character_is_404(self):
+        token = set_principal({"tenant_id": "beta"})
+        try:
+            foreign = self.app.create_character({"name": "Beta"})
+        finally:
+            reset_principal(token)
+        with self.assertRaises(ApiError) as raised:
+            self.app.grant_memory_share(self.relic.id, foreign["id"])
+        self.assertEqual(raised.exception.status, 404)
+
+
+    def test_cli_grant_and_revoke_round_trip(self):
+        code, output, err = self._run(
+            [
+                "memory", "shares", "grant",
+                "--memory", self.relic.id,
+                "--character", self.character["id"],
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            json.loads(output)["share"]["grantee_id"], self.character["id"]
+        )
+        code, output, err = self._run(
+            [
+                "memory", "shares", "revoke",
+                "--memory", self.relic.id,
+                "--character", self.character["id"],
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(output)["revoked"])
+        self.assertIsNotNone(
+            self.repository.get_memory(self.relic.id, tenant_id="default")
+        )
+
+    def test_cli_lists_a_grant_and_the_help_names_three_actions(self):
+        self.app.grant_memory_share(self.relic.id, self.character["id"])
+        code, output, err = self._run(
+            ["memory", "shares", "list", "--user", "u1", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(output)["shares"][0]["memory_id"], self.relic.id)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with self.assertRaises(SystemExit) as raised:
+                cli.main(["memory", "shares", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("{list,grant,revoke}", out.getvalue())
 
 
 class MemoryBulkCliTests(unittest.TestCase):
@@ -1249,3 +1436,156 @@ class CliOutputEscapingTests(unittest.TestCase):
         expected = json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n"
         self.assertEqual(output, expected)
         self.assertEqual(json.loads(output)["text"], _FORGED_MEMORY_TEXT)
+
+
+class AuditToolsCliTests(unittest.TestCase):
+    """``lares audit tools --turn`` reads the tool_call journal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        repo = SqliteRepository(self.path)
+        for turn, decision in ((1, "written"), (2, "rejected")):
+            repo.append_event(
+                {
+                    "type": "tool_call",
+                    "session_id": "conv_audit",
+                    "payload": {
+                        "tool": "write",
+                        "turn": turn,
+                        "decision": decision,
+                        "call_id": "call_%d" % turn,
+                        "argument_hash": "a" * 64,
+                        "latency_ms": 1.5,
+                        "memory_ids": ["mem_%d" % turn],
+                        "reason": "ok",
+                    },
+                    "created_at": 10.0 + turn,
+                }
+            )
+        repo.close()
+
+    def _run(self, argv):
+        buffer = io.StringIO()
+        with patch.dict(
+            os.environ, {"LARES_DATABASE_URL": "sqlite:///" + self.path}, clear=False
+        ), contextlib.redirect_stdout(buffer):
+            code = cli.main(argv)
+        return code, buffer.getvalue()
+
+    def test_lists_only_the_requested_turn(self):
+        code, output = self._run(["audit", "tools", "--turn", "conv_audit:1"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("call_1", output)
+        self.assertIn("mem_1", output)
+        self.assertIn("a" * 16, output)
+        self.assertNotIn("call_2", output)
+
+    def test_json_reports_the_hash_and_decision(self):
+        code, output = self._run(
+            ["audit", "tools", "--turn", "conv_audit:2", "--json"]
+        )
+        self.assertEqual(code, 0, output)
+        call = json.loads(output)["calls"][0]
+        self.assertEqual((call["decision"], call["call_id"]), ("rejected", "call_2"))
+        self.assertEqual(call["argument_hash"], "a" * 64)
+
+    def test_a_malformed_turn_exits_2(self):
+        code, _ = self._run(["audit", "tools", "--turn", "nope"])
+        self.assertEqual(code, 2)
+
+    def test_a_non_positive_limit_is_refused(self):
+        for value in ("0", "-3"):
+            code, output = self._run(
+                ["audit", "tools", "--turn", "conv_audit:1", "--limit", value]
+            )
+            self.assertEqual(code, 2, output)
+
+    def test_the_limit_caps_rows_after_the_turn_filter(self):
+        repo = SqliteRepository(self.path)
+        repo.append_event(
+            {
+                "type": "tool_call",
+                "session_id": "conv_audit",
+                "payload": {
+                    "tool": "correct",
+                    "turn": 1,
+                    "decision": "written",
+                    "call_id": "call_1b",
+                    "argument_hash": "d" * 64,
+                    "latency_ms": 1.0,
+                    "memory_ids": ["mem_1b"],
+                    "reason": "ok",
+                },
+                "created_at": 30.0,
+            }
+        )
+        repo.close()
+        code, output = self._run(
+            ["audit", "tools", "--turn", "conv_audit:1", "--limit", "1"]
+        )
+        self.assertEqual(code, 0, output)
+        # Rows print oldest first; the limit caps them after the turn filter.
+        self.assertEqual(output.count("conv_audit"), 1, output)
+        self.assertIn("call_1 ", output)
+
+    def test_a_bare_turn_names_each_conversation(self):
+        repo = SqliteRepository(self.path)
+        repo.append_event(
+            {
+                "type": "tool_call",
+                "session_id": "conv_other",
+                "payload": {
+                    "tool": "write",
+                    "turn": 1,
+                    "decision": "written",
+                    "call_id": "call_other",
+                    "argument_hash": "b" * 64,
+                    "latency_ms": 2.5,
+                    "memory_ids": ["mem_other"],
+                    "reason": "ok",
+                },
+                "created_at": 20.0,
+            }
+        )
+        repo.close()
+        code, output = self._run(["audit", "tools", "--turn", "1"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("conv_audit", output)
+        self.assertIn("conv_other", output)
+        self.assertIn("call_other", output)
+        code, output = self._run(["audit", "tools", "--turn", "1", "--json"])
+        calls = json.loads(output)["calls"]
+        self.assertEqual(
+            {call["session_id"] for call in calls}, {"conv_audit", "conv_other"}
+        )
+
+    def test_a_truncated_scan_does_not_claim_the_turn_is_empty(self):
+        repo = SqliteRepository(self.path)
+        for turn in (3, 4):
+            repo.append_event(
+                {
+                    "type": "tool_call",
+                    "session_id": "conv_audit",
+                    "payload": {
+                        "tool": "write",
+                        "turn": turn,
+                        "decision": "written",
+                        "call_id": "call_%d" % turn,
+                        "argument_hash": "c" * 64,
+                        "latency_ms": 1.0,
+                        "memory_ids": [],
+                        "reason": "ok",
+                    },
+                    "created_at": 10.0 + turn,
+                }
+            )
+        repo.close()
+        with patch.object(cli, "TOOL_SCAN_LIMIT", 2):
+            code, output = self._run(
+                ["audit", "tools", "--turn", "conv_audit:1", "--limit", "1"]
+            )
+        self.assertEqual(code, 0, output)
+        self.assertIn("scan truncated", output)
+        self.assertNotIn("no tool calls for turn conv_audit:1\n", output)

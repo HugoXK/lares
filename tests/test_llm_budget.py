@@ -101,7 +101,13 @@ class BudgetWiringTests(unittest.TestCase):
 
         # assemble_messages itself does not open a span; the gateway does. Use it
         # to prove the decision is traced, not just applied.
-        self.assertEqual(roles(messages), ["system", "user"])
+        #
+        # At any budget the persona, the user's turn, and the newest history turn
+        # survive: the last one is the immediate context a continuation has to
+        # see, so it is pinned instead of auctioned, and the overflow is reported
+        # as ``context_over_budget`` rather than silently dropping the prompt.
+        self.assertEqual(roles(messages), ["system", "assistant", "user"])
+        self.assertEqual(messages[-2]["content"], HISTORY[-1]["text"])
         self.assertIn("Mareth", messages[0]["content"], "canon must survive any budget")
         self.assertEqual(messages[-1]["content"], USER_TEXT)
 

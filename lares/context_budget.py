@@ -27,7 +27,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 # Section names, most-stable first: a provider's prompt cache rewards an
 # identical prefix, so the order is fixed rather than taken from dict order.
 SECTION_ORDER = (
-    "system", "persona", "canon", "summaries", "relics", "history", "user",
+    "system", "persona", "canon", "summaries", "relics", "exemplars",
+    "history", "user",
 )
 
 # Sections that may never be dropped, at any budget. Canon and safety live
@@ -273,9 +274,10 @@ def sections_from_turn(
     ``relics`` are ``(id, text, utility)``; ``history`` is ``(role, text)`` in
     oldest-first order, and each turn's utility rises with its recency, so among
     turns of comparable size the oldest is dropped first. The ranking is per
-    token charged, so a much longer recent turn can still lose to a short older
-    one. The caller owns retrieval and formatting; this function only names what
-    may be spent.
+    token charged, so among the older turns a much longer one can lose to a short
+    cheaper turn; the newest turn is pinned and never spent, because it is the
+    immediate context a continuation has to see. The caller owns retrieval and
+    formatting; this function only names what may be spent.
 
     ``max_item_tokens`` caps every relic at that many tokens (``Section.
     max_tokens``), so ``plan()`` truncates one oversized memory instead of
@@ -330,21 +332,27 @@ def sections_from_turn(
                 max_tokens=max_item_tokens,
             )
         )
+    newest = len(history) - 1
     for index, (role, text) in enumerate(history):
         # Oldest first in the input, so utility rises with the index. The auction
-        # ranks by utility per charged token, so this is a preference and not a
-        # guarantee: among turns of comparable size the newest is kept and the
-        # oldest goes first, but a much longer recent turn can lose to a short
-        # older one, because keeping the long turn would spend the whole band's
-        # budget on it. The range stays inside (0, 1], below a summary, so
+        # ranks by utility per charged token, so among the older turns this is a
+        # preference and not a guarantee: a much longer recent turn can lose to a
+        # short older one, because keeping the long turn would spend the whole
+        # band's budget on it. The range stays inside (0, 1], below a summary, so
         # history is still what overflow takes first among the compressible
         # sections.
+        #
+        # The newest turn is the immediate context and is never auctioned away:
+        # ``fit_history`` has kept it since the legacy path, and a continuation
+        # whose partial was dropped here would re-ask "continue from where you
+        # stopped" without the text it is continuing, so the model restarts and
+        # the caller gets ``partial + a whole new answer`` (CR at a82b17dd).
         sections.append(
             Section(
                 name=f"history:{index:04d}",
                 text=f"{role}: {text}" if role else text,
                 utility=(index + 1) / len(history),
-                droppable=True,
+                droppable=index != newest,
             )
         )
     sections.append(Section(name="user", text=user_text, utility=0.0, droppable=False))

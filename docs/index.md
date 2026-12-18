@@ -516,6 +516,7 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares audit mcp` | tool, tenant, latency, and result count for MCP calls |
 | `lares audit memory --user <id>` | every memory edit, deletion, undo, and actor |
 | `lares bench --suite controls` | forget-topic precision, undo, and pattern match gate |
+| `lares bench --suite drift` | injected out-of-character turns: alarm latency, recall, false alarms |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.
@@ -536,6 +537,7 @@ set. A complete commented template lives in [`.env.example`](https://github.com/
 | `LARES_LOG_LEVEL` | `INFO` | log level |
 | `LARES_LOG_JSON` | `true` | structured JSON logs |
 | `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
+| `LARES_MODE` | `single-writer` | writer mode reported by `/ready`; `distributed` needs a repository another process can reach |
 
 ### Auth, tenancy, and the edge
 
@@ -566,6 +568,8 @@ set. A complete commented template lives in [`.env.example`](https://github.com/
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | request timeout, seconds |
 | `LARES_MODEL_MAX_TOKENS` | `2048` | output budget; a cut reply fails as `model_truncated` |
+| `LARES_MODEL_CONTINUATIONS` | `0` | extra calls that finish a cut reply (`0..8`), opt-in |
+| `LARES_MODEL_REQUIRED` | `false` | `1` refuses to start without a provider instead of serving the demo |
 | `LARES_MODEL_RETRIES` | `2` | retries on transient upstream failure |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
@@ -590,6 +594,8 @@ set. A complete commented template lives in [`.env.example`](https://github.com/
 | `LARES_TRACE_SAMPLE_RATE` | `1.0` | export/sample rate; errors and slow spans always export |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | extra PII regexes for span attributes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_VOICE_EXEMPLAR_CHARACTERS` | unset | character ids reviewed for prompt voice exemplars; empty is prompt-only |
+| `LARES_VOICE_EXEMPLAR_MAX_TOKENS` | `256` | cap for the rendered exemplar blocks of one turn |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune old events/jobs; `0` disables |
@@ -673,7 +679,7 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | POST | `/v1/memories/undo` | restore a soft delete inside the 24-hour window |
 | GET / POST | `/v1/memories/do-not-remember` | list or add write-admission rules |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove a rule |
-| GET | `/v1/relationships/:characterId` | affinity and level |
+| GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history |
 | GET | `/v1/events` | life-log events (`session_id`, `limit`) |
@@ -829,6 +835,27 @@ Report a vulnerability privately — please do not open a public issue. See
 - **Capacity smoke**: `make load` reports rps and p50/p95/p99 with no third-party
   client. Disable the rate limit for capacity runs.
 
+### Kubernetes (Helm)
+
+The chart runs the API, a worker, and a migration hook against an existing
+Secret; it never templates secret values.
+
+```bash
+kubectl create secret generic lares-secrets \
+  --from-literal=database-url='postgresql://lares:...' \
+  --from-literal=auth-secret="$(openssl rand -hex 32)"
+helm upgrade --install lares deploy/helm/lares \
+  --set image.tag=0.1.0 \
+  --set existingSecret=lares-secrets
+```
+
+`existingSecretKeys` maps `databaseUrl`, `authSecret`, and an optional
+`modelApiKey` to key names in that Secret. The migration Job is a
+`pre-install,pre-upgrade` hook with `backoffLimit: 0`, so a failed migration
+stops the rollout instead of retrying over a half-applied schema. Probes,
+PDB, and upgrade/rollback are documented in
+[`docs/OPERATIONS.md`](OPERATIONS.md#kubernetes-helm).
+
 Full configuration, runbook, and scaling notes:
 [`docs/OPERATIONS.md`](OPERATIONS.md).
 
@@ -910,6 +937,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | [`docs/MCP.md`](MCP.md) | MCP stdio transport, tools, resources, audit |
 | [`docs/SDK.md`](SDK.md) | Python SDK: install, auth, streaming, errors, drift check |
 | [`docs/OPERATIONS.md`](OPERATIONS.md) | configuration, Docker, Postgres, runbook |
+| [`docs/COMPLIANCE.md`](COMPLIANCE.md) | signed safety-policy pack: artifacts, gate, verification |
 | [`docs/COMPANIONBENCH.md`](COMPANIONBENCH.md) | checks, thresholds, judge port |
 | [`docs/ROADMAP.md`](ROADMAP.md) | phases, gates, budget, risks |
 
