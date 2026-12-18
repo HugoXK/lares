@@ -59,7 +59,9 @@ quote-style = "double"
 lares = [
     "py.typed",
     "openapi.json",
+    "calibration/*.json",
     "adversarial_cases.json",
+    "media_cases.json",
     "policies/*.json",
     "web/*.html",
     "web/*.css",

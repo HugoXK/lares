@@ -37,6 +37,10 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
 | GET | `/v1/characters/:id` | character summary + persona detail |
+| PATCH | `/v1/characters/:id` | edit a Lar or its `drift_threshold`; contradictory canon returns 422 `canon_conflict` with `rule_ids` |
+| GET | `/v1/characters/:id/experiments` | admin: list immutable persona experiment definitions (paginated) |
+| POST | `/v1/characters/:id/experiments` | admin: define a persona experiment (idempotent; audited) |
+| GET | `/v1/characters/:id/experiments/:name/exposures` | admin: list one experiment's exposure ledger (paginated) |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
@@ -47,14 +51,16 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
-| POST | `/v1/conversations` | start a conversation |
+| POST | `/v1/conversations` | start a conversation; optional `experiment` pins the assigned arm and logs an exposure |
 | GET | `/v1/conversations/:id` | conversation summary |
 | GET | `/v1/conversations/:id/messages` | message history; `receipts=1` attaches the retrieval receipt behind each assistant turn |
-| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction |
+| POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction; optional `scene` tag selects voice exemplars |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming optional) |
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
+| POST | `/v1/conversations/:id/persona` | switch persona version (compare-and-set, audited) |
+| POST | `/v1/characters/:id/persona/upgrade` | preview or apply a bulk persona upgrade with a signed token |
 | PATCH | `/v1/memories/:id` | correct a relic (supersede) |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |
@@ -68,7 +74,8 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/memories/do-not-remember` | list do-not-remember admission rules |
 | POST | `/v1/memories/do-not-remember` | add an admission rule |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove an admission rule |
-| GET | `/v1/relationships/:characterId` | affinity and level |
+| GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
+| GET | `/v1/worlds/:worldId/facts` | operator read: one world's facts in timeline order with visibility and validity window |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
 | GET | `/v1/events` | life-log events; `session_id=`, `limit=` |
@@ -82,7 +89,25 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/dsar/:userId/erase` | hard-delete all stored data for a user (owner/admin) |
 | POST | `/v1/maintenance/run` | run one decay + consolidation pass (admin) |
 | POST | `/v1/maintenance/schedule` | enqueue maintenance on the job queue (admin) |
+| GET | `/v1/media/reviews` | review queue: quarantined assets, or `state=rejected`; `queue=`, `limit=` |
+| POST | `/v1/media/reviews/:assetId` | reviewer decision (`approved`/`rejected`); the loser of a race gets 409 |
 
+
+### Media review
+
+Uploads land in `quarantined` and only an `approved` asset serves bytes. A
+decision is a **human override of the scanner verdict**, not a second opinion on
+it: an asset the scanner quarantined can be approved, and a rejected asset stays
+reviewable (`GET /v1/media/reviews?state=rejected` lists them). The scanner's
+`scan_labels` remain on the asset as the record of what was overridden, and each
+decision appends one immutable `media_reviews` row carrying its `decision_id`;
+the queue never returns `content_base64`.
+
+The decision is applied by a conditional store transition rather than by writing
+back the row that was read: of two interleaved decisions exactly one moves the
+asset out of `quarantined`/`rejected`, the other answers `409` and writes no
+review row. A single asset therefore never accumulates two contradictory
+decisions.
 
 ## Memory writes and retrieval
 
@@ -406,6 +431,10 @@ session. The endpoint is not an anonymous login form.
 - Characters and conversations are tenant-scoped. A cross-tenant read returns
   `404`, not `403`, so existence is not leaked.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.
+- `GET /v1/worlds/:worldId/facts` is an operator read: a session needs the
+  `admin` role and an API key needs the `world:read` scope (or `admin`). It
+  returns `private` and `secret` fact text, and a world in another tenant is
+  `404`, not `403`, so existence is not leaked.
 - `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role;
   the `auth.session.issued` class is operator-only.
 
@@ -851,13 +880,17 @@ before parsing JSON.
 | `billing.webhook` | A provider billing webhook was processed. |
 | `budget.rejected` | A turn was rejected by a budget policy. |
 | `conversation.branched` | A conversation was branched. |
+| `conversation.persona.upgraded` | A conversation switched persona version. |
 | `conversation.rolled_back` | A conversation was rolled back to an earlier turn. |
+| `crisis.acknowledged` | An operator marked a crisis escalation handled. |
+| `crisis.escalated` | A self-harm turn was routed to crisis resources. |
 | `decision.recorded` | An explicit decision was recorded. |
 | `dsar.erased` | A data-subject erasure request completed. |
 | `extraction.applied` | An extraction plan was applied to memory. |
 | `maintenance.applied` | A scheduled maintenance run completed. |
 | `mcp.tool.called` | An MCP tool call was served. |
 | `media.scanned` | A scanner verdict was stored for a media asset. |
+| `media.reviewed` | A reviewer approved or rejected a media asset. |
 | `media.uploaded` | Media bytes were stored in quarantine. |
 | `memory.bulk_deleted` | A confirmed bulk delete tombstoned (or purged) memories. |
 | `memory.bulk_updated` | A signed bulk token updated memories. |
@@ -878,6 +911,7 @@ before parsing JSON.
 | `message.assistant` | An assistant message was generated. |
 | `message.regenerated` | An assistant message was regenerated. |
 | `message.user` | A user message was accepted. |
+| `persona.drift` | A character's reply style crossed the drift alarm threshold. |
 | `replay.committed` | An operator committed a stored-turn replay. |
 | `residency.rejected` | An explicit cross-region write was refused. |
 | `security.critical` | A security invariant, such as canary secrecy, was violated. |

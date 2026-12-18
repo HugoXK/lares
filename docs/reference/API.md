@@ -71,6 +71,45 @@ Repository statistics for operators
 
 **Responses**: `200`
 
+## POST /v1/media
+
+Upload media into quarantine
+
+Stores the asset as quarantined and enqueues a media_scan job; bytes are not served until a scan and, if needed, a reviewer approve them.
+
+**Responses**: `202`, `400`, `413`, `415`, `422`
+
+## GET /v1/media/{assetId}
+
+Fetch approved media bytes
+
+**Parameters**
+
+- `assetId` in `path` (required)
+
+**Responses**: `200`, `404`, `409`
+
+## GET /v1/media/reviews
+
+List quarantined assets awaiting review
+
+**Parameters**
+
+- `queue` in `query`
+- `limit` in `query`
+
+**Responses**: `200`, `403`
+
+## POST /v1/media/reviews/{assetId}
+
+Approve or reject a quarantined asset
+
+**Parameters**
+
+- `assetId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`, `409`
+
 ## GET /v1/characters
 
 List Lares
@@ -98,6 +137,55 @@ Character summary
 
 **Responses**: `200`, `404`
 
+## PATCH /v1/characters/{characterId}
+
+Edit a Lar
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`, `422`
+
+## GET /v1/characters/{characterId}/experiments
+
+List persona experiments
+
+Admin-only. One character's immutable experiment definitions in creation order.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
+
+## POST /v1/characters/{characterId}/experiments
+
+Define a persona experiment
+
+Admin-only. Idempotent for an identical definition; changing arms or salt under the same name answers 409. Every arm names a persona version owned by the character.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `201`, `400`, `403`, `404`, `409`
+
+## GET /v1/characters/{characterId}/experiments/{experimentName}/exposures
+
+List persona experiment exposures
+
+Admin-only. One experiment's exposure ledger in creation order.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+- `experimentName` in `path` (required)
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `403`, `404`
+
 ## GET /v1/characters/{characterId}/memories
 
 List relics
@@ -123,6 +211,18 @@ Write one relic with turn provenance
 - `characterId` in `path` (required)
 
 **Responses**: `201`, `400`, `404`
+
+## POST /v1/characters/{characterId}/persona/upgrade
+
+Preview or apply a bulk persona upgrade
+
+Without token, previews every conversation of this character whose pin differs from persona_version_id and returns a signed token (writes nothing); with token, atomically upgrades exactly the previewed pins or returns 409 preview_stale with no partial write and audits decision.recorded plus one conversation.persona.upgraded per conversation.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`
 
 ## GET /v1/conversations
 
@@ -205,6 +305,16 @@ Rollback to a turn
 
 **Responses**: `200`
 
+## POST /v1/conversations/{conversationId}/persona
+
+Switch conversation persona version
+
+**Parameters**
+
+- `conversationId` in `path` (required)
+
+**Responses**: `200`
+
 ## PATCH /v1/memories/{memoryId}
 
 Correct a relic
@@ -239,12 +349,13 @@ Returns the relic's kind, text and scope plus the turn that produced it: source_
 
 ## GET /v1/relationships/{characterId}
 
-Affinity and level
+Relationship state, decayed view, and recent events
 
 **Parameters**
 
 - `characterId` in `path` (required)
 - `user_id` in `query`
+- `limit` in `query`
 
 **Responses**: `200`
 
@@ -660,4 +771,26 @@ Forget a relic as an agent tool
 Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.
 
 **Responses**: `200`, `400`, `403`
+
+## GET /v1/worlds/{worldId}/facts
+
+One world's facts for the caller's tenant (operator read)
+
+**Parameters**
+
+- `worldId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
+
+## POST /v1/scenes/{sceneId}/turns
+
+Run a scene turn
+
+Selects the next speaker with the scene turn policy and runs one turn. The reply carries the selected speaker, the participant list and the scene turn policy; the shared transcript stores the speaker on every message.
+
+**Parameters**
+
+- `sceneId` in `path` (required)
+
+**Responses**: `200`, `400`, `402`, `403`, `404`
 

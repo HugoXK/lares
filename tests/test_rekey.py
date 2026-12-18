@@ -116,8 +116,9 @@ def message(message_id, conversation_id, text):
 
 class RekeyTests(unittest.TestCase):
     def setUp(self):
-        self.path = tempfile.mktemp(suffix=".db")
-        self.addCleanup(lambda: os.path.exists(self.path) and os.unlink(self.path))
+        self.directory = tempfile.mkdtemp(prefix="lares-rekey-")
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.path = os.path.join(self.directory, "rekey.db")
         self.keyring = FakeKeyring()
         self.old = self.keyring.create("acme")
         self.keyring.create("globex")

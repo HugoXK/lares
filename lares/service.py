@@ -48,6 +48,7 @@ from .age import AgeGateRefused
 from .atrest import AT_REST_ENV
 from .atrest import OFF as AT_REST_OFF
 from .atrest import SEAL as AT_REST_SEAL
+from .audit import ledger_token, ledger_token_or_none
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -98,7 +99,8 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
-from .crisis import SUPPORT_REPLY
+from .crisis import EVENT_TYPE as CRISIS_EVENT_TYPE
+from .crisis import SUPPORT_REPLY, escalation_payload
 from .crisis import classify as classify_crisis
 from .crisis import reply_for as crisis_reply
 from .crypto import INSECURE_KEYS_ENV
@@ -118,10 +120,18 @@ from .episodes import (
 from .errors import (
     ApiError,
     BadRequest,
+    Conflict,
     Forbidden,
     LaresError,
     NotFound,
     Unauthorized,
+)
+from .experiments import (
+    ASSIGNMENT_ALGORITHM,
+    EXPERIMENT_VERSION,
+    ExperimentError,
+    assignment_record,
+    parse_experiment,
 )
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
@@ -133,7 +143,16 @@ from .grounding import (
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .keyring import KEY_DIR_ENV, Keyring
-from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .llm import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    VOICE_EXEMPLAR_K,
+    DeterministicGateway,
+    ModelGateway,
+    capture_lore,
+    voice_exemplar_cost,
+    world_fact_cost,
+    world_fact_header_cost,
+)
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
@@ -143,6 +162,8 @@ from .maintenance import (
 )
 from .media import (
     QUARANTINED,
+    REJECTED,
+    REVIEW_QUEUES,
     UNKNOWN,
     MediaPolicy,
     MediaRefused,
@@ -150,6 +171,7 @@ from .media import (
     content_digest,
     retention_deadline,
     scan_asset,
+    state_after_review,
     state_after_scan,
 )
 from .memory import (
@@ -195,16 +217,22 @@ from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import (
     MAX_CANON_REPAIRS,
     MAX_REPAIR_RULES,
+    CanonConflict,
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    load_drift,
+    record_drift_reply,
+    relationship_trace_attributes,
+    render_relationship_state,
     repair_spec,
     score_reply,
+    set_drift_threshold,
     validate_reply,
 )
 from .pii import detect as detect_pii
 from .planner import plan as plan_proactive
-from .proactive import Candidate
+from .proactive import Candidate, relationship_threshold, relationship_utility
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
 from .promptguard import (
@@ -214,9 +242,24 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
+from .relationship_acts import (
+    DIALOGUE_ACT_POLICY_VERSION,
+    classify_dialogue_act,
+)
+from .relationship_policy import RELATIONSHIP_POLICY_VERSION
+from .relationships import (
+    DEFAULT_EVENT_LIMIT,
+    RelationshipQueryError,
+    check_event_limit,
+    relationship_view,
+)
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
+    PersonaExperimentConflict,
+    PersonaExperimentNotFound,
+    PersonaExposureConflict,
+    PersonaVersionNotFound,
     Repository,
 )
 from .residency import ResidencyPolicy, request_region
@@ -227,8 +270,10 @@ from .restraint import entries_from_rows as restraint_entries
 from .restraint import evaluate as restraint_evaluate
 from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
+from .scenes import select_speaker
 from .store import API_KEY_COLUMNS, touch_last_used
 from .tracing import (
+    MAX_LIST_ITEMS,
     TraceCollector,
     capture_trace,
     current_collector,
@@ -258,6 +303,7 @@ from .validation import (
     validate_card,
 )
 from .webhooks import enqueue_event_deliveries
+from .worldguard import StreamScanner, scan_reply
 
 # #67: how long a resolved flag value is trusted. One second is short enough that
 # a flip is visible to the next request and long enough that a hot path does not
@@ -318,6 +364,11 @@ POLICY_FALLBACK_REPLY = (
 )
 
 STREAM_ERROR_REPLY = "I lost my thread for a moment. Say that again?"
+
+# #30: the output-side knowledge guard. ``off`` never reads the hidden set,
+# ``audit`` records the decision and delivers, ``block`` withholds a reply that
+# states a fact the character may not know.
+WORLD_SPOILER_MODES = ("off", "audit", "block")
 
 # A chat response never carries the internal ranking row verbatim (#255).
 PUBLIC_CITATION_FIELDS = (
@@ -452,6 +503,9 @@ BULK_PREVIEW_DIFFS = 50
 BULK_CONFIRM_TTL = 300
 BULK_PATCH_FIELDS = ("text", "importance", "pinned")
 BULK_OPERATIONS = ("patch", "delete")
+CHARACTER_EDIT_POLICY = "character-edit"
+CHARACTER_EDIT_POLICY_VERSION = "character-edit/1"
+PERSONA_BULK_MAX = 200
 
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
@@ -482,6 +536,9 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "characters", "{character_id}", "experiments"),
+    ("v1", "characters", "{character_id}", "persona", "upgrade"),
+    ("v1", "characters", "{character_id}", "experiments", "{experiment_name}", "exposures"),
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
@@ -495,6 +552,8 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "conversations", "{conversation_id}", "regenerate"),
     ("v1", "conversations", "{conversation_id}", "branch"),
     ("v1", "conversations", "{conversation_id}", "rollback"),
+    ("v1", "conversations", "{conversation_id}", "persona"),
+    ("v1", "scenes", "{scene_id}", "turns"),
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
@@ -511,6 +570,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "maintenance", "run"),
     ("v1", "maintenance", "schedule"),
     ("v1", "relationships", "{user_id}"),
+    ("v1", "worlds", "{world_id}", "facts"),
     ("v1", "proactive"),
     ("v1", "proactive", "decide"),
     ("v1", "events"),
@@ -521,6 +581,10 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "moderation", "block"),
     ("v1", "moderation", "logs"),
     ("v1", "turns", "{turn_id}", "trace"),
+    ("v1", "media"),
+    ("v1", "media", "{asset_id}"),
+    ("v1", "media", "reviews"),
+    ("v1", "media", "reviews", "{asset_id}"),
     ("v1", "turns", "{turn_id}", "retrieval"),
     ("v1", "webhooks", "{provider}"),
 )
@@ -681,6 +745,16 @@ def safety_refusal_inputs(
 
 LOGGER = logging.getLogger("lares.service")
 
+# #47: existing event types whose payload already carries ids and metadata,
+# never message text. The ledger chains these without changing any
+# ``append_event`` caller; widening the set is a follow-up card.
+AUDITED_EVENT_TYPES = frozenset({"billing.webhook"})
+
+#: Authentication failed before a tenant was established, so the chain cannot
+#: name the principal's tenant. A single explicit sentinel keeps those failures
+#: out of a real tenant's chain instead of guessing from an unverified token.
+UNAUTHENTICATED_TENANT = "unauthenticated"
+
 #: How long an empty ``api_keys`` table is remembered before the server probes
 #: again (#283). Authentication has to switch on when the first key is minted,
 #: without paying a count query on every request of a deployment that never
@@ -702,6 +776,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "media"), "media:write"),
     ("GET", ("v1", "media", "*"), "media:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
+    ("POST", ("v1", "characters", "*", "persona", "upgrade"), "chat:write"),
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
@@ -709,6 +784,11 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
+    ("POST", ("v1", "scenes", "*", "turns"), "chat:write"),
+    ("POST", ("v1", "conversations", "*", "persona"), "chat:write"),
+    # Reading a world's facts is its own scope: a key that may chat must not
+    # inherit the operator's view of every world in the tenant (#30 P27d).
+    ("GET", ("v1", "worlds", "*", "facts"), "world:read"),
     # Reading your own principal needs no scope: it is how a caller checks
     # which key it is holding and what that key may do.
     ("GET", ("v1", "auth", "me"), ""),
@@ -890,6 +970,8 @@ class App:
         clock: Optional[Any] = None,
         async_extraction: bool = False,
         history_max_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        voice_exemplar_characters: Optional[Iterable[str]] = None,
+        voice_exemplar_max_tokens: int = 256,
         consolidation_min_age_days: float = 14.0,
         retention_days: float = 90.0,
         embedding_provider: Optional[EmbeddingProvider] = None,
@@ -910,6 +992,9 @@ class App:
         media_scanner: Optional[Any] = None,
         media_policy: Optional[MediaPolicy] = None,
         at_rest_mode: Optional[str] = None,
+        world_spoiler_guard: str = "block",
+        world_spoiler_max_facts: int = 500,
+        world_fact_max_tokens: int = 512,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -961,6 +1046,18 @@ class App:
         self._scope_weights_raw = (
             None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
         )
+        # #30: an unknown mode is a configuration bug that must stop startup; a
+        # typo that silently fell back to ``off`` would turn the guard into a
+        # comment. The cap bounds the per-reply scan, and a truncation is
+        # visible in the decision record rather than silent.
+        if world_spoiler_guard not in WORLD_SPOILER_MODES:
+            raise ValueError(
+                "world_spoiler_guard must be one of %s" % (WORLD_SPOILER_MODES,)
+            )
+        if int(world_spoiler_max_facts) < 1:
+            raise ValueError("world_spoiler_max_facts must be at least 1")
+        self.world_spoiler_guard = world_spoiler_guard
+        self.world_spoiler_max_facts = int(world_spoiler_max_facts)
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -1005,6 +1102,12 @@ class App:
         self._clock = clock or time.time
         self.async_extraction = bool(async_extraction)
         self.history_max_chars = max(0, int(history_max_chars))
+        # #27 P24c: exemplar injection is opt-in per reviewed character; an
+        # empty set keeps every prompt prompt-only.
+        self.voice_exemplar_characters = frozenset(
+            str(item) for item in (voice_exemplar_characters or ()) if str(item)
+        )
+        self.voice_exemplar_max_tokens = max(0, int(voice_exemplar_max_tokens))
         self.consolidation_min_age_days = max(0.0, float(consolidation_min_age_days))
         self.retention_days = max(0.0, float(retention_days))
         #: #55: how many write-tool calls one turn may land. The lock makes the
@@ -1046,6 +1149,9 @@ class App:
             or getattr(self.gateway, "name", None)
             or type(self.gateway).__name__
         )
+        # #30 P27b: the token budget one turn's world knowledge may spend; ``0``
+        # turns the section off, the default fits a few dozen short facts.
+        self.world_fact_max_tokens = max(0, int(world_fact_max_tokens))
         attach = getattr(self.gateway, "attach_metrics", None)
         if attach is not None:
             attach(self.metrics)
@@ -2645,6 +2751,36 @@ class App:
 
         return self._fixed_record("unavailable", None, None)
 
+    def _record_crisis(
+        self, context: Dict[str, Any], crisis: Any
+    ) -> None:
+        """Append the post-incident record and count the escalation.
+
+        The record carries the input hash, severity, region and resource ids,
+        never the message text. It travels through ``_append_event`` so the
+        configured crisis webhook is the human handoff; the record itself is
+        erased with the subject because it names ``user_id``.
+        """
+
+        if crisis is None:
+            return
+        self.metrics.inc(
+            "lares_crisis_escalations_total",
+            labels={"severity": crisis.severity},
+        )
+        self._append_event(
+            CRISIS_EVENT_TYPE,
+            escalation_payload(
+                context["user_id"],
+                crisis,
+                context["text"],
+                conversation_id=context["conversation"]["id"],
+                turn=context["turn"],
+                now=self.now(),
+            ),
+            session_id=context["conversation"]["id"],
+        )
+
     def _crisis_reply(self, context: Dict[str, Any]) -> str:
         """The fixed reply for a support turn, with its regional resources."""
 
@@ -3050,6 +3186,83 @@ class App:
                 created_at=self.now(),
             )
             record_decision(self.repo, decision, session_id=record.conversation_id)
+
+    def _attach_context_exemplars(self, context: Dict[str, Any]) -> None:
+        self._attach_voice_exemplars(
+            context["spec"], context["character"]["id"],
+            str(context.get("scene") or ""),
+            conversation_id=context["conversation"]["id"],
+        )
+
+    def _attach_voice_exemplars(
+        self,
+        spec: PersonaSpec,
+        character_id: str,
+        scene: str,
+        *,
+        conversation_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Select consented voice exemplars for one opted-in character turn.
+
+        One audited decision carries the input hash and scores, never exemplar
+        text; a disabled character or empty bank stays prompt-only.
+        """
+
+        if (
+            character_id not in self.voice_exemplar_characters
+            or self.voice_exemplar_max_tokens <= 0
+        ):
+            return []
+        picks = self.repo.select_exemplars(
+            character_id,
+            scene,
+            k=VOICE_EXEMPLAR_K,
+            token_budget=self.voice_exemplar_max_tokens,
+        )
+        selected: List[Dict[str, str]] = []
+        used = 0
+        for pick in picks:
+            # Re-check at the injection boundary: a broken adapter must not
+            # cross the consent or character line.
+            if not isinstance(pick, Mapping) or pick.get("consent") is not True:
+                continue
+            if str(pick.get("character_id") or "") != character_id:
+                continue
+            text = str(pick.get("text") or "")
+            cost = voice_exemplar_cost(text)
+            if not text.strip() or used + cost > self.voice_exemplar_max_tokens:
+                continue
+            selected.append({"id": str(pick.get("id") or ""), "text": text})
+            used += cost
+        spec.voice_exemplars = selected
+        collector = current_collector()
+        trace_id = getattr(collector, "trace_id", None) or new_request_id()
+        tenant_id = getattr(collector, "tenant_id", None) or current_tenant()
+        decision = DecisionRecord.build(
+            tenant_id=str(tenant_id or "default"),
+            actor="system",
+            action="voice_exemplars",
+            subject=character_id,
+            inputs={
+                "script": "voice_exemplars",
+                "character_id": character_id,
+                "scene": scene,
+                "k": VOICE_EXEMPLAR_K,
+                "token_budget": self.voice_exemplar_max_tokens,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "selected_count": float(len(selected)),
+                "selected_tokens": float(used),
+                "token_budget": float(self.voice_exemplar_max_tokens),
+            },
+            outcome="selected" if selected else "empty",
+            trace_id=trace_id,
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
+        return selected
 
     def _record_retrieval_decision(
         self,
@@ -3608,6 +3821,10 @@ class App:
 
     # -------------------------------------------------------------- characters
     def create_character(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        # ``lore`` imports ``multilingual``, which imports the demo card, which
+        # imports this module: the mapping is loaded here, at call time.
+        from .lore import entries_from_card
+
         payload = payload or {}
         card = payload.get("card")
         if card is not None:
@@ -3633,6 +3850,8 @@ class App:
             }
 
         spec = PersonaSpec.from_card(card)
+        if payload.get("card") is None:
+            self._check_canon_or_conflict(spec)
         character = {
             "id": "lar_" + uuid.uuid4().hex[:12],
             "name": spec.name,
@@ -3641,8 +3860,112 @@ class App:
             "tenant_id": current_tenant(),
         }
         self.repo.save_character(character)
+        # The card's character_book is stored alongside the character so the
+        # turn path can select per user text (#31). Once these rows exist the
+        # turn path stops flattening the same book into canon, so selection
+        # owns visibility. A card without a book writes nothing.
+        self.repo.save_lore_entries(character["id"], entries_from_card(card))
         self.repo.save_state(LarState(lar_id=character["id"]))
         return self._character_summary(character)
+
+    def update_character(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Edit a Lar's native fields as a new persona version.
+
+        Refuses contradictory canon before any write with 422
+        ``canon_conflict`` and the conflicting rule ids so a client (including
+        the console) can resolve it. Existing conversations keep their pin.
+        """
+
+        character = self._require_character(character_id)
+        payload = payload if isinstance(payload, dict) else {}
+        fields = ("name", "description", "personality", "system_prompt",
+                  "greeting", "canon", "drift_threshold")
+        unknown = sorted(set(payload) - set(fields))
+        if unknown:
+            raise ApiError(400, "bad_request",
+                           "unknown character field(s): " + ", ".join(unknown))
+        if not payload:
+            raise ApiError(400, "bad_request",
+                           "at least one character field is required")
+        card = copy.deepcopy(character.get("card") or {})
+        node = card.get("spec") if isinstance(card.get("spec"), dict) else card
+        data = node.get("data") if isinstance(node.get("data"), dict) else node
+        existing_spec = PersonaSpec.from_card(character.get("card") or {})
+        structured_canon = bool(existing_spec.canon_rules)
+        changed: List[str] = []
+        if "name" in payload:
+            data["name"] = require_str(payload, "name", max_length=MAX_NAME)
+            changed.append("name")
+        for key, limit in (("description", MAX_DESCRIPTION),
+                           ("personality", MAX_PROMPT),
+                           ("system_prompt", MAX_PROMPT)):
+            if key in payload:
+                data[key] = optional_str(payload, key, max_length=limit) or ""
+                changed.append(key)
+        if "greeting" in payload:
+            field = "greeting" if "greeting" in data and "first_mes" not in data else "first_mes"
+            data[field] = optional_str(payload, "greeting", max_length=MAX_TEXT) or ""
+            changed.append("greeting")
+        if "canon" in payload:
+            requested = validate_canon(payload.get("canon"))
+            if structured_canon and not requested:
+                # The console editor only renders legacy string canon. Saving
+                # its empty textarea must not discard structured rules; only a
+                # non-empty canon explicitly replaces the structured form.
+                pass
+            else:
+                data["canon"] = requested
+                data.pop("canon_rules", None)
+                changed.append("canon")
+        if "drift_threshold" in payload:
+            try:
+                set_drift_threshold(card, payload.get("drift_threshold"))
+            except ValueError as error:
+                raise ApiError(400, "bad_request", str(error)) from error
+            changed.append("drift_threshold")
+        spec = PersonaSpec.from_card(card)
+        if not changed:
+            return self.get_character(character_id)
+        self._check_canon_or_conflict(spec)
+        updated = copy.deepcopy(character)
+        updated["name"] = spec.name
+        updated["card"] = card
+        with self.repo.transaction():
+            self.repo.save_character(updated)
+            record_decision(self.repo, DecisionRecord.build(
+                tenant_id=current_tenant(),
+                actor=str(current_principal().get("sub") or "operator"),
+                action="character_updated", subject=character_id,
+                inputs={"character_id": character_id, "fields": changed,
+                        "rules_hash": spec.rules_hash},
+                policy_version=CHARACTER_EDIT_POLICY_VERSION,
+                model_version=CHARACTER_EDIT_POLICY,
+                scores={"fields": float(len(changed)),
+                        "canon_items": float(
+                            len(spec.canon)
+                            + sum(len(items) for items in spec.canon_rules.values())
+                        )},
+                outcome="updated",
+                trace_id=current_trace_id() or new_request_id(),
+                created_at=self.now(),
+            ))
+        return self.get_character(character_id)
+
+    def _check_canon_or_conflict(self, spec: PersonaSpec) -> None:
+        """Refuse a canon that cannot compile, naming conflicting rules."""
+        try:
+            compile_canon(spec)
+        except CanonConflict as error:
+            raise ApiError(
+                422, "canon_conflict", str(error),
+                extra={"canon_error": str(error),
+                       "rule_ids": list(error.rule_ids)},
+            ) from error
+        except ValueError as error:
+            raise ApiError(422, "canon_invalid", str(error),
+                           extra={"canon_error": str(error)}) from error
 
     def list_characters(self) -> List[Dict[str, Any]]:
         return [
@@ -3663,10 +3986,12 @@ class App:
             "system_prompt": str(spec.voice.get("system_prompt") or ""),
             "greeting": spec.greeting,
             "canon": list(spec.canon),
+            "canon_rules": copy.deepcopy(spec.canon_rules),
             "sections": spec.sections(),
             "rendered": spec.render_system_prompt(),
             "issues": spec.validate(),
         }
+        detail["drift"] = load_drift(character["card"]).report()
         return detail
 
     def _require_character(self, character_id: str) -> Dict[str, Any]:
@@ -3687,6 +4012,84 @@ class App:
             "spec_issues": spec.validate(),
             "created_at": character["created_at"],
         }
+
+    # ------------------------------------------------------ persona experiments
+    def create_persona_experiment(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Define an immutable experiment; identical replays are idempotent."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        actor = str(current_principal().get("sub") or "operator")
+        try:
+            parsed = parse_experiment(payload)
+        except ExperimentError as error:
+            raise ApiError(400, "bad_request", str(error)) from error
+        existing = None
+        with self.repo.transaction():
+            self.repo.lock_persona_experiment(character_id, parsed.name)
+            try:
+                existing = self.repo.get_persona_experiment(
+                    character_id, parsed.name
+                )
+            except PersonaExperimentNotFound:
+                pass
+            try:
+                stored = self.repo.save_persona_experiment(
+                    character_id=character_id, payload=payload, created_by=actor
+                )
+            except PersonaVersionNotFound as error:
+                raise ApiError(
+                    404, "persona_version_not_found", str(error)
+                ) from error
+            except PersonaExperimentConflict as error:
+                raise ApiError(
+                    409, "persona_experiment_conflict", str(error)
+                ) from error
+            if existing is None:
+                record_decision(
+                    self.repo,
+                    DecisionRecord.build(
+                        tenant_id=current_tenant(), actor=actor,
+                        action="persona_experiment_created",
+                        subject=stored["id"],
+                        inputs={"character_id": character_id,
+                                "name": stored["name"],
+                                "definition_hash": stored["definition_hash"]},
+                        policy_version=EXPERIMENT_VERSION,
+                        model_version=ASSIGNMENT_ALGORITHM,
+                        scores={
+                            "arms": float(len(stored["definition"]["arms"]))
+                        },
+                        outcome="created",
+                        trace_id=current_trace_id() or new_request_id(),
+                        created_at=self.now(),
+                    ),
+                )
+        return stored
+
+    def list_persona_experiments(self, character_id: str) -> List[Dict[str, Any]]:
+        """List one character's experiment definitions, oldest first."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        return self.repo.list_persona_experiments(character_id)
+
+    def list_persona_exposures(
+        self, character_id: str, experiment_name: str
+    ) -> List[Dict[str, Any]]:
+        """List one experiment's exposure ledger, oldest first."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        try:
+            experiment = self.repo.get_persona_experiment(
+                character_id, experiment_name
+            )
+        except PersonaExperimentNotFound as error:
+            raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+        return self.repo.list_persona_exposures(experiment["id"])
 
     # ------------------------------------------------------------ conversations
     def create_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3710,8 +4113,97 @@ class App:
             "created_at": self.now(),
             "tenant_id": current_tenant(),
         }
-        self.repo.save_conversation(conversation)
-        return self._conversation_summary(conversation)
+        experiment_name = payload.get("experiment")
+        experiment_row = None
+        exposure = None
+        if experiment_name is not None:
+            if not isinstance(experiment_name, str) or not experiment_name.strip():
+                raise ApiError(
+                    400, "bad_request", "experiment must be a non-empty string"
+                )
+            experiment_name = experiment_name.strip()
+            try:
+                experiment_row = self.repo.get_persona_experiment(
+                    character["id"], experiment_name
+                )
+            except PersonaExperimentNotFound as error:
+                raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+            try:
+                parsed = parse_experiment(experiment_row["definition"])
+            except ExperimentError as error:
+                raise ApiError(409, "persona_exposure_conflict", str(error)) from error
+            if parsed.definition_hash != experiment_row["definition_hash"]:
+                raise ApiError(
+                    409,
+                    "persona_exposure_conflict",
+                    "stored experiment hash does not match its definition",
+                )
+            conversation["persona_version_id"] = assignment_record(
+                parsed, conversation["id"]
+            )["persona_version_id"]
+        # An experiment pins its arm's version; otherwise preserve main's
+        # explicit persona_version_id or default-to-latest behavior.
+        if experiment_name is None:
+            if payload.get("persona_version_id") is not None:
+                conversation["persona_version_id"] = require_str(
+                    payload, "persona_version_id", max_length=128
+                )
+            else:
+                versions = self.repo.list_persona_versions(character["id"])
+                if versions:
+                    conversation["persona_version_id"] = versions[-1]["id"]
+        with self.repo.transaction():
+            try:
+                self.repo.save_conversation(conversation)
+            except PersonaVersionNotFound as error:
+                raise ApiError(404, "persona_version_not_found", str(error)) from error
+            if experiment_row is not None:
+                try:
+                    exposure = self.repo.record_persona_exposure(
+                        character_id=character["id"],
+                        name=experiment_name,
+                        conversation_id=conversation["id"],
+                        tenant_id=current_tenant(),
+                    )
+                except PersonaExperimentNotFound as error:
+                    raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+                except PersonaExposureConflict as error:
+                    raise ApiError(409, "persona_exposure_conflict", str(error)) from error
+                actor = str(current_principal().get("sub") or "operator")
+                record_decision(
+                    self.repo,
+                    DecisionRecord.build(
+                        tenant_id=current_tenant(), actor=actor,
+                        action="persona_exposure_recorded",
+                        subject=exposure["id"],
+                        inputs={
+                            "experiment_id": experiment_row["id"],
+                            "experiment": experiment_row["name"],
+                            "character_id": character["id"],
+                            "conversation_id": conversation["id"],
+                            "arm": exposure["arm"],
+                            "persona_version_id": exposure["persona_version_id"],
+                            "experiment_hash": exposure["experiment_hash"],
+                        },
+                        policy_version=EXPERIMENT_VERSION,
+                        model_version=ASSIGNMENT_ALGORITHM,
+                        scores={"arms": float(len(parsed.arms))},
+                        outcome="assigned",
+                        trace_id=current_trace_id() or new_request_id(),
+                        created_at=self.now(),
+                    ),
+                    session_id=conversation["id"],
+                )
+        summary = self._conversation_summary(conversation)
+        if exposure is not None and experiment_row is not None:
+            summary["experiment"] = {
+                "name": experiment_row["name"],
+                "arm": exposure["arm"],
+                "persona_version_id": exposure["persona_version_id"],
+                "exposure_id": exposure["id"],
+                "definition_hash": exposure["experiment_hash"],
+            }
+        return summary
 
     def list_conversations(self, character_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return [
@@ -3725,10 +4217,12 @@ class App:
         return self._conversation_summary(self._require_conversation(conversation_id))
 
     def get_turn_trace(self, turn_id: str) -> Dict[str, Any]:
-        """Read one turn's local provenance, tenant-scoped.
+        """Read one turn's local provenance, tenant- and subject-scoped.
 
         ``turnId`` is the composite ``<conversation_id>:<turn>`` the service
-        has always used to identify a turn.
+        has always used to identify a turn. A trace can carry relationship
+        dimensions, so a member may read only a conversation its own subject
+        owns; admins and service tokens keep the wider read.
         """
 
         trace = self.repo.get_turn_trace(
@@ -3738,7 +4232,8 @@ class App:
             raise ApiError(404, "not_found", "turn trace not found")
         conversation_id = trace.get("conversation_id")
         if conversation_id:
-            self._require_conversation(str(conversation_id))
+            conversation = self._require_conversation(str(conversation_id))
+            self._admission_subject(conversation["user_id"])
         return trace
 
     def get_turn_retrieval(self, turn_id: str) -> Dict[str, Any]:
@@ -3790,7 +4285,362 @@ class App:
             "turn": int(conversation["turn"]),
             "message_count": len(self.repo.list_messages(conversation["id"])),
             "created_at": conversation["created_at"],
+            "persona_version_id": conversation.get("persona_version_id"),
         }
+
+    def _conversation_persona(
+        self, conversation: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], PersonaSpec, Optional[Dict[str, Any]]]:
+        """Compile the pinned version; legacy unpinned rows use the current card.
+
+        World facts are attached separately once a turn has passed validation,
+        screening, admission and budget checks (#30 P27b), so a refused request
+        cannot write a ``world_knowledge`` decision.
+        """
+
+        character = self._require_character(conversation["character_id"])
+        version_id = conversation.get("persona_version_id")
+        version = None
+        if version_id:
+            try:
+                version = self.repo.get_persona_version(str(version_id))
+            except PersonaVersionNotFound:
+                raise ApiError(
+                    409, "persona_version_missing",
+                    "conversation pins a persona version that no longer exists",
+                ) from None
+            if version["character_id"] != conversation["character_id"]:
+                raise ApiError(
+                    409, "persona_version_mismatch",
+                    "persona version belongs to another character",
+                )
+        card = version["spec"] if version else character["card"]
+        spec = PersonaSpec.from_card(card)
+        # #31 slice 3: once the book lives in lore rows, selection owns what
+        # reaches the prompt. Flattening it into canon as well would render
+        # every entry on every turn and duplicate the matched ones.
+        from .lore import entries_from_card
+
+        if entries_from_card(card) and self.repo.list_lore_entries(character["id"]):
+            spec = PersonaSpec.from_card(card, flatten_book=False)
+        return character, spec, version
+
+    def _attach_world_facts(
+        self,
+        spec: PersonaSpec,
+        character_id: str,
+        *,
+        now: float,
+        conversation_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Attach only the world facts this character may know right now (#30).
+
+        ``world_facts_for`` is the retrieval contract; the per-fact ``can_know``
+        re-check at this boundary keeps a wrong adapter from crossing the
+        knowledge line, as the exemplar path re-checks consent. One audited
+        decision carries the input hash and the scores, never the fact text.
+        """
+
+        tenant_id = current_tenant()
+        rows = self.repo.world_facts_for(character_id, now, tenant_id=tenant_id)
+        if not rows:
+            return []
+        candidates: List[List[str]] = []
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            candidates.append([
+                fact_id,
+                hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            ])
+        candidates.sort()
+        candidates_hash = hashlib.sha256(
+            json.dumps(candidates, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        header_cost = world_fact_header_cost()
+        selected: List[Dict[str, str]] = []
+        used, dropped, rejected = 0, 0, 0
+        for row in rows:
+            fact_id = str(row.get("id") or "")
+            text = str(row.get("fact") or "").strip()
+            if not fact_id or not text:
+                continue
+            if not self.repo.can_know(character_id, fact_id, now, tenant_id=tenant_id):
+                rejected += 1
+                continue
+            cost = world_fact_cost(text)
+            # The shared block header (and its untrusted-data rule) is paid
+            # once, by the first selected fact, and counts against the cap.
+            overhead = 0 if selected else header_cost
+            if self.world_fact_max_tokens <= 0 or used + overhead + cost > self.world_fact_max_tokens:
+                dropped += 1
+                continue
+            selected.append({"id": fact_id, "text": text})
+            used += cost + overhead
+        spec.world_facts = selected
+        selected_tokens = used
+        collector = current_collector()
+        decision = DecisionRecord.build(
+            tenant_id=str(getattr(collector, "tenant_id", None) or tenant_id or "default"),
+            actor="system",
+            action="world_knowledge",
+            subject=character_id,
+            inputs={
+                "script": "world_knowledge", "character_id": character_id,
+                "conversation_id": conversation_id, "as_of": float(now),
+                "token_budget": self.world_fact_max_tokens,
+                "candidates_hash": candidates_hash,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "candidate_count": float(len(rows)), "selected_count": float(len(selected)),
+                "selected_tokens": float(selected_tokens),
+                "header_tokens": float(header_cost if selected else 0),
+                "token_budget": float(self.world_fact_max_tokens),
+                "dropped_count": float(dropped), "rejected_count": float(rejected),
+            },
+            outcome="attached" if selected else "empty",
+            trace_id=getattr(collector, "trace_id", None) or new_request_id(),
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
+        return selected
+
+    @staticmethod
+    def _persona_trace_attributes(
+        version: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if version is None:
+            return {}
+        return {"persona_version_id": version["id"],
+                "persona_spec_hash": version["spec_hash"],
+                "persona_rules_hash": version["rules_hash"]}
+
+    def upgrade_conversation_persona(
+        self, conversation_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Explicitly switch a conversation to another version of its Lar (#28).
+
+        ``expected_persona_version_id`` makes the switch a compare-and-set;
+        switching to the current version is an idempotent no-op.
+        """
+        conversation = self._require_conversation(conversation_id)
+        self._require_character(conversation["character_id"])
+        target_id = require_str(payload, "persona_version_id", max_length=128)
+        expected = payload.get("expected_persona_version_id")
+        if expected is not None:
+            expected = require_str(payload, "expected_persona_version_id", max_length=128)
+        current = conversation.get("persona_version_id")
+        try:
+            target = self.repo.get_persona_version(target_id)
+        except PersonaVersionNotFound:
+            raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+        if target["character_id"] != conversation["character_id"]:
+            raise ApiError(404, "persona_version_not_found", "persona version not found")
+        if expected is not None and str(current or "") != expected:
+            raise ApiError(
+                409, "persona_version_conflict",
+                "conversation persona changed; re-read and retry",
+            )
+        if target_id == current:
+            return {
+                "conversation": self._conversation_summary(conversation),
+                "previous_persona_version_id": current,
+                "decision_id": None,
+                "changed": False,
+            }
+        actor = str(current_principal().get("sub") or "operator")
+        tenant = current_tenant()
+        if not self.repo.compare_and_set_conversation_persona(
+            conversation_id, tenant_id=tenant, expected=current, target=target_id
+        ):
+            raise ApiError(
+                409, "persona_version_conflict",
+                "conversation persona changed; re-read and retry",
+            )
+        decision = DecisionRecord.build(
+            tenant_id=tenant, actor=actor, action="persona_upgrade",
+            subject=conversation_id,
+            inputs={"conversation_id": conversation_id,
+                    "character_id": conversation["character_id"],
+                    "from_persona_version_id": current,
+                    "to_persona_version_id": target_id},
+            policy_version=self.policy_version, model_version=self.model_version,
+            scores={}, outcome="upgraded",
+            trace_id=current_trace_id() or new_request_id(), created_at=self.now())
+        decision_id = (
+            record_decision(self.repo, decision, session_id=conversation_id)
+            or decision.decision_id
+        )
+        self._append_event(
+            "conversation.persona.upgraded",
+            {"actor": actor, "tenant_id": tenant, "decision_id": decision_id,
+             "target": conversation_id,
+             "character_id": conversation["character_id"],
+             "before": current, "after": target_id, "semver": target["semver"],
+             "spec_hash": target["spec_hash"], "rules_hash": target["rules_hash"]},
+            session_id=conversation_id,
+        )
+        updated = self._require_conversation(conversation_id)
+        return {
+            "conversation": self._conversation_summary(updated),
+            "previous_persona_version_id": current,
+            "decision_id": decision_id,
+            "changed": True,
+        }
+
+    def bulk_upgrade_character_persona(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Preview or apply a bulk persona upgrade for a character (#28).
+
+        A preview signs the affected conversation ids and their current pins;
+        apply re-checks every pin atomically and rolls the whole batch back if
+        any conversation moved. Nothing is written by a preview.
+        """
+        character = self._require_character(character_id)
+        tenant = current_tenant()
+        if payload.get("token") is None:
+            target_id = require_str(payload, "persona_version_id", max_length=128)
+            try:
+                target = self.repo.get_persona_version(target_id)
+            except PersonaVersionNotFound:
+                raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+            if target["character_id"] != character["id"]:
+                raise ApiError(404, "persona_version_not_found", "persona version not found")
+            affected = sorted(
+                (item for item in self.repo.list_conversations(character_id, tenant_id=tenant)
+                 if item.get("persona_version_id") != target_id),
+                key=lambda item: item["id"],
+            )
+            if len(affected) > PERSONA_BULK_MAX:
+                raise ApiError(
+                    422, "too_many_conversations",
+                    "bulk persona upgrade supports at most {} conversations".format(PERSONA_BULK_MAX),
+                )
+            by_current: Dict[str, int] = {}
+            for item in affected:
+                key = str(item.get("persona_version_id") or "unpinned")
+                by_current[key] = by_current.get(key, 0) + 1
+            claims = {
+                "op": "persona_bulk_upgrade",
+                "character_id": character_id,
+                "to": target_id,
+                "pins": [[item["id"], item.get("persona_version_id")] for item in affected],
+                "tid": tenant,
+                "sub": str(current_principal().get("sub") or ""),
+            }
+            token, expires_at = sign_control(
+                claims, self._bulk_secret(), ttl=BULK_CONFIRM_TTL, now=self.now()
+            )
+            return {
+                "dry_run": True,
+                "character_id": character_id,
+                "persona_version_id": target_id,
+                "semver": target["semver"],
+                "matched": len(affected),
+                "by_current_version": by_current,
+                "samples": [
+                    {"id": item["id"],
+                     "persona_version_id": item.get("persona_version_id"),
+                     "user_id": item.get("user_id")}
+                    for item in affected[:BULK_PREVIEW_SAMPLES]
+                ],
+                "token": token,
+                "expires_at": expires_at,
+            }
+        token = require_str(payload, "token", max_length=500000)
+        try:
+            claims = verify_control(token, self._bulk_secret(), now=self.now())
+        except ControlTokenExpired as error:
+            raise ApiError(410, "preview_expired", str(error))
+        except Exception as error:
+            raise ApiError(403, "invalid_token", str(error))
+        if claims.get("op") != "persona_bulk_upgrade":
+            raise ApiError(403, "invalid_token", "token was minted for another operation")
+        if claims.get("character_id") != character_id:
+            raise ApiError(403, "invalid_token", "token was minted for another character")
+        if claims.get("tid") != tenant:
+            raise ApiError(403, "invalid_token", "token was minted for another tenant")
+        if str(claims.get("sub") or "") != str(current_principal().get("sub") or ""):
+            raise ApiError(403, "invalid_token", "token was minted for another principal")
+        target_id = str(claims.get("to") or "")
+        try:
+            target = self.repo.get_persona_version(target_id)
+        except PersonaVersionNotFound:
+            raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+        if target["character_id"] != character_id:
+            raise ApiError(404, "persona_version_not_found", "persona version not found")
+        raw_pins = claims.get("pins")
+        if not isinstance(raw_pins, list) or len(raw_pins) > PERSONA_BULK_MAX:
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        expected: Dict[str, Optional[str]] = {}
+        for item in raw_pins:
+            if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            pin = item[1]
+            if pin is not None and not isinstance(pin, str):
+                raise ApiError(403, "invalid_token", "token pins are malformed")
+            expected[item[0]] = pin
+        if len(expected) != len(raw_pins):
+            raise ApiError(403, "invalid_token", "token pins are malformed")
+        if expected and not self.repo.bulk_upgrade_conversation_persona(
+            character_id, tenant_id=tenant, expected=expected, target=target_id
+        ):
+            stale = []
+            for conversation_id, pin in expected.items():
+                row = self.repo.get_conversation(conversation_id, tenant_id=tenant)
+                if (row is None or row.get("character_id") != character_id
+                        or row.get("persona_version_id") != pin):
+                    stale.append(conversation_id)
+            stale.sort()
+            raise ApiError(
+                409, "preview_stale",
+                "the preview is stale for: " + ", ".join(stale),
+                extra={"ids": stale},
+            )
+        result: Dict[str, Any] = {
+            "dry_run": False,
+            "character_id": character_id,
+            "persona_version_id": target_id,
+            "semver": target["semver"],
+            "spec_hash": target["spec_hash"],
+            "rules_hash": target["rules_hash"],
+            "changed": len(expected),
+            "conversation_ids": sorted(expected),
+            "decision_id": None,
+        }
+        if not expected:
+            return result
+        actor = str(current_principal().get("sub") or "operator")
+        decision = DecisionRecord.build(
+            tenant_id=tenant, actor=actor, action="persona_bulk_upgrade",
+            subject=character_id,
+            inputs={"character_id": character_id,
+                    "conversation_ids": sorted(expected),
+                    "to_persona_version_id": target_id,
+                    "from_persona_version_ids": sorted({
+                        str(pin) for pin in expected.values() if pin is not None
+                    })},
+            policy_version=self.policy_version, model_version=self.model_version,
+            scores={"conversations": len(expected)}, outcome="upgraded",
+            trace_id=current_trace_id() or new_request_id(), created_at=self.now())
+        decision_id = record_decision(self.repo, decision) or decision.decision_id
+        for conversation_id in sorted(expected):
+            self._append_event(
+                "conversation.persona.upgraded",
+                {"actor": actor, "tenant_id": tenant, "decision_id": decision_id,
+                 "target": conversation_id, "character_id": character_id,
+                 "before": expected[conversation_id], "after": target_id,
+                 "semver": target["semver"], "spec_hash": target["spec_hash"],
+                 "rules_hash": target["rules_hash"], "bulk": True},
+                session_id=conversation_id,
+            )
+        result["decision_id"] = decision_id
+        return result
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         self._require_conversation(conversation_id)
@@ -4019,6 +4869,16 @@ class App:
                 written.append(memory)
                 self._memories_changed()
 
+        def undo_written() -> None:
+            for memory in written:
+                status, meta = before[memory.id]
+                memory.status = status
+                memory.meta = dict(meta)
+                # Restore only a row that still exists: an erase that removed
+                # it after this call wrote must not get its relic re-inserted.
+                if self.repo.save_memory_if_present(memory):
+                    self._memories_changed()
+
         messages = [
             message
             for message in self.repo.list_messages(conversation_id)
@@ -4033,17 +4893,17 @@ class App:
         # worse: the erase would land after a check that already passed and
         # the rollback would report success over an erased conversation.
         if not self.repo.replace_messages(conversation_id, messages):
-            for memory in written:
-                status, meta = before[memory.id]
-                memory.status = status
-                memory.meta = dict(meta)
-                # Restore only a row that still exists: an erase that removed
-                # it after this call wrote must not get its relic re-inserted.
-                if self.repo.save_memory_if_present(memory):
-                    self._memories_changed()
+            undo_written()
             raise ApiError(404, "not_found", "conversation not found")
-        conversation["turn"] = to_turn
-        self.repo.save_conversation(conversation)
+        # Only advance the turn counter: a concurrent persona upgrade committed
+        # while this rollback was working must not be overwritten by our stale
+        # conversation snapshot. Missing/foreign rows still answer typed 404.
+        if not self.repo.save_conversation_turn(
+            conversation_id, tenant_id=current_tenant(), turn=to_turn
+        ):
+            undo_written()
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation = self._require_conversation(conversation_id)
 
         self._append_event(
             "conversation.rolled_back",
@@ -4137,24 +4997,31 @@ class App:
             "version": SCORER_VERSION,
         }
 
-    def _refuse_injection(self, context: Dict[str, Any]) -> Dict[str, Any]:
+    def _refuse_injection(
+        self,
+        context: Dict[str, Any],
+        *,
+        message_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Answer a blocked turn deterministically, without extraction."""
 
         conversation_id = context["conversation"]["id"]
         injection = context["injection"]
+        meta: Dict[str, Any] = {
+            "injection_decision_id": injection["decision_id"],
+            "injection_score": injection["score"],
+            "scorer_version": injection["version"],
+        }
+        meta.update(message_meta or {})
         assistant = self._append_message(
             conversation_id,
             "assistant",
             INJECTION_REFUSAL,
             context["turn"],
             engine="promptguard",
-            meta={
-                "injection_decision_id": injection["decision_id"],
-                "injection_score": injection["score"],
-                "scorer_version": injection["version"],
-            },
+            meta=meta,
         )
-        self.repo.append_moderation(
+        self._record_moderation(
             {
                 "content_type": "message",
                 "content_id": assistant["id"],
@@ -4286,6 +5153,87 @@ class App:
         self._record_canary_leak(context, surface)
         return True
 
+    def _stream_spoiler_scanner(self, character_id: str) -> Optional[StreamScanner]:
+        """The pre-delivery scanner for a streamed reply, or ``None``.
+
+        Only ``block`` stops a stream: ``audit`` records at finalisation and
+        delivers, and ``off`` never reads. A tenant with no hidden facts gets no
+        scanner, so the common deployment keeps its per-delta cost at zero.
+        """
+
+        if self.world_spoiler_guard != "block":
+            return None
+        hidden = self.repo.world_facts_hidden_for(
+            character_id, self.now(), tenant_id=current_tenant()
+        )
+        if not hidden:
+            return None
+        return StreamScanner(hidden[: self.world_spoiler_max_facts])
+
+    def _world_spoiler_hits(
+        self,
+        *,
+        character_id: str,
+        conversation_id: str,
+        turn: int,
+        reply: str,
+        surface: str,
+        record: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Facts in ``reply`` this character may not know (#30).
+
+        The read and the scan are both skipped when the guard is ``off`` or the
+        tenant has no hidden facts, so a deployment without a world bible pays
+        nothing and records nothing. One decision is written per scanned reply,
+        including a clean one, so an operator can answer "did the guard run on
+        this turn" and not only "did it fire".
+        """
+
+        if self.world_spoiler_guard == "off":
+            return []
+        hidden = self.repo.world_facts_hidden_for(
+            character_id, self.now(), tenant_id=current_tenant()
+        )
+        if not hidden:
+            return []
+        scanned = hidden[: self.world_spoiler_max_facts]
+        hits = scan_reply(reply, scanned)
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(),
+            actor="api",
+            action="world_spoiler",
+            subject=conversation_id,
+            inputs={
+                "script": "world_spoiler",
+                "conversation_id": conversation_id,
+                "character_id": character_id,
+                "surface": surface,
+                "turn": int(turn),
+                "mode": self.world_spoiler_guard,
+            },
+            # The mode *is* the policy that was applied, and the stored document
+            # keeps only the inputs hash -- so the mode is carried here or an
+            # operator could not tell a blocked turn from an audited one.
+            policy_version="p27-worldguard-v1/%s" % self.world_spoiler_guard,
+            model_version="deterministic-v1",
+            scores={
+                "hidden_count": float(len(hidden)),
+                "scanned_count": float(len(scanned)),
+                "hit_count": float(len(hits)),
+                "max_score": float(max([hit["score"] for hit in hits], default=0.0)),
+            },
+            outcome=(
+                "blocked"
+                if hits and self.world_spoiler_guard == "block"
+                else "allowed"
+            ),
+            trace_id=current_trace_id() or new_request_id(),
+            created_at=self.now(),
+        )
+        if record:
+            record_decision(self.repo, decision, session_id=conversation_id)
+        return hits
+
     def _scan_stored_trace(self, context: Dict[str, Any]) -> None:
         """Belt-and-braces: the persisted trace must not carry the marker."""
 
@@ -4302,25 +5250,35 @@ class App:
         conversation_id: str,
         payload: Dict[str, Any],
         now: float,
+        *,
+        budget_character: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Shared chat-path prelude: validate, screen, admit, persist the turn."""
 
         conversation = self._require_conversation(conversation_id)
-        character = self._require_character(conversation["character_id"])
-        spec = PersonaSpec.from_card(character["card"])
+        character, spec, version = self._conversation_persona(conversation)
+        persona_trace = self._persona_trace_attributes(version)
         # System-only marker for this turn. It is scanned in the reply,
         # memory writes, and the stored trace; a hit is a critical event.
         canary = new_canary()
         spec.canary = canary
+        # P23b: an alarm from the persisted tracker adds one corrective
+        # instruction to this turn's prompt. The tracker is read from the card,
+        # so the correction clears on the first turn after the EWMA leaves the
+        # hysteresis band; no extra table, model call or process memory.
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
+        scene = optional_str(payload, "scene", max_length=MAX_NAME) or ""
 
         verdict = screen(text, self.policy)
         # One classification drives the reply and the resource list, so a turn
         # cannot be routed as support but answered with another region's lines.
         crisis = classify_crisis(text, verdict, region=self.policy.region)
         if verdict["action"] == "block":
-            self.repo.append_moderation(
+            self._record_moderation(
                 {
                     "content_type": "message",
                     "content_id": None,
@@ -4341,6 +5299,7 @@ class App:
         # Safety support replies cost nothing, so a budget rejection must not
         # turn a self-harm message away. Everything else is gated before the
         # turn is persisted, so a 402 leaves no dangling user message.
+        relationship_trace: Dict[str, Any] = {}
         if verdict["action"] != "support":
             # Admission control runs after the safety verdict and before the
             # turn is persisted (#356): a principal that may not speak for this
@@ -4350,7 +5309,20 @@ class App:
             self._require_adult(
                 conversation["user_id"], "chat", now, session_id=conversation["id"]
             )
-            self._check_budget(conversation, character, now)
+            self._check_budget(
+                conversation, budget_character or character, now
+            )
+            # #29: render the relationship state valid at this turn's clock
+            # into the prompt and the trace. Reading the decayed view writes
+            # nothing, so a refused or read-only turn cannot create a
+            # relationship row. A support turn is deliberately admitted
+            # without an owner check, so it must not read or attach another
+            # subject's relationship state.
+            relationship = self.repo.decayed_relationship(
+                character["id"], conversation["user_id"], now
+            )
+            spec.relationship_state = render_relationship_state(relationship)
+            relationship_trace = relationship_trace_attributes(relationship)
 
         history = self._history(conversation_id)
         # The self-harm reply outranks everything else, so that turn is not
@@ -4360,10 +5332,29 @@ class App:
             if verdict["action"] == "support"
             else self._injection_verdict(conversation, history, text)
         )
+        # Attach world facts only when this accepted turn will actually build a
+        # prompt. Refused (4xx/policy) and support/injection-refusal turns write
+        # no ``world_knowledge`` decision (#30 P27b).
+        if verdict["action"] != "support" and not (
+            injection and injection["blocked"]
+        ):
+            self._attach_world_facts(
+                spec,
+                conversation["character_id"],
+                now=now,
+                conversation_id=conversation.get("id"),
+            )
 
-        conversation["turn"] = int(conversation["turn"]) + 1
-        self.repo.save_conversation(conversation)
-        turn = int(conversation["turn"])
+        turn = int(conversation["turn"]) + 1
+        if not self.repo.save_conversation_turn(
+            conversation_id,
+            tenant_id=str(
+                conversation.get("tenant_id") or current_tenant() or "default"
+            ),
+            turn=turn,
+        ):
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation["turn"] = turn
         branch = conversation["branch_id"]
         user_id = conversation["user_id"]
 
@@ -4371,6 +5362,7 @@ class App:
             "conversation": conversation,
             "character": character,
             "spec": spec,
+            "persona_trace": persona_trace,
             "text": text,
             "verdict": verdict,
             "crisis": crisis,
@@ -4380,6 +5372,8 @@ class App:
             "user_id": user_id,
             "injection": injection,
             "canary": canary,
+            "scene": scene,
+            "relationship_trace": relationship_trace,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -4394,19 +5388,23 @@ class App:
 
         conversation_id = context["conversation"]["id"]
         injection = context.get("injection")
+        meta: Dict[str, Any] = {}
+        if injection and injection["blocked"]:
+            meta.update(
+                {
+                    "injection_blocked": True,
+                    "injection_decision_id": injection["decision_id"],
+                }
+            )
+        # P30a (#33): attribute the human row so a restart rebuilds the order.
+        if context.get("scene_user_speaker"):
+            meta["speaker"] = context["scene_user_speaker"]
         context["user_message"] = self._append_message(
             conversation_id,
             "user",
             context["text"],
             context["turn"],
-            meta=(
-                {
-                    "injection_blocked": True,
-                    "injection_decision_id": injection["decision_id"],
-                }
-                if injection and injection["blocked"]
-                else None
-            ),
+            meta=meta or None,
         )
         self._append_event(
             "message.user",
@@ -4417,7 +5415,7 @@ class App:
 
     # --------------------------------------------------------------- provenance
     def _start_trace(self, context: Dict[str, Any]) -> Any:
-        return start_turn_trace(
+        trace = start_turn_trace(
             self.repo,
             conversation_id=context["conversation"]["id"],
             turn=context["turn"],
@@ -4429,6 +5427,9 @@ class App:
             exporter=self.trace_exporter,
             sample_rate=self.trace_sample_rate,
         )
+        trace.set(context.get("persona_trace") or {})
+        trace.set(context.get("relationship_trace") or {})
+        return trace
 
     def _count_trace_drop(self, reason: str) -> None:
         """Count a dropped trace without letting the counter break the turn."""
@@ -4549,6 +5550,39 @@ class App:
                 extra={"canon_error": str(error)},
             ) from error
 
+    @staticmethod
+    def _canon_eval_attributes(
+        rules: Any, attempt: int, outcome: str,
+        found: Sequence[Dict[str, Any]], *, streamed: bool = False,
+        evaluated: Optional[Sequence[Any]] = None,
+    ) -> Dict[str, Any]:
+        """Bounded trace fields for one canon evaluation (#25).
+
+        ``rules`` is the compiled ruleset that supplies ``rules_hash``;
+        ``evaluated`` is the subset that actually ran for this outcome and
+        defaults to the full set when omitted.
+        """
+
+        items = list(found)
+        checked = rules if evaluated is None else evaluated
+        rule_ids = [rule.rule_id for rule in checked]
+        attrs: Dict[str, Any] = {
+            "attempt": attempt, "outcome": outcome,
+            "rules": rule_ids, "rules_count": len(rule_ids),
+            "rules_truncated": len(rule_ids) > MAX_LIST_ITEMS,
+            "rules_hash": rules.rules_hash,
+            "violations": [
+                {"rule_id": item["rule_id"], "severity": item["severity"]}
+                for item in items[:MAX_LIST_ITEMS]
+            ],
+            "violations_count": len(items),
+            "hard": sum(1 for item in items if item["severity"] == "hard"),
+            "soft": sum(1 for item in items if item["severity"] == "soft"),
+        }
+        if streamed:
+            attrs["streamed"] = True
+        return attrs
+
     def _repair_canon(
         self,
         spec: PersonaSpec,
@@ -4582,22 +5616,38 @@ class App:
         screened = False
         leaked = False
         collector = current_collector()
+
+        def record_evaluation(
+            attempt: int, outcome: str, found: Sequence[Dict[str, Any]],
+            evaluated: Optional[Sequence[Any]] = None,
+        ) -> None:
+            if collector is not None:
+                attrs = self._canon_eval_attributes(
+                    rules, attempt, outcome, found, evaluated=evaluated)
+                with collector.span("canon.evaluate", attrs):
+                    pass
+
         for index in range(MAX_CANON_REPAIRS + 1):
             if canary and scan_output(candidate, [canary]):
                 leaked = True
+                # Canon was never run on a leaked candidate.
+                record_evaluation(index + 1, "canary", [], evaluated=())
                 break
             delivered, verdict = self._screen_reply(candidate)
             if verdict["action"] != "allow":
                 screened = True
+                # A policy-screened candidate never reaches canon.
+                record_evaluation(index + 1, "screened", [], evaluated=())
                 break
+            found = validate_reply(delivered, {}, rules)
             hard = [
-                item
-                for item in validate_reply(delivered, {}, rules)
-                if item["severity"] == "hard"
+                item for item in found if item["severity"] == "hard"
             ]
             if not hard:
                 repaired_to_clean = True
+                record_evaluation(index + 1, "clean", found)
                 break
+            record_evaluation(index + 1, "violation", found)
             attempts.append(
                 {
                     "attempt": index + 1,
@@ -4682,7 +5732,7 @@ class App:
         hard = [item for item in violations if item["severity"] == "hard"]
         if not hard:
             return violations
-        self.repo.append_moderation({
+        self._record_moderation({
             "content_type": "reply", "content_id": user_message_id,
             "action": "rejected", "labels": [item["rule_id"] for item in hard],
             "reporter_id": "system:canon", "reason": "canon violation",
@@ -4692,11 +5742,16 @@ class App:
                        extra={"violations": hard, "rules_hash": rules.rules_hash})
 
     def _record_stream_canon(
-        self, context: Dict[str, Any], violations: Sequence[Dict[str, Any]]
+        self,
+        context: Dict[str, Any],
+        violations: Sequence[Dict[str, Any]],
+        *,
+        trace: Optional[Any] = None,
+        evaluated: Optional[Sequence[Any]] = None,
     ) -> None:
         """Record a streamed hard violation; only rule ids are stored (#25)."""
 
-        self.repo.append_moderation(
+        self._record_moderation(
             {
                 "content_type": "reply",
                 "content_id": context["user_message"]["id"],
@@ -4707,6 +5762,15 @@ class App:
                 "created_at": self.now(),
             }
         )
+        collector = trace if trace is not None else current_collector()
+        if collector is None:
+            return
+        rules = self._canon_rules(context["spec"])
+        attrs = self._canon_eval_attributes(
+            rules, 1, "violation", violations, streamed=True,
+            evaluated=evaluated)
+        with collector.span("canon.evaluate", attrs):
+            pass
 
     def _finalize_reply(
         self,
@@ -4716,10 +5780,12 @@ class App:
         *,
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
+        message_meta: Optional[Dict[str, Any]] = None,
         enforce_canon: bool = True,
         canon_raise: bool = True,
         partial: bool = False,
         used: Sequence[Any] = (),
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path.
 
@@ -4735,9 +5801,49 @@ class App:
         """
 
         resolved_engine = engine or self._engine_name()
-        if self._canary_in_reply(context, reply, "reply"):
+        leaked = self._canary_in_reply(context, reply, "reply")
+        if leaked:
             reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
+        # Only model-authored text is a style sample; a canary, policy or
+        # canon-greeting fallback would otherwise poison the baseline after
+        # one blocked turn.
+        sample = (
+            sample
+            and not leaked
+            and delivered == reply
+            and not context.get("canon_fallback")
+        )
+        spoiler_hits = self._world_spoiler_hits(
+            character_id=context["character"]["id"],
+            conversation_id=context["conversation"]["id"],
+            turn=turn,
+            reply=delivered,
+            surface="reply",
+        )
+        if spoiler_hits and self.world_spoiler_guard == "block":
+            # The text never reaches storage and never reaches a later prompt.
+            # The streaming shape cannot un-send what is already on the wire, so
+            # it reports the hits and leaves the turn unstored, exactly as a
+            # streamed canon violation does.
+            if canon_raise:
+                raise ApiError(
+                    422,
+                    "world_spoiler",
+                    "reply states a world fact this character may not know",
+                    extra={"violations": spoiler_hits},
+                )
+            return {
+                "reply": delivered,
+                "engine": resolved_engine,
+                "stored": False,
+                "extraction": {"status": "skipped"},
+                "memories_used": [],
+                "memory_written": [],
+                "relationship": None,
+                "turn": turn,
+                "world_spoiler": spoiler_hits,
+            }
         canon_violations: List[Dict[str, Any]] = []
         if enforce_canon and screen_verdict["action"] == "allow":
             try:
@@ -4761,7 +5867,7 @@ class App:
                 }
         critic = score_reply(context["spec"], delivered)
 
-        meta: Dict[str, Any] = {}
+        meta: Dict[str, Any] = dict(message_meta or {})
         if partial:
             meta["partial"] = True
         if context.get("canon_fallback"):
@@ -4779,7 +5885,7 @@ class App:
             meta=meta,
         )
         if screen_verdict["action"] != "allow":
-            self.repo.append_moderation(
+            self._record_moderation(
                 {
                     "content_type": "message",
                     "content_id": assistant["id"],
@@ -4797,6 +5903,7 @@ class App:
             {"turn": turn, "engine": resolved_engine},
             session_id=context["conversation"]["id"],
         )
+        self._record_persona_drift(context, delivered, sample=sample)
         self._save_turn_record(
             conversation_id=context["conversation"]["id"],
             character_id=context["character"]["id"],
@@ -4830,6 +5937,54 @@ class App:
             "turn": turn,
             **({"canon_violations": canon_violations} if canon_violations else {}),
         }
+
+    def _record_persona_drift(
+        self, context: Dict[str, Any], reply: str, *, sample: bool = True
+    ) -> None:
+        """Fold one delivered reply into the character's drift baseline.
+
+        The read, the card write and the ``persona.drift`` event share one
+        transaction, so concurrent turns cannot lose a sample or persist an
+        alarm without its audit record. The event carries aggregate scores
+        only, never reply text or a user identifier.
+        """
+
+        if not sample:
+            return
+        character_id = str(context["character"]["id"])
+        tenant = current_tenant()
+        with self.repo.transaction():
+            character = self.repo.get_character(
+                character_id, tenant_id=tenant
+            )
+            # A turn that raced an erase must not resurrect the row. The reply
+            # is still delivered; it simply contributes no sample.
+            if character is None:
+                return
+            card = character.get("card")
+            if not isinstance(card, dict):
+                return
+            was_alarm = load_drift(card).alarm
+            if not record_drift_reply(card, reply):
+                return
+            self.repo.save_character(character)
+            context["character"]["card"] = card
+            tracker = load_drift(card)
+            if tracker.alarm and not was_alarm:
+                self._append_event(
+                    "persona.drift",
+                    {
+                        "character_id": character_id,
+                        "ewma": round(float(tracker.ewma), 6),
+                        "threshold": float(tracker.threshold),
+                        "features": [
+                            {"name": name, "z": round(z, 3)}
+                            for name, z in tracker.top_features(3)
+                        ],
+                    },
+                    session_id=context["conversation"]["id"],
+                    _in_transaction=True,
+                )
 
     def post_message(
         self,
@@ -4867,51 +6022,65 @@ class App:
         self._scan_stored_trace(context)
         return result
 
+    def _support_turn(
+        self,
+        context: Dict[str, Any],
+        *,
+        message_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Persist the fixed safety reply contract shared by chat and scenes."""
+
+        conversation_id = context["conversation"]["id"]
+        reply = self._crisis_reply(context)
+        assistant = self._append_message(
+            conversation_id,
+            "assistant",
+            reply,
+            context["turn"],
+            engine="safety",
+            meta=message_meta,
+        )
+        self._record_moderation(
+            {
+                "content_type": "message",
+                "content_id": assistant["id"],
+                "action": "support",
+                "labels": context["verdict"]["labels"],
+                "reporter_id": context["user_id"],
+                "reason": "self_harm",
+            }
+        )
+        self._append_event(
+            "message.assistant",
+            {"turn": context["turn"], "engine": "safety"},
+            session_id=conversation_id,
+        )
+        self._record_crisis(context, context.get("crisis"))
+        return {
+            "reply": reply,
+            "engine": "safety",
+            "memories_used": [],
+            "critic": None,
+            "memory_written": [],
+            # Support bypasses admission, so it must not read or create
+            # the conversation subject's relationship row.
+            "relationship": None,
+            "turn": context["turn"],
+            **self._no_claims(reply),
+        }
+
     def _post_message_body(
         self, context: Dict[str, Any], now: float
     ) -> Dict[str, Any]:
         self._begin_user_turn(context)
         conversation_id = context["conversation"]["id"]
         if context["verdict"]["action"] == "support":
-            reply = self._crisis_reply(context)
-            assistant = self._append_message(
-                conversation_id,
-                "assistant",
-                reply,
-                context["turn"],
-                engine="safety",
-            )
-            self.repo.append_moderation(
-                {
-                    "content_type": "message",
-                    "content_id": assistant["id"],
-                    "action": "support",
-                    "labels": context["verdict"]["labels"],
-                    "reporter_id": context["user_id"],
-                    "reason": "self_harm",
-                }
-            )
-            self._append_event(
-                "message.assistant",
-                {"turn": context["turn"], "engine": "safety"},
-                session_id=conversation_id,
-            )
-            return {
-                "reply": reply,
-                "engine": "safety",
-                "memories_used": [],
-                "critic": None,
-                "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
-                "turn": context["turn"],
-                **self._no_claims(reply),
-            }
+            return self._support_turn(context)
 
         if context.get("injection") and context["injection"]["blocked"]:
             return self._refuse_injection(context)
 
+        self._attach_context_exemplars(context)
         extraction = self._contradiction_extraction(context, context["turn"], now)
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
@@ -4923,6 +6092,29 @@ class App:
             conversation_id=conversation_id,
             user_id=context["user_id"],
         )
+        lore_entries = self.repo.list_lore_entries(context["character"]["id"])
+        selected_lore: List[Dict[str, Any]] = []
+        lore_trace = None
+        if lore_entries:
+            # Lazy, like ``create_character``: the module cycle is real.
+            from .lore import select
+
+            selected_lore, lore_trace = select(lore_entries, context["text"])
+        span = contextlib.nullcontext()
+        collector = current_collector()
+        if lore_trace is not None and collector is not None:
+            span = collector.span(
+                "lore.activate",
+                {
+                    "text_hash": lore_trace.text_hash,
+                    "selected_ids": [
+                        row.get("id") or row.get("entry_id") for row in selected_lore
+                    ],
+                    "dropped": len(lore_trace) - len(selected_lore),
+                    "trace": list(lore_trace),
+                },
+            )
+
         def generate(target: PersonaSpec) -> str:
             with usage_context(
                 tenant_id=current_tenant(),
@@ -4939,12 +6131,13 @@ class App:
                     history=context["history"],
                 )
 
-        reply, _repairs, fallback = self._repair_canon(
-            context["spec"],
-            generate(context["spec"]),
-            generate,
-            canary=str(context.get("canary") or ""),
-        )
+        with capture_lore(selected_lore), span:
+            reply, _repairs, fallback = self._repair_canon(
+                context["spec"],
+                generate(context["spec"]),
+                generate,
+                canary=str(context.get("canary") or ""),
+            )
         if fallback:
             context["canon_fallback"] = True
         result = self._finalize_reply(
@@ -4975,6 +6168,156 @@ class App:
             result["memory_written"] = []
         return result
 
+    # ------------------------------------------------------------ scenes (#33)
+    def _require_scene(self, scene_id: str) -> Dict[str, Any]:
+        scene = self.repo.get_scene(scene_id, tenant_id=current_tenant())
+        if scene is None:
+            raise ApiError(404, "not_found", "scene not found")
+        return scene
+
+    def _scene_participants(
+        self, members: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        participants = []
+        for member in members:
+            character = self.repo.get_character(
+                member["character_id"], tenant_id=current_tenant()
+            )
+            participants.append({
+                "character_id": member["character_id"],
+                "name": (character or {}).get("name") or member["character_id"],
+                "role": member["role"],
+            })
+        return participants
+
+    def post_scene_turn(
+        self,
+        scene_id: str,
+        payload: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Run one scene turn under the scene's policy and one speaker. The
+        speaker is chosen before admission, so an unknown policy or an outsider
+        is a typed 4xx with no write; only its persona and memory are used.
+        """
+        now = self.now() if now is None else now
+        scene = self._require_scene(scene_id)
+        members = self.repo.list_scene_members(scene_id)
+        requested = payload.get("character_id")
+        if requested is not None and not isinstance(requested, str):
+            raise BadRequest("character_id must be a string")
+        speaker_id = select_speaker(
+            scene["turn_policy"],
+            members,
+            self.repo.list_messages(scene["conversation_id"]),
+            requested,
+        )
+        speaker = self._require_character(speaker_id)
+        context = self._chat_prelude(
+            scene["conversation_id"], payload, now, budget_character=speaker
+        )
+        context["character"] = speaker
+        context["spec"] = PersonaSpec.from_card(speaker["card"])
+        context["spec"].canary = context["canary"]
+        drift = load_drift(speaker["card"])
+        if drift.alarm:
+            context["spec"].correction = drift.correction_text()
+        context["scene_speaker"] = speaker_id
+        context["scene_user_speaker"] = "user"
+        trace = self._start_trace(context)
+        result: Dict[str, Any] = {"engine": "error"}
+        with capture_trace(trace):
+            try:
+                result = self._post_scene_body(context, now)
+            except BaseException:
+                trace.status = "error"
+                raise
+            finally:
+                trace.set(
+                    {
+                        "tenant_id": current_tenant(),
+                        "character_id": speaker_id,
+                        "conversation_id": context["conversation"]["id"],
+                        "turn": context["turn"],
+                        "engine": result.get("engine") or "error",
+                        "scene_id": scene_id,
+                    }
+                )
+                self._finish_trace(trace)
+        self._scan_stored_trace(context)
+        participants = self._scene_participants(members)
+        result["speaker"] = next(
+            item for item in participants if item["character_id"] == speaker_id
+        )
+        result["participants"] = participants
+        result["turn_policy"] = scene["turn_policy"]
+        return result
+
+    def _post_scene_body(
+        self, context: Dict[str, Any], now: float
+    ) -> Dict[str, Any]:
+        self._begin_user_turn(context)
+        speaker_id = context["scene_speaker"]
+        if context["verdict"]["action"] == "support":
+            return self._support_turn(
+                context, message_meta={"speaker": speaker_id}
+            )
+        if context.get("injection") and context["injection"]["blocked"]:
+            return self._refuse_injection(
+                context, message_meta={"speaker": speaker_id}
+            )
+        candidates: List[Dict[str, Any]] = []
+        used = self._retrieve_memories(
+            speaker_id,
+            context["branch"],
+            context["text"],
+            now,
+            candidates_out=candidates,
+            conversation_id=context["conversation"]["id"],
+            user_id=context["user_id"],
+        )
+        with usage_context(
+            tenant_id=current_tenant(),
+            user_id=context["user_id"],
+            character_id=speaker_id,
+            conversation_id=context["conversation"]["id"],
+            turn_id=str(context["turn"]),
+            trace_id=current_trace_id(),
+        ):
+            reply = self.gateway.reply(
+                context["spec"],
+                used,
+                context["text"],
+                history=context["history"],
+            )
+        result = self._finalize_reply(
+            context,
+            reply,
+            context["turn"],
+            message_meta={"speaker": speaker_id},
+        )
+        result.update(
+            self._attribution(
+                result["reply"],
+                candidates,
+                {str(memory.id) for memory in used},
+                context["branch"],
+            )
+        )
+        result["memories_used"] = [memory.to_dict() for memory in used]
+        written = [
+            memory
+            for memory in self.repo.list_memories(speaker_id, context["branch"])
+            if memory.source_turn == context["turn"]
+            and memory.source_id == context["user_message"]["id"]
+        ]
+        result["memory_written"] = (
+            [memory.to_dict() for memory in written]
+            if result["extraction"].get("status") == "applied"
+            else []
+        )
+        return result
     def open_stream(
         self,
         conversation_id: str,
@@ -5111,15 +6454,34 @@ class App:
     def _authenticate(
         self, headers: Mapping[str, str]
     ) -> Optional[Dict[str, Any]]:
-        """The one authentication call: static, session, OIDC, and keys."""
+        """The one authentication call: static, session, OIDC, and keys.
 
-        return authenticate(
-            dict(headers),
-            static_token=self.token,
-            auth_secret=self.auth_secret,
-            oidc_verifier=self.oidc_verifier,
-            api_key_store=self._api_key_index(dict(headers)),
-        )
+        A ``401`` is chained as ``auth.failure`` before it is re-raised. The
+        projection carries only the error code: the header, the token, and the
+        path are not evidence the ledger should keep. If the append itself
+        fails, the denial still wins and the failure is logged, so a broken
+        evidence store cannot turn a refused request into a served one.
+        """
+
+        try:
+            return authenticate(
+                dict(headers),
+                static_token=self.token,
+                auth_secret=self.auth_secret,
+                oidc_verifier=self.oidc_verifier,
+                api_key_store=self._api_key_index(dict(headers)),
+            )
+        except Unauthorized as error:
+            try:
+                self._append_audit(
+                    "auth.failure",
+                    "anonymous",
+                    {"code": error.code},
+                    tenant_id=UNAUTHENTICATED_TENANT,
+                )
+            except Exception:  # noqa: BLE001 - the 401 must still be returned
+                LOGGER.exception("cannot append auth.failure to the audit ledger")
+            raise
 
     def _authorise_key(self, method: str, parts: Sequence[str]) -> None:
         """Enforce the key's scopes, then record the use (#283).
@@ -5255,7 +6617,16 @@ class App:
             trace.finish()
             return handle
 
+        try:
+            rules = self._canon_rules(context["spec"])
+        except LaresError:
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise
+
+        lore_span = contextlib.nullcontext()
         with capture_trace(trace):
+            self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
@@ -5267,6 +6638,31 @@ class App:
                 conversation_id=conversation_id,
                 user_id=context["user_id"],
             )
+            # The selection and its span are made here, but the activation is
+            # consumed later: the generator below is lazy, so capture_lore
+            # must wrap its body, not this function.
+            lore_entries = self.repo.list_lore_entries(context["character"]["id"])
+            selected_lore: List[Dict[str, Any]] = []
+            lore_trace = None
+            if lore_entries:
+                # Lazy, like ``create_character``: the module cycle is real.
+                from .lore import select
+
+                selected_lore, lore_trace = select(lore_entries, context["text"])
+            collector = current_collector()
+            if lore_trace is not None and collector is not None:
+                lore_span = collector.span(
+                    "lore.activate",
+                    {
+                        "text_hash": lore_trace.text_hash,
+                        "selected_ids": [
+                            row.get("id") or row.get("entry_id")
+                            for row in selected_lore
+                        ],
+                        "dropped": len(lore_trace) - len(selected_lore),
+                        "trace": list(lore_trace),
+                    },
+                )
 
         streamer = getattr(self.gateway, "stream_reply", None)
         if streamer is None:
@@ -5301,9 +6697,12 @@ class App:
                     used,
                     streamer,
                     engine,
+                    rules=rules,
                     extraction=extraction,
                     trace=trace,
                     candidates=candidates,
+                    selected_lore=selected_lore,
+                    lore_span=lore_span,
                 )
             ),
         )
@@ -5344,7 +6743,7 @@ class App:
             turn,
             engine="safety",
         )
-        self.repo.append_moderation(
+        self._record_moderation(
             {
                 "content_type": "message",
                 "content_id": assistant["id"],
@@ -5359,6 +6758,7 @@ class App:
             {"turn": turn, "engine": "safety"},
             session_id=context["conversation"]["id"],
         )
+        self._record_crisis(context, context.get("crisis"))
         for chunk in (reply,):
             yield {"event": "chunk", "text": chunk}
         yield {
@@ -5369,9 +6769,9 @@ class App:
                 "critic": None,
                 "memories_used": [],
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": turn,
                 **self._no_claims(reply),
             },
@@ -5389,30 +6789,41 @@ class App:
         streamer: Callable[..., Iterator[str]],
         engine: str,
         *,
+        rules: Any,
         extraction: Optional[Dict[str, Any]] = None,
         trace: Optional[Any] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
+        selected_lore: Sequence[Dict[str, Any]] = (),
+        lore_span: Optional[Any] = None,
     ) -> Iterator[Dict[str, Any]]:
+        span = lore_span if lore_span is not None else contextlib.nullcontext()
         if trace is None:
-            yield from self._stream_events_inner(
-                context,
-                used,
-                streamer,
-                engine,
-                extraction=extraction,
-                candidates=candidates,
-            )
-            return
-        with capture_trace(trace):
-            try:
+            with capture_lore(selected_lore), span:
                 yield from self._stream_events_inner(
                     context,
                     used,
                     streamer,
                     engine,
+                    rules=rules,
                     extraction=extraction,
                     candidates=candidates,
                 )
+            return
+        with capture_trace(trace):
+            try:
+                # The span is scoped to the generation and exits before the
+                # trace is finished, because finishing a trace pops its span
+                # stack.
+                with capture_lore(selected_lore), span:
+                    yield from self._stream_events_inner(
+                        context,
+                        used,
+                        streamer,
+                        engine,
+                        rules=rules,
+                        extraction=extraction,
+                        candidates=candidates,
+                    )
             except BaseException:
                 trace.status = "error"
                 raise
@@ -5456,6 +6867,7 @@ class App:
         streamer: Callable[..., Iterator[str]],
         engine: str,
         *,
+        rules: Any,
         extraction: Optional[Dict[str, Any]] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[Dict[str, Any]]:
@@ -5479,10 +6891,13 @@ class App:
             # cannot reach the wire before it is recognised.
             canary = str(context.get("canary") or "")
             pending = ""
+            emitted: List[str] = []
             leaked = False
-            rules = compile_canon(context["spec"])
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
+            spoiler_scanner = self._stream_spoiler_scanner(context["character"]["id"])
+            spoiler_stream_blocked = False
+            canon_evaluated: Optional[Sequence[Any]] = None
             try:
                 stream = streamer(
                     context["spec"],
@@ -5503,8 +6918,17 @@ class App:
                     violation = guard.feed(delta)
                     if violation is not None:
                         canon_blocked = [violation]
+                        canon_evaluated = guard.prefix_rules
+                        break
+                    if spoiler_scanner is not None and spoiler_scanner.feed(delta):
+                        # Stop before the rest of the reply can be written. The
+                        # finalisation scan is authoritative: it re-reads the
+                        # whole reply, records the one decision and leaves the
+                        # turn unstored, so this only has to stop the wire.
+                        spoiler_stream_blocked = True
                         break
                     if not canary:
+                        emitted.append(delta)
                         yield {"event": "chunk", "text": delta}
                         continue
                     pending += delta
@@ -5520,28 +6944,34 @@ class App:
                     if len(pending) > keep:
                         chunk = pending[: len(pending) - keep]
                         pending = pending[len(pending) - keep :] if keep else ""
+                        emitted.append(chunk)
                         yield {"event": "chunk", "text": chunk}
-                stream_finished = True
-                if canary and not leaked and pending:
-                    yield {"event": "chunk", "text": pending}
-                if canon_blocked is None and not leaked:
-                    violation = guard.finish()
-                    if violation is not None:
-                        canon_blocked = [violation]
-                if canon_blocked is None and not leaked and rules:
-                    # Whole-reply rules (must_mention, timeline, ...) can only
-                    # be decided once the reply is complete. Like the
-                    # non-streaming gate, a reply the safety screen replaces
-                    # is not judged against canon.
-                    screened, screen_verdict = self._screen_reply(
-                        "".join(parts)
-                    )
-                    if screen_verdict["action"] == "allow":
-                        canon_blocked = [
-                            item
-                            for item in validate_reply(screened, {}, rules)
-                            if item["severity"] == "hard"
-                        ] or None
+                stream_finished = not spoiler_stream_blocked
+                if not spoiler_stream_blocked:
+                    if canary and not leaked and pending:
+                        emitted.append(pending)
+                        yield {"event": "chunk", "text": pending}
+                    if canon_blocked is None and not leaked:
+                        violation = guard.finish()
+                        if violation is not None:
+                            canon_blocked = [violation]
+                            canon_evaluated = guard.rules
+                    if canon_blocked is None and not leaked and rules:
+                        # Whole-reply rules (must_mention, timeline, ...) can only
+                        # be decided once the reply is complete. Like the
+                        # non-streaming gate, a reply the safety screen replaces
+                        # is not judged against canon.
+                        screened, screen_verdict = self._screen_reply(
+                            "".join(parts)
+                        )
+                        if screen_verdict["action"] == "allow":
+                            canon_blocked = [
+                                item
+                                for item in validate_reply(screened, {}, rules)
+                                if item["severity"] == "hard"
+                            ] or None
+                            if canon_blocked is not None:
+                                canon_evaluated = rules
                 if canon_blocked is not None:
                     # Same terminal shape as the rest of the streaming paths
                     # (#774): the text is already on the wire, so the answer is
@@ -5550,7 +6980,7 @@ class App:
                     yield {
                         "event": "done",
                         "payload": {
-                            "reply": "".join(parts),
+                            "reply": "".join(emitted),
                             "engine": engine,
                             "stored": False,
                             "canon_violations": canon_blocked,
@@ -5579,10 +7009,12 @@ class App:
                     # The partial text is already on the wire; the turn is
                     # rejected and no assistant message is stored, exactly as
                     # the non-streaming hard gate would do.
-                    self._record_stream_canon(context, canon_blocked)
+                    self._record_stream_canon(
+                        context, canon_blocked, evaluated=canon_evaluated)
                     return
                 reply = "".join(parts)
-                if not reply.strip():
+                sampled = bool(reply.strip())
+                if not sampled:
                     reply = STREAM_ERROR_REPLY
                     partial = False
                 elif not stream_finished and stream_error is None:
@@ -5601,6 +7033,7 @@ class App:
                         canon_raise=False,
                         partial=partial,
                         used=used,
+                        sample=sampled and not leaked,
                     )
                     payload["memories_used"] = [
                         memory.to_dict() for memory in used
@@ -5616,6 +7049,17 @@ class App:
                         ]
                     else:
                         payload["memory_written"] = []
+                    if payload.get("world_spoiler"):
+                        # The finalisation scan reads the whole candidate reply,
+                        # but the client only ever saw the emitted prefix. Never
+                        # repeat the blocked tail (a hidden fact) in the terminal
+                        # payload; a hit the scanner did not stop is omitted
+                        # outright because the emitted text already carried it.
+                        payload["reply"] = (
+                            "".join(emitted) if spoiler_stream_blocked else ""
+                        )
+                    elif payload.get("canon_violations"):
+                        payload["reply"] = "".join(emitted)
                     payload.update(
                         self._attribution(
                             payload["reply"],
@@ -5798,6 +7242,8 @@ class App:
         used: Sequence[Any],
         *,
         partial: bool = False,
+        canon_raise: bool = True,
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
@@ -5808,7 +7254,9 @@ class App:
             engine=engine,
             extraction=extraction,
             partial=partial,
+            canon_raise=canon_raise,
             used=used,
+            sample=sample,
         )
         payload.update(
             self._attribution(
@@ -6023,6 +7471,7 @@ class App:
         # ``_post_message_body``; only this non-support branch still needs it.
         with capture_trace(trace):
             self._begin_user_turn(context)
+            self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, turn)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
@@ -6081,10 +7530,12 @@ class App:
                         close()
 
         raw = "".join(parts)
-        partial = bool(raw.strip())
-        if not raw.strip():
+        sampled = bool(raw.strip())
+        partial = sampled
+        if not sampled:
             raw = STREAM_ERROR_REPLY
-        if self._canary_in_reply(context, raw, "reply"):
+        leaked = self._canary_in_reply(context, raw, "reply")
+        if leaked:
             raw = CANARY_FALLBACK_REPLY
 
         if aborted:
@@ -6101,6 +7552,8 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
+                    sample=sampled and not leaked,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -6118,6 +7571,8 @@ class App:
                     candidates,
                     used,
                     partial=partial,
+                    canon_raise=False,
+                    sample=sampled and not leaked,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -6128,7 +7583,7 @@ class App:
 
         delivered, verdict = self._screen_reply(raw)
         if verdict["action"] == "block":
-            self.repo.append_moderation(
+            self._record_moderation(
                 {
                     "content_type": "message",
                     "content_id": None,
@@ -6147,7 +7602,12 @@ class App:
                 extra={"labels": verdict["labels"]},
             )
 
-        rules = compile_canon(context["spec"])
+        try:
+            rules = self._canon_rules(context["spec"])
+        except LaresError as error:
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(error, remap_policy=True) from None
         hard = (
             [
                 item
@@ -6158,7 +7618,7 @@ class App:
             else []
         )
         if hard:
-            self._record_stream_canon(context, hard)
+            self._record_stream_canon(context, hard, trace=trace)
             trace.status = "error"
             self._finish_trace(trace)
             raise openai_compat.compat_error(
@@ -6168,6 +7628,36 @@ class App:
                 extra={"violations": hard, "rules_hash": rules.rules_hash},
             )
 
+        # The compat route buffers the whole reply before the first frame, so
+        # the world guard can run before any delta is written. A blocked reply
+        # is refused here; the decision is recorded once, by the pre-check.
+        spoiler_hits = self._world_spoiler_hits(
+            character_id=context["character"]["id"],
+            conversation_id=conversation_id,
+            turn=turn,
+            reply=delivered,
+            surface="reply",
+            record=False,
+        )
+        if spoiler_hits and self.world_spoiler_guard == "block":
+            self._world_spoiler_hits(
+                character_id=context["character"]["id"],
+                conversation_id=conversation_id,
+                turn=turn,
+                reply=delivered,
+                surface="reply",
+            )
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(
+                ApiError(
+                    422,
+                    "world_spoiler",
+                    "reply states a world fact this character may not know",
+                    extra={"violations": spoiler_hits},
+                )
+            )
+
         deltas = openai_compat.delta_parts(delivered)
         state: Dict[str, Any] = {"attempted": False, "result": None}
 
@@ -6175,7 +7665,14 @@ class App:
             if not state["attempted"]:
                 state["attempted"] = True
                 state["result"] = self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context,
+                    raw,
+                    turn,
+                    engine,
+                    extraction,
+                    candidates,
+                    used,
+                    sample=sampled and not leaked,
                 )
             return state["result"]
 
@@ -6263,13 +7760,25 @@ class App:
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
         conversation = self._require_conversation(conversation_id)
-        character = self._require_character(conversation["character_id"])
-        spec = PersonaSpec.from_card(character["card"])
+        # Regenerating mints a turn and calls the model on the conversation's
+        # behalf, so the caller must first be admitted to its subject. This is
+        # before the persona/relationship reads and before any trace is started.
+        self._admission_subject(conversation["user_id"])
+        character, spec, version = self._conversation_persona(conversation)
+        persona_trace = self._persona_trace_attributes(version)
         # Regenerate takes its own turn, so it mints the same system-only
         # marker the chat prelude does: the prompt carries it, the reply and
         # the turn record are scanned for it, and the repair loop must stop
         # before the rejected draft can quote it back into a prompt.
         spec.canary = new_canary()
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
+        relationship = self.repo.decayed_relationship(
+            character["id"], conversation["user_id"], self.now()
+        )
+        spec.relationship_state = render_relationship_state(relationship)
+        relationship_trace = relationship_trace_attributes(relationship)
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -6303,6 +7812,12 @@ class App:
             self.now(),
             turn_id=str(turn),
         )
+        self._attach_world_facts(
+            spec,
+            conversation["character_id"],
+            now=self.now(),
+            conversation_id=conversation_id,
+        )
         trace = start_turn_trace(
             self.repo,
             conversation_id=conversation_id,
@@ -6323,10 +7838,15 @@ class App:
                 "turn": turn,
                 "engine": self._engine_name(),
                 "regenerated": True,
+                **persona_trace,
             }
         )
+        trace.set(relationship_trace)
         with capture_trace(trace):
             try:
+                self._attach_voice_exemplars(
+                    spec, character["id"], "", conversation_id=conversation_id
+                )
                 candidates: List[Dict[str, Any]] = []
                 used = self._retrieve_memories(
                     character["id"],
@@ -6357,6 +7877,20 @@ class App:
                     canary=spec.canary,
                 )
                 delivered, screen_verdict = self._screen_reply(reply)
+                spoiler_hits = self._world_spoiler_hits(
+                    character_id=character["id"],
+                    conversation_id=conversation_id,
+                    turn=turn,
+                    reply=delivered,
+                    surface="regenerate",
+                )
+                if spoiler_hits and self.world_spoiler_guard == "block":
+                    raise ApiError(
+                        422,
+                        "world_spoiler",
+                        "reply states a world fact this character may not know",
+                        extra={"violations": spoiler_hits},
+                    )
                 canon_violations: List[Dict[str, Any]] = []
                 if screen_verdict["action"] == "allow":
                     canon_violations = self._enforce_canon(
@@ -6375,7 +7909,7 @@ class App:
                     messages[assistant_index]["meta"]["screen_action"] = (
                         screen_verdict.get("action")
                     )
-                    self.repo.append_moderation(
+                    self._record_moderation(
                         {
                             "content_type": "message",
                             "content_id": messages[assistant_index]["id"],
@@ -6399,6 +7933,21 @@ class App:
                     "message.regenerated",
                     {"turn": turn},
                     session_id=conversation_id,
+                )
+                leaked = bool(
+                    spec.canary and scan_output(delivered, [spec.canary])
+                )
+                sample = (
+                    bool(delivered)
+                    and delivered == reply
+                    and screen_verdict["action"] == "allow"
+                    and not fallback
+                    and not leaked
+                )
+                self._record_persona_drift(
+                    {"character": character, "conversation": conversation},
+                    delivered,
+                    sample=sample,
                 )
                 self._save_turn_record(
                     conversation_id=conversation_id,
@@ -9000,11 +10549,178 @@ class App:
         self.repo.save_relationship(relationship)
         return relationship
 
-    def get_relationship(
-        self, character_id: str, user_id: str = "keeper"
+    def reset_relationship(
+        self, character_id: str, user_id: str = "keeper", *,
+        confirm: Any = "", reason: Any = "", actor: Any = "operator",
+        now: Optional[float] = None,
     ) -> Dict[str, Any]:
+        """Reset a relationship to neutral after explicit confirmation (#29)."""
+
+        from . import relationship_reset
+
+        character = self._require_character(character_id)
+        try:
+            return relationship_reset.reset_relationship(
+                self.repo, character_id, user_id, confirm=confirm,
+                reason=reason, actor=actor,
+                tenant_id=str(character.get("tenant_id") or current_tenant()),
+                policy_version=self.policy_version,
+                model_version=self.model_version,
+                now=self.now() if now is None else now,
+                trace_id=current_trace_id() or new_request_id())
+        except relationship_reset.RelationshipResetError as error:
+            raise ApiError(error.status, error.code, str(error)) from error
+
+    def get_world_facts(self, world_id: str) -> Dict[str, Any]:
+        """One world's facts for the caller's tenant (#30 P27d).
+
+        The payload carries ``private`` and ``secret`` fact text, so this is an
+        operator read and not a chat read: a session needs the ``admin`` role
+        and a key needs the ``world:read`` scope (or ``admin``). ``get_world``
+        is tenant-filtered and ``list_world_facts`` joins on the tenant, so a
+        world in another tenant is a 404 rather than an empty list: an id
+        cannot probe across tenants.
+        """
+
+        require_scope("world:read")
+        if current_principal().get("mode") != "api_key":
+            require_role("admin")
+        tenant_id = current_tenant()
+        world = self.repo.get_world(world_id, tenant_id=tenant_id)
+        if world is None:
+            raise ApiError(404, "world_not_found", "world not found")
+        return {
+            "world": {
+                "id": world["id"],
+                "name": world["name"],
+                "tenant_id": world.get("tenant_id") or tenant_id,
+            },
+            "facts": [
+                {
+                    "id": row["id"],
+                    "fact": row["fact"],
+                    "visibility": row["visibility"],
+                    "valid_from": row.get("valid_from"),
+                    "valid_to": row.get("valid_to"),
+                }
+                for row in self.repo.list_world_facts(world_id, tenant_id=tenant_id)
+            ],
+        }
+
+    def get_relationship(
+        self,
+        character_id: str,
+        user_id: str = "keeper",
+        *,
+        limit: int = DEFAULT_EVENT_LIMIT,
+    ) -> Dict[str, Any]:
+        """Return stored state, decayed dimensions, and recent events (#29)."""
+
         self._require_character(character_id)
-        return self._relationship(character_id, user_id)
+        return relationship_view(
+            self.repo,
+            character_id,
+            user_id,
+            now=self.now(),
+            limit=limit,
+        )
+
+    def apply_relationship_event(
+        self,
+        character_id: str,
+        user_id: str,
+        event_type: str,
+        source_turn: int,
+        *,
+        conversation_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Apply one deterministic relationship transition and audit it (#29)."""
+        self._require_character(character_id)
+        if (isinstance(source_turn, bool) or not isinstance(source_turn, int)
+                or source_turn < 0):
+            raise ApiError(400, "bad_request", "source_turn must be a non-negative integer")
+        if conversation_id is not None:
+            conversation = self._require_conversation(conversation_id)
+            if (conversation["character_id"] != character_id
+                    or conversation.get("user_id") != user_id):
+                raise ApiError(400, "bad_request", "conversation does not belong to this relationship")
+        stamp = self.now() if now is None else float(now)
+        try:
+            transition, state = self.repo.apply_transition(
+                character_id, user_id, event_type, source_turn,
+                conversation_id=conversation_id, now=stamp,
+            )
+        except ValueError as error:
+            raise ApiError(400, "bad_request", str(error))
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(), actor="system",
+            action="relationship_transition", subject=character_id,
+            inputs={"character_id": character_id, "user_id": user_id,
+                    "type": event_type, "source_turn": source_turn,
+                    "conversation_id": conversation_id},
+            policy_version=RELATIONSHIP_POLICY_VERSION,
+            model_version=self.model_version,
+            scores=transition.decision_scores(), outcome=transition.reason,
+            trace_id=current_trace_id() or new_request_id(), created_at=stamp,
+        )
+        decision_id = record_decision(self.repo, decision, session_id=conversation_id)
+        return {
+            "applied": transition.applied, "reason": transition.reason,
+            "type": event_type, "delta": transition.delta,
+            "multiplier": transition.multiplier, "state": state,
+            "decision_id": decision_id or decision.decision_id,
+        }
+
+    def apply_dialogue_act(
+        self,
+        character_id: str,
+        user_id: str,
+        text: str,
+        source_turn: int,
+        *,
+        conversation_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Classify an explicit dialogue act and apply its transition (#29)."""
+        self._require_character(character_id)
+        if (isinstance(source_turn, bool) or not isinstance(source_turn, int)
+                or source_turn < 0):
+            raise ApiError(400, "bad_request", "source_turn must be a non-negative integer")
+        if conversation_id is not None:
+            conversation = self._require_conversation(conversation_id)
+            if (conversation["character_id"] != character_id
+                    or conversation.get("user_id") != user_id):
+                raise ApiError(400, "bad_request", "conversation does not belong to this relationship")
+        try:
+            act = classify_dialogue_act(text)
+        except ValueError as error:
+            raise ApiError(400, "bad_request", str(error))
+        stamp = self.now() if now is None else float(now)
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(), actor="system",
+            action="relationship_dialogue_act", subject=character_id,
+            inputs={"character_id": character_id, "user_id": user_id,
+                    "source_turn": source_turn, "conversation_id": conversation_id,
+                    "text": text},
+            policy_version=DIALOGUE_ACT_POLICY_VERSION,
+            model_version=self.model_version,
+            scores={"priority": float(act.priority)} if act else {},
+            outcome=act.name if act else "no_dialogue_act",
+            trace_id=current_trace_id() or new_request_id(), created_at=stamp,
+        )
+        recorded = record_decision(self.repo, decision, session_id=conversation_id)
+        classification_id = recorded or decision.decision_id
+        if act is None:
+            return {"act": None, "applied": False, "reason": "no_dialogue_act",
+                    "type": None, "delta": {}, "multiplier": 0.0,
+                    "state": self.repo.get_relationship(character_id, user_id),
+                    "classification_decision_id": classification_id, "decision_id": None}
+        result = self.apply_relationship_event(
+            character_id, user_id, act.event_type, source_turn,
+            conversation_id=conversation_id, now=stamp)
+        result.update(act=act.name, classification_decision_id=classification_id)
+        return result
 
     # -------------------------------------------------------------- proactivity
     def decide_proactive(
@@ -9111,6 +10827,28 @@ class App:
 
         character_id = payload.get("character_id")
         user_id = payload.get("user_id")
+        if character_id and current_principal():
+            self._require_character(str(character_id))
+        relationship = None
+        if (isinstance(character_id, str) and character_id
+                and isinstance(user_id, str) and user_id):
+            # The relationship read is user-scoped: naming another subject is
+            # a read admission decision, not a free lookup (#803 review B1).
+            if current_principal():
+                self._admission_subject(user_id)
+            decayed = self.repo.decayed_relationship(character_id, user_id, now)
+            relationship = {
+                "trust": round(float(decayed["trust"]), 6),
+                "tension": round(float(decayed["tension"]), 6),
+            }
+            for candidate in candidates:
+                candidate.trust = relationship["trust"]
+                candidate.tension = relationship["tension"]
+        threshold = relationship_threshold(
+            threshold,
+            trust=relationship["trust"] if relationship else 0.0,
+            tension=relationship["tension"] if relationship else 0.0,
+        )
 
         # The base policy already drops opt-outs, mute/snooze, quiet hours and
         # an explicit sent_today. Restraint is the second gate: it reads the
@@ -9156,27 +10894,12 @@ class App:
         ]
         prior_rows = []
         if user_id:
-            # One character's rows are the same rows through every conversation
-            # with that character, so ask once per character: counting them per
-            # conversation made the cap scale with the user's conversation count.
-            character_ids = []
-            seen_characters = set()
-            for conversation in self.repo.list_conversations():
-                if conversation.get("user_id") != user_id:
-                    continue
-                character_id = str(conversation.get("character_id"))
-                if character_id in seen_characters:
-                    continue
-                seen_characters.add(character_id)
-                character_ids.append(character_id)
-            for character_id in character_ids:
-                prior_rows.extend(self.repo.list_proactive(character_id, 1000))
-            deduped = {}
-            for row in prior_rows:
-                if row.get("user_id") != user_id:
-                    continue
-                deduped.setdefault(str(row.get("id") or id(row)), row)
-            prior_rows = list(deduped.values())
+            # Ask the user-scoped table directly. Walking conversations made a
+            # deleted conversation silently reset the cap even while its stored
+            # send still counted.
+            prior_rows = self.repo.list_proactive_for_user(
+                user_id, since=day_start, until=day_end, limit=1000
+            )
         ledger.extend(
             restraint_entries(prior_rows, since=day_start, until=day_end)
         )
@@ -9206,7 +10929,11 @@ class App:
         result = {
             "selected": [asdict(candidate) for candidate in selected],
             "utilities": [
-                {"kind": candidate.kind, "utility": candidate_utility(candidate)}
+                {
+                    "kind": candidate.kind,
+                    "utility": candidate_utility(candidate),
+                    "relationship": relationship_utility(candidate),
+                }
                 for candidate in candidates
             ],
             "restraint": outcomes,
@@ -9236,11 +10963,13 @@ class App:
                     "min_gap": min_gap,
                     "opt_in": bool(state.get("opt_in", True)),
                     "quiet": [quiet_hours[0], quiet_hours[1]],
+                    "relationship_trust": relationship["trust"] if relationship else 0.0,
+                    "relationship_tension": relationship["tension"] if relationship else 0.0,
                 }
             )
-
-        if character_id and current_principal():
-            self._require_character(str(character_id))
+        result["threshold"] = threshold
+        if relationship is not None:
+            result["relationship"] = relationship
 
         # P34a: a selected send is composed from one relic the caller already
         # has, and the plan is recorded with the decision so the row explains
@@ -9530,16 +11259,18 @@ class App:
             tolerance=self.webhook_tolerance,
             now=now,
         )
-        result = handle_stripe_event(event, self.repo, now=now)
-        self._append_event(
-            "billing.webhook",
-            {
-                "provider": "stripe",
-                "event_id": result.get("event_id"),
-                "type": result.get("type"),
-                "duplicate": result.get("duplicate", False),
-            },
-        )
+        with self.repo.transaction():
+            result = handle_stripe_event(event, self.repo, now=now)
+            self._append_event(
+                "billing.webhook",
+                {
+                    "provider": "stripe",
+                    "event_id": result.get("event_id"),
+                    "type": result.get("type"),
+                    "duplicate": result.get("duplicate", False),
+                },
+                _in_transaction=True,
+            )
         return 200, result
 
     # --------------------------------------------------------------- moderation
@@ -9568,26 +11299,27 @@ class App:
             "reason": optional_str(payload, "reason", max_length=MAX_REASON),
             "created_at": self.now(),
         }
-        self.repo.append_moderation(log)
+        self._record_moderation(log)
         return {"id": log["id"], "status": "received"}
 
     def block(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
         target_id = require_str(payload, "target_id", max_length=MAX_USER_ID)
         tenant_id = current_tenant()
-        self.repo.add_block(user_id, target_id, tenant_id=tenant_id)
-        self.repo.append_moderation(
-            {
-                "tenant_id": tenant_id,
-                "content_type": "user",
-                "content_id": target_id,
-                "action": "block",
-                "labels": [],
-                "reporter_id": user_id,
-                "reason": optional_str(payload, "reason", max_length=MAX_REASON),
-                "created_at": self.now(),
-            }
-        )
+        with self.repo.transaction():
+            self.repo.add_block(user_id, target_id, tenant_id=tenant_id)
+            self._write_moderation(
+                {
+                    "tenant_id": tenant_id,
+                    "content_type": "user",
+                    "content_id": target_id,
+                    "action": "block",
+                    "labels": [],
+                    "reporter_id": user_id,
+                    "reason": optional_str(payload, "reason", max_length=MAX_REASON),
+                    "created_at": self.now(),
+                }
+            )
         return {"blocked": True, "user_id": user_id, "target_id": target_id}
 
     def list_moderation(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -9769,27 +11501,239 @@ class App:
             return {"asset_id": asset_id, "skipped": "asset not found"}
         outcome = scan_asset(self.media_scanner, asset["content"], asset["mime"])
         state = state_after_scan(outcome)
-        asset = dict(asset)
-        asset["state"] = state
-        asset["scan_labels"] = list(outcome.labels)
-        asset["decision"] = outcome.decision
-        asset["decision_reason"] = outcome.reason
-        asset["decided_at"] = self.now()
-        self.repo.save_media_asset(asset)
-        stored = self._append_event(
+        decision_id = "scan_" + uuid.uuid4().hex
+        updated = self.repo.transition_media_asset(
+            asset_id,
+            tenant_id,
+            (QUARANTINED,),
+            {
+                "state": state,
+                "scan_labels": list(outcome.labels),
+                "decision": outcome.decision,
+                "decision_reason": outcome.reason,
+                "decided_at": self.now(),
+            },
+        )
+        if updated is None:
+            # A reviewer (or an earlier scan attempt) already moved the asset.
+            # Overwriting it would erase a human decision with a late verdict.
+            return {"asset_id": asset_id, "skipped": "state changed during scan"}
+        self._append_event(
             "media.scanned",
             {
                 "asset_id": asset_id,
                 "tenant_id": tenant_id,
                 "state": state,
                 "decision": outcome.decision,
+                "decision_id": decision_id,
                 "labels": list(outcome.labels),
                 "scores": dict(outcome.scores),
                 "sha256": asset["sha256"],
             },
         )
-        return {"asset_id": asset_id, "state": state, "decision_id": stored["id"]}
+        return {"asset_id": asset_id, "state": state, "decision_id": decision_id}
 
+    def list_media_reviews(self, query: Mapping[str, Any]) -> Dict[str, Any]:
+        require_scope("media:review")
+        self._require_reviewer()
+        queue = str((query.get("queue") or ["media"])[0])
+        if queue not in REVIEW_QUEUES:
+            raise BadRequest("unknown review queue %r" % queue)
+        try:
+            limit = min(100, max(1, int((query.get("limit") or ["50"])[0])))
+        except (TypeError, ValueError):
+            raise BadRequest("limit must be an integer")
+        wanted = str((query.get("state") or [QUARANTINED])[0])
+        if wanted not in (QUARANTINED, REJECTED):
+            raise BadRequest("the queue lists quarantined or rejected assets")
+        assets = self.repo.list_media_assets(current_tenant(), wanted)[:limit]
+        return {
+            "queue": queue,
+            "state": wanted,
+            "assets": [
+                {
+                    "asset_id": row["id"],
+                    "sha256": row["sha256"],
+                    "mime": row["mime"],
+                    "size": row["size"],
+                    "state": row["state"],
+                    "scan_labels": row["scan_labels"],
+                    "decision_reason": row["decision_reason"],
+                    "created_at": row["created_at"],
+                }
+                for row in assets
+            ],
+        }
+
+    def review_media(self, asset_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
+        require_scope("media:review")
+        self._require_reviewer()
+        tenant = current_tenant()
+        asset = self.repo.get_media_asset(asset_id, tenant)
+        if asset is None:
+            raise NotFound("media asset not found")
+        note = str(body.get("note") or "")[:2000]
+        try:
+            state = state_after_review(asset["state"], str(body.get("decision") or ""))
+        except MediaRefused as error:
+            if error.code == "invalid_state":
+                raise Conflict(str(error))
+            raise BadRequest(str(error))
+        decision_id = "dec_" + uuid.uuid4().hex
+        review_id = "review_" + uuid.uuid4().hex
+        now = self.now()
+        # The read above chose the transition; the store performs it. Of two
+        # reviewers who both read a quarantined asset only one moves it, and
+        # the loser gets ``None`` -- and therefore no review row -- instead of
+        # overwriting the winner's decision with a second, contradictory line.
+        claimed = self.repo.claim_media_asset(
+            asset_id,
+            tenant,
+            # Pin the transition to the state this request actually read. A
+            # union of the reviewable states would let a rejection (which can
+            # leave the asset rejected) satisfy the claim for a second reviewer
+            # who read ``quarantined``, and their approval would land on top.
+            from_states=(str(asset["state"]),),
+            to_state=state,
+            decision=state,
+            decision_reason=note or "reviewed",
+            decided_at=now,
+        )
+        if claimed is None:
+            current = self.repo.get_media_asset(asset_id, tenant)
+            if current is None:
+                raise NotFound("media asset not found")
+            raise Conflict(
+                "asset in state %r cannot be reviewed" % current["state"]
+            )
+        asset = claimed
+        self.repo.save_media_review(
+            {
+                "id": review_id,
+                "tenant_id": tenant,
+                "asset_id": asset_id,
+                "queue": "media",
+                "state": state,
+                "reviewer": str(current_principal().get("sub") or ""),
+                "decision": state,
+                "note": note,
+                "decision_id": decision_id,
+                "created_at": now,
+                "decided_at": now,
+            }
+        )
+        self._append_event(
+            "media.reviewed",
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant,
+                "decision": state,
+                "state": state,
+                "reviewer": str(current_principal().get("sub") or ""),
+                "note": note,
+                "decision_id": decision_id,
+                "review_id": review_id,
+                "sha256": asset["sha256"],
+            },
+        )
+        return {
+            "asset_id": asset_id,
+            "state": state,
+            "decision": state,
+            "decision_id": decision_id,
+            "review_id": review_id,
+        }
+
+    @staticmethod
+    def _require_reviewer() -> None:
+        roles = current_roles()
+        if "reviewer" not in roles and "admin" not in roles:
+            raise Forbidden("role 'reviewer' is required")
+
+    def _append_audit(
+        self,
+        event_type: str,
+        actor: str,
+        payload: Dict[str, Any],
+        *,
+        tenant_id: Optional[str] = None,
+        created_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Append one ledger row; the store allocates ``seq`` and the hash."""
+
+        return self.repo.append_audit(
+            {
+                "tenant_id": tenant_id or current_tenant(),
+                "event_type": event_type,
+                "actor": actor or "system",
+                "payload": payload,
+                "created_at": created_at,
+            }
+        )
+
+    def _audit_event(self, stored: Dict[str, Any]) -> None:
+        """Chain an already-stored event when its type is audited (#47).
+
+        The projection is an allowlist: a new payload field is not exported to
+        the ledger until it is named here, so message text cannot leak in by
+        accident.
+        """
+
+        event_type = str(stored.get("type") or "")
+        if event_type not in AUDITED_EVENT_TYPES:
+            return
+        payload = stored.get("payload") or {}
+        self._append_audit(
+            event_type,
+            ledger_token(str(payload.get("provider") or "system")),
+            {
+                "record_id": ledger_token_or_none(stored.get("id")),
+                "event_id": ledger_token_or_none(payload.get("event_id")),
+                "type": ledger_token_or_none(payload.get("type")),
+                "duplicate": bool(payload.get("duplicate")),
+            },
+            created_at=stored.get("created_at"),
+        )
+
+    def _record_moderation(self, log: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a moderation decision and its ledger row in one transaction."""
+
+        with self.repo.transaction():
+            return self._write_moderation(log)
+
+    def _write_moderation(self, log: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a moderation decision and chain its id-and-labels projection.
+
+        Every moderation caller goes through here, so report, block, output
+        screening and self-harm support all leave the same evidence shape. The
+        free-text ``reason`` stays in ``moderation_logs`` and never enters the
+        ledger. The ledger projection keeps only identifier-shaped tokens:
+        caller prose (a display name, an email address or URL in a label, a
+        free-text content id) is stored as a ``sha256:`` digest, while the raw
+        value remains in the erasable moderation row (#47 R3 F1/F2/F3).
+        """
+
+        value = dict(log)
+        value.setdefault("id", "mod_" + uuid.uuid4().hex[:16])
+        value.setdefault("tenant_id", current_tenant())
+        value.setdefault("created_at", self.now())
+        self.repo.append_moderation(value)
+        self._append_audit(
+            "moderation.decision",
+            ledger_token(str(value.get("reporter_id") or "system")),
+            {
+                "moderation_id": ledger_token(value["id"]),
+                "action": ledger_token_or_none(value.get("action")),
+                "content_type": ledger_token_or_none(value.get("content_type")),
+                "content_id": ledger_token_or_none(value.get("content_id")),
+                "labels": [
+                    ledger_token(label) for label in value.get("labels") or []
+                ],
+            },
+            tenant_id=value["tenant_id"],
+            created_at=value["created_at"],
+        )
+        return value
 
     def _append_event(
         self,
@@ -9797,6 +11741,7 @@ class App:
         payload: Dict[str, Any],
         *,
         session_id: Optional[str] = None,
+        _in_transaction: bool = False,
     ) -> Dict[str, Any]:
         """Append the audit event and route its webhook fan-out exactly once.
 
@@ -9830,6 +11775,7 @@ class App:
         }
         if collector is None or not collector.enabled or not user_id:
             stored = self.repo.append_event(record)
+            self._audit_event(stored)
             # #67: the flag stops deliveries, never the audit row. A subscriber
             # that is down must not be able to make the system forget what
             # happened, and turning the flag back on must not replay the gap.
@@ -9842,7 +11788,8 @@ class App:
                 )
             return stored
         tenant_id = current_tenant()
-        with self.repo.transaction():
+
+        def write_traced() -> Dict[str, Any]:
             stored = self.repo.append_event(record)
             # #67: a traced event takes the outbox path, so the switch has to be
             # consulted here too -- resolving it before the transaction is what
@@ -9859,7 +11806,15 @@ class App:
                         "payload": {"event_id": stored["id"], "user_id": user_id},
                     }
                 )
-        return stored
+            # #47 R3 F3: the ledger row joins the event/outbox transaction so a
+            # failed append cannot leave a stored event with no evidence.
+            self._audit_event(stored)
+            return stored
+
+        if _in_transaction:
+            return write_traced()
+        with self.repo.transaction():
+            return write_traced()
 
     # -------------------------------------------------------------------- meta
     def _overload_error(
@@ -10874,6 +12829,19 @@ class App:
             if method == "POST" and parts == ["v1", "auth", "session"]:
                 return 201, self.create_session(body)
 
+            if (
+                method == "GET"
+                and parts == ["v1", "media", "reviews"]
+            ):
+                return 200, self.list_media_reviews(query)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "media", "reviews"]
+            ):
+                return 200, self.review_media(parts[3], body)
+
             if method == "POST" and parts == ["v1", "media"]:
                 return 202, self.upload_media(body)
 
@@ -11018,6 +12986,48 @@ class App:
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
                 return 200, self.get_character(parts[2])
 
+            if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
+                return 200, self.update_character(parts[2], body)
+
+            if (
+                method == "POST"
+                and len(parts) == 5
+                and parts[:2] == ["v1", "characters"]
+                and parts[3:] == ["persona", "upgrade"]
+            ):
+                return 200, self.bulk_upgrade_character_persona(parts[2], body)
+
+            if (
+                method in ("GET", "POST")
+                and len(parts) == 4
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "experiments"
+            ):
+                if method == "GET":
+                    items, next_cursor = paginate(
+                        self.list_persona_experiments(parts[2]),
+                        limit=self._query_int(query, "limit", 20),
+                        cursor=query.get("cursor", [None])[0],
+                        sort_key="persona_experiments",
+                    )
+                    return 200, {"items": items, "next_cursor": next_cursor}
+                return 201, self.create_persona_experiment(parts[2], body)
+
+            if (
+                method == "GET"
+                and len(parts) == 6
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "experiments"
+                and parts[5] == "exposures"
+            ):
+                items, next_cursor = paginate(
+                    self.list_persona_exposures(parts[2], unquote(parts[4])),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="persona_exposures",
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
             if (
                 method == "POST"
                 and len(parts) == 4
@@ -11067,6 +13077,14 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "conversations"]:
                 return 200, self.get_conversation(parts[2])
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "persona"
+            ):
+                return 200, self.upgrade_conversation_persona(parts[2], body)
 
             if (
                 method == "GET"
@@ -11120,6 +13138,17 @@ class App:
                 and parts[3] == "rollback"
             ):
                 return 200, self.rollback_conversation(parts[2], body)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "scenes"]
+                and parts[3] == "turns"
+            ):
+                self._enforce_residency(headers)
+                return self._shedded_turn(
+                    lambda: self.post_scene_turn(parts[2], body)
+                )
 
             if method == "POST" and parts == ["v1", "memories", "forget-topic", "preview"]:
                 return 200, self.preview_forget_topic(body)
@@ -11217,9 +13246,23 @@ class App:
                     recurring_interval=interval,
                 )
 
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "worlds"]
+                and parts[3] == "facts"
+            ):
+                return 200, self.get_world_facts(parts[2])
+
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "relationships"]:
                 user_id = query.get("user_id", ["keeper"])[0]
-                return 200, self.get_relationship(parts[2], user_id)
+                try:
+                    limit = check_event_limit(
+                        self._query_int(query, "limit", DEFAULT_EVENT_LIMIT)
+                    )
+                except RelationshipQueryError as error:
+                    raise ApiError(400, "bad_request", str(error))
+                return 200, self.get_relationship(parts[2], user_id, limit=limit)
 
             if method == "POST" and parts == ["v1", "proactive", "decide"]:
                 return 200, self.decide_proactive(body)

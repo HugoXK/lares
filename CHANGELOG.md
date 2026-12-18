@@ -5,6 +5,57 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A drifting Lar is corrected on the next turn (#26)**: every delivered
+  reply now updates the persisted `persona_drift` baseline inside one
+  repository transaction, and the first reply to cross the alarm appends one
+  `persona.drift` event. The next prompt carries a bounded
+  `## Style correction` built from aggregate scores only, cleared by the same
+  hysteresis rule; regeneration applies it too, and a hand-edited card falls
+  back to defaults.
+- **Multi-character scenes (#33)**: migration v26 adds `scenes`, v27 adds the
+  `scene_members` cast, both forward-only and mirrored in SQLite, Postgres and
+  the in-memory store. `round_robin` selects the next speaker deterministically
+  after the most recent assistant speaker (if that member left the cast the walk
+  restarts at the first current member; a later joiner is appended);
+  `user_directed` requires an explicit cast member.
+  `POST /v1/scenes/{sceneId}/turns` returns the reply with `speaker` and
+  `participants`, stores `meta.speaker` on every transcript row, and retrieves
+  and writes memory only under the speaking character. An unknown policy, an
+  empty cast or an outsider is a typed 400 before any write, and the DSAR erase
+  drops scenes and cast rows with their conversation.
+- **Existing security events now feed the ledger, and operators can verify or
+  export it (#47)**: a `401` is chained as `auth.failure` under the explicit
+  `unauthenticated` tenant; every `append_moderation` caller goes through one
+  helper that chains `moderation.decision`; and the `billing.webhook` event is
+  projected by an allowlist. The projection carries ids, actions, labels and
+  hashes, never message text or the free-text moderation `reason`. An audit
+  failure fails a moderation or billing action rather than claiming success;
+  an authentication failure still returns `401` and logs the broken store.
+  `lares audit verify --from --to [--json]` names the exact first divergence,
+  and `lares audit export --from --to --out` writes a `0600` JSONL bundle plus
+  its manifest, re-reads the file from disk, and deletes it unless that copy
+  verifies. Signed anchors, partitioning, and the nightly verifier remain
+  follow-ups on the card.
+- **Media is quarantined until a scan and a reviewer approve it (#46)**: new
+  `POST /v1/media` uploads are stored as `quarantined` and a `media_scan` job
+  runs the scanner port. `GET /v1/media/{id}` refuses with `409` until the
+  state is `approved`; a provider failure or `unknown` decision never
+  approves. The default scanner is `DenyUnknownScanner`. Reviewers use
+  `GET /v1/media/reviews` and `POST /v1/media/reviews/{asset}` (the `reviewer`
+  role), every decision appends a `media_reviews` row and a `media.reviewed`
+  event with one `decision_id`, and `lares audit media --asset <id>`
+  reconstructs the chain. Schema v37/v38 add the asset and review tables on all
+  three adapters; DSAR erase removes both, and `LARES_MEDIA_*` bounds MIME,
+  size, and retention.
+- **Media has a refusal drill (#46)**: `python3 -m lares bench --suite media`
+  runs 14 offline attempts against the media approval path through the real
+  dispatcher. Reads before a scan, after an `unknown` verdict, after a
+  rejection, from a member, from another tenant, and after a scanner outage
+  must return no bytes (`unapproved_serve_rate` 0.0000); unsupported MIME,
+  oversize, malformed base64 and empty uploads must store nothing; a rejected
+  digest must not be re-served; and upload/scan/review must share one audit
+  chain with a `decision_id` per step. An approved asset still serves exactly
+  its own bytes (the positive control, so refusing everything cannot pass).
 - **A trace digest is stored as computed (#790)**: a value that is a pure
   lowercase hex digest (32-128 characters) reaches a span verbatim. The CN
   mobile rule read eleven digits inside a hash as a phone number and spliced
@@ -180,11 +231,15 @@ record.
   TTL plus the tenant's retrieval epoch. `cache_report` is text-free and reads
   only counters; an empty cache is exit `0`. Counters are process-local, so the
   CLI reports its own fresh cache rather than another process's.
-- **Turn traces cascade on conversation delete (ADR 0017, #603)**: the decision
-  is recorded, not implemented yet. A `turn_traces.conversation_id` foreign key
-  with `ON DELETE CASCADE` makes the erase's conversation delete the single
-  cascade point, closing the cross-connection residue that could commit a trace
-  between the sweep and the delete.
+- **Turn traces cascade on conversation delete (ADR 0017, #603)**: schema v41
+  adds a forward-only `turn_traces.conversation_id` foreign key to
+  `conversations(id)` with `ON DELETE CASCADE`; the migration first deletes
+  existing rows whose parent conversation is already gone. The erase's
+  conversation delete is now the single cascade point, closing the
+  cross-connection residue that could commit a trace between the sweep and the
+  delete. On Postgres a guarded trace insert that loses the lock race gets
+  `23503` and returns `None` instead of storing an orphan; SQLite rebuilds the
+  table with the same constraint and keeps the four indexes.
 - **Retrieval has a recall gate (#623)**: `make bench-recall` scores the
   retrieval path against a checked-in world of human-labelled neighbours and
   reports `recall@k`, p50/p95 latency, and the candidates scanned. The target
@@ -272,6 +327,20 @@ record.
   score while leaving the fused order untouched is the "silently ignored"
   failure the card names. `character` moves `0.9 -> 1.0`, and equal fused rank,
   score and creation time fall back to the fixed order before the memory id.
+- **The evidence pack now runs its proofs (#628)**: alongside `age` and
+  `crisis`, the signed pack carries deterministic `tests` (controls precision,
+  recall, and undo), `red_team` (adversarial cases by category and failing ids),
+  `incidents` (a tabletop self-harm escalation captured and acknowledged), and
+  `dsar` (a whole-subject erase that leaves only the `dsar.erased` marker).
+  `build` fails when a required proof reports `passed: false`, and `verify`
+  re-runs every proof, so a regression invalidates an old pack. Only counts,
+  versions, and synthetic results are stored; the tabletop subject never appears.
+- **The safety policy is a signed, verifiable pack (#628)**: `lares compliance
+  build` exports the age and crisis matrices with the versions the code loaded,
+  signs the canonical JSON with the existing evidence key, and `lares
+  compliance verify` re-collects the artifacts so a pack signed before a matrix
+  change fails. `--require` narrows the scope and the pack records that list.
+  The pack carries no user id, message text, or verification evidence.
 - **Retrieval fuses BM25 and dense rankings (#624)**: `rank_candidates(...,
   fusion=True)` adds Okapi BM25 over the turn's visible pool and fuses it with
   the dense cosine ranking and a non-lexical quality signal by reciprocal-rank
@@ -512,6 +581,14 @@ record.
   still declares no runtime dependency, and `docs/requirements.txt` pins
   only the toolchain the build actually runs.
 
+- **Persona drift is measured per axis, not as one score (#78)**:
+  `lares/persona_report.py` reports canon coverage, voice, length and forbidden
+  topics separately, names the worst reply ids, and leaves an axis null rather
+  than crediting a pass when it cannot judge it. `lares persona check
+  --character <id> --limit N [--json]` reads the last replies from the
+  repository; `--fixture` reads a transcript offline, and `make persona-check`
+  runs the committed one. It is a signal, not a certification.
+
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
   they are regular, non-symlink, mode `0600`, owned by the process, and contain
@@ -521,6 +598,18 @@ record.
   can leak key bytes. This is
   custody only: data encryption still needs the AEAD adapter proposed in ADR
   0012, and `DevCipher` remains framing-only.
+
+- **The audit ledger is a schema table with a per-tenant chain in every adapter
+  (#47)**: schema v24 adds `audit_ledger`. `append_audit` validates the
+  caller's half, then allocates the global `seq` and the hash in one serialised
+  step - `BEGIN IMMEDIATE` under SQLite, a per-tenant
+  `pg_advisory_xact_lock` under Postgres, an `RLock` in memory - so two appends
+  cannot fork a tenant's chain, including the first two rows of a tenant with
+  no tail to lock. `iter_audit` filters by sequence range, tenant and limit.
+  `prune_events` never touches the table, pinned by the shared contract test.
+  The events are not wired to it yet; that is the next slice. `lares audit
+  verify` and `lares audit export` provide the read-only CLI over the ledger
+  range.
 
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
@@ -600,6 +689,18 @@ record.
   migration, the export bundle, and the CLI land in the stacked slices; nothing
   appends yet.
 
+- **PII is detected and redacted on the log and trace surfaces (#48)**:
+  `lares.pii` deterministically finds e-mail, E.164/CJK phone, Luhn-valid card,
+  US SSN, CN resident id, and IBAN spans after NFKC/zero-width normalisation.
+  `JsonFormatter` applies the versioned `logs` policy to the message, nested
+  fields, and exceptions, so every existing `log_event` call is covered without
+  a call-site change; traces keep the last four characters of a span. The new
+  `lares audit pii --surface logs|traces` is an explicitly post-hoc residual
+  scanner, and `--corpus` prints per-class recall and false-positive rate
+  against the committed fixtures (currently 100% recall per class, 0% FPR over
+  50 positive and 60 benign records). Detection is stdlib-only: no model call,
+  network, migration, or dependency. Memory tagging, tokenisation, prompt
+  redaction, and DSAR PII coverage remain follow-ups on the card.
 - **A turn is assembled from one token budget instead of a character cap
   (#23)**: `LARES_CONTEXT_BUDGET_TOKENS` sets one budget for the whole
   prompt. `assemble_messages` now spends it through `context_budget.plan`

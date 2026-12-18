@@ -1,8 +1,8 @@
 # ADR 0017: cascading turn traces on conversation delete
 
-Status: proposed (option A signed on #603, 2026-12-08). Numbered 0017 because
-0013–0016 were taken on `main` while this card waited; the card's original
-0013 path is stale.
+Status: accepted and implemented (option A signed on #603, 2026-12-08;
+landed as schema v41 on 2026-12-18). Numbered 0017 because 0013–0016 were taken
+on `main` while this card waited; the card's original 0013 path is stale.
 
 ## Context
 
@@ -11,9 +11,9 @@ by `list_turn_traces(user_id=...)` and `dsar_export`. The row describes a turn
 of a conversation the erase removed.
 
 The erase runs every sweep inside one transaction, but it deletes traces before
-conversations: `lares/postgres.py:3065` sweeps `turn_traces`, and
-`lares/postgres.py:3140` deletes `conversations`. `turn_traces` carries no
-foreign key (`lares/postgres.py:318`), so nothing couples the statements. Under
+conversations: `lares/postgres.py:3406` sweeps `turn_traces`, and
+`lares/postgres.py:3500` deletes `conversations`. `turn_traces` carried no
+foreign key (`lares/postgres.py:333`), so nothing coupled the statements. Under
 `READ COMMITTED`, a second connection can commit a guarded trace insert between
 the sweep and the conversation delete: its `INSERT ... SELECT ... WHERE EXISTS
 (conversation)` still sees the pre-erase conversation row, and the already-run
@@ -42,15 +42,20 @@ ALTER TABLE turn_traces
 
 Before the constraint is validated, the same migration removes rows whose
 `conversation_id` has no parent conversation. Those rows are exactly the residue
-of an earlier erase. The migration records the deletion count and deletes only
-that set; it never touches a trace with a live parent.
+of an earlier erase. Postgres records the deletion count in a `RAISE NOTICE`,
+and the migration deletes only that set; it never touches a trace with a live
+parent.
 
-SQLite cannot add a foreign key in place. A forward-only registry step
-rebuilds `turn_traces`
-with the constraint, copies the rows, enables `PRAGMA foreign_keys=ON`, and
-keeps the indexes. The step is forward-only and checksummed through the registry
-in `lares/migrations.py`; `SCHEMA_VERSION` moves by one. Like every registry
-step it is recorded in `schema_migrations`, so a re-run is a no-op.
+SQLite cannot add a foreign key in place. A forward-only registry step (v41)
+rebuilds `turn_traces` with the constraint, copies only rows whose parent still
+exists or whose `conversation_id` is NULL (so old orphan residue is dropped),
+keeps the indexes, and runs with `PRAGMA foreign_keys=ON`. The step is
+checksummed through the registry in `lares/migrations.py`; `SCHEMA_VERSION`
+moves from 40 to 41. Like every registry
+step it is recorded in `schema_migrations`, so a re-run is a no-op. On Postgres
+the guarded trace insert catches a `23503` foreign-key violation (the erase's
+delete won the lock race) and returns `None`, the same result as an already
+missing conversation.
 
 ## Alternatives considered
 
@@ -66,19 +71,24 @@ step it is recorded in `schema_migrations`, so a re-run is a no-op.
 The interleave regression is
 `PostgresRepositoryTests::test_trace_committed_inside_erase_window_leaves_no_orphan`:
 two connections at `READ COMMITTED`, one erasing and one committing a trace
-between the trace sweep and the conversation delete. It runs only in CI's
-`postgres` job, where a DSN exists. Locally it is decorated with
-`skipUnless(LARES_TEST_POSTGRES_DSN, "no Postgres DSN")` and skips.
+between the trace sweep and the conversation delete. It runs only when a DSN is
+set (`LARES_TEST_POSTGRES_DSN`), which CI's `postgres` job provides. Locally it
+is skipped without that variable.
 
 A skip is not evidence and cannot stand in for the CI `postgres` job. The ADR
-declares the Postgres regression, run in that job, as the merge evidence for the
-interleave.
+declares that Postgres regression, run in that job, as the merge evidence for the
+interleave. `PostgresEraseWindowTests::test_v41_removes_orphan_traces_and_adds_the_cascade_foreign_key`
+also runs there and proves the migration deletes the old orphan residue, adds
+the `ON DELETE CASCADE` constraint, and records v41.
 
-SQLite gets the structural proof a DSN cannot add: a migration test reads
+SQLite gets the structural proof a DSN cannot add in
+`TurnTraceCascadeMigrationTests`: one test reads
 `PRAGMA foreign_key_list(turn_traces)` and asserts the cascade, plus a
-behavioural test that deleting a conversation removes its traces. The in-memory
-adapter keeps the same contract case by turn id. Those tests plus the CI
-`postgres` run are the declared evidence.
+behavioural test that deleting a conversation removes its traces; another
+upgrades a legacy pre-v41 table, checks the orphan row is dropped while live and
+conversation-less rows survive, the four indexes return, and a replay is safe.
+The in-memory adapter keeps its existing hard-delete contract by turn id. Those
+tests plus the CI `postgres` run are the declared evidence.
 
 ## Consequences and rollback
 

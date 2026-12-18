@@ -227,7 +227,15 @@ def can_serve(state: str) -> bool:
 
 
 def state_after_review(current: str, decision: str, *, queue: str = "media") -> str:
-    """Apply a reviewer's approve/reject to a quarantined or rejected asset."""
+    """Apply a reviewer's approve/reject to a quarantined or rejected asset.
+
+    A review is a **human override** of the scanner verdict, not a refinement of
+    it: an asset the scanner quarantined may be approved, and a rejected asset
+    may be reviewed again. The scanner's ``scan_labels`` stay on the row as the
+    evidence of what was overridden; the reviewer's note becomes the asset's
+    ``decision_reason`` and the append-only ``media_reviews`` row records who
+    decided and with which ``decision_id``.
+    """
 
     if queue not in REVIEW_QUEUES:
         raise MediaRefused("unknown_queue", f"review queue {queue!r} is not known")
