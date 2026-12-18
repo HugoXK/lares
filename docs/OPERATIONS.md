@@ -1837,6 +1837,12 @@ cost and text. Both resolve the character in `--tenant`/`LARES_TENANT_ID`,
 exit `2` `character_not_found` otherwise, escape control characters, and read
 only.
 
+`lares voice exemplars ... --embeddings` additionally ranks by scene-embedding
+similarity through the configured embedding provider, and
+`LARES_VOICE_SCENE_EMBEDDINGS=true` makes that the default for the command.
+The listing names the provider it used; a provider that fails or answers with
+the wrong shape exits `2` `embedding_failed` instead of falling back silently.
+
 ### Persona experiments
 
 Admins define immutable A/B definitions with `POST /v1/characters/:id/experiments`
