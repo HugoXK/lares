@@ -6257,7 +6257,9 @@ class InMemoryRepository(
                 "target_id": target_id,
                 "created_at": created_at,
             }
-            for (tenant_id, owner_id, target_id), created_at in self.blocks.items()
+            # Snapshot before iterating: ``add_block`` is unlocked, and a writer
+            # growing the mapping mid-loop raises "dictionary changed size".
+            for (tenant_id, owner_id, target_id), created_at in tuple(self.blocks.items())
             if owner_id == user_id
         ]
         rows.sort(

@@ -5015,6 +5015,24 @@ class InMemoryReaderConcurrencyTests(unittest.TestCase):
         self.assertTrue(repo.is_blocked("u-1", "lar_0"))
         self.assertTrue(repo.is_blocked("u-1", "lar_3"))
 
+    def test_list_blocks_reads_a_snapshot_while_blocks_grow(self):
+        repo = InMemoryRepository()
+        for index in range(4):
+            repo.add_block("u-1", "lar_%d" % index)
+
+        def write(index):
+            # ``add_block`` is the public writer; the pop only keeps the
+            # container small so 100,000 reads fit in the deadline.
+            repo.add_block("u-2", "lar_live_%d" % index)
+            repo.blocks.pop(("default", "u-2", "lar_live_%d" % (index - 4)), None)
+
+        self._race(write, lambda: repo.list_blocks("u-1"))
+
+        self.assertEqual(
+            {row["target_id"] for row in repo.list_blocks("u-1")},
+            {"lar_0", "lar_1", "lar_2", "lar_3"},
+        )
+
     def test_get_subscription_reads_a_snapshot_while_subscriptions_grow(self):
         repo = InMemoryRepository()
         repo.save_subscription({"user_id": "u-1", "tenant_id": "t1"})
