@@ -359,6 +359,12 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **Tenant keys can rotate with a dual-read window (#622)**: `Keyring.rotate`
+  makes a fresh key current and keeps the predecessor under `retired` in the
+  same `0600` file. `AesGcmCipher.open` resolves the frame's `key_id` through
+  `Keyring.load_key`, so a blob sealed before rotation still opens; new writes
+  use the new id. The rewrite is atomic, a malformed retired entry fails
+  closed, and a shred still removes the whole history with the file.
 - **Forward-only payload backfill (#622)**: `lares crypto backfill` rewrites
   the raw rows that still lack the sealed prefix in `messages`, `memories`,
   `turn_traces.spans_json`, and `turn_traces.prompt_preview` through the
