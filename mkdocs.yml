@@ -41,6 +41,7 @@ nav:
   - API: API.md
   - Architecture: ARCHITECTURE.md
   - CompanionBench: COMPANIONBENCH.md
+  - Compliance: COMPLIANCE.md
   - Design: DESIGN.md
   - MCP: MCP.md
   - Memory: MEMORY.md
@@ -49,6 +50,7 @@ nav:
   - Proactivity: PROACTIVITY.md
   - Roadmap: ROADMAP.md
   - Safety: SAFETY.md
+  - SLO: SLO.md
   - SDK: SDK.md
   - Reference:
       - API reference: reference/API.md
@@ -73,6 +75,8 @@ nav:
       - "0013 Feature flags": adr/0013-feature-flags.md
       - "0014 Embedding identity key": adr/0014-embedding-identity-key.md
       - "0015 No runtime third-party translation": adr/0015-no-runtime-third-party-translation.md
+      - "0016 Branch owner scoping": adr/0016-branch-owner-scoping.md
+      - "0017 Cascading turn traces": adr/0017-turn-trace-cascade.md
 
 markdown_extensions:
   - admonition

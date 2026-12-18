@@ -14,9 +14,11 @@ truth (``sqlite_master`` after the adapter applies the DDL), and the Postgres
 inventory is compared against it when ``LARES_TEST_POSTGRES_DSN`` is set.
 """
 
+import functools
 import json
 import os
 import re
+import sys
 import time
 import unittest
 from unittest import mock
@@ -27,6 +29,48 @@ from lares.repository import InMemoryRepository, SqliteRepository
 from lares.service import App
 
 DSN = os.environ.get("LARES_TEST_POSTGRES_DSN")
+
+# How many arm cases actually executed. The Postgres job sets the DSN, so the
+# arm is mandatory there and a skip must be a red rather than a green.
+_POSTGRES_ARM_CASES = 0
+
+
+def _required_postgres_case(test):
+    """Run ``test``, turning a skip in a DSN-required arm into a failure."""
+
+    @functools.wraps(test)
+    def required(self, *args, **kwargs):
+        global _POSTGRES_ARM_CASES
+        _POSTGRES_ARM_CASES += 1
+        try:
+            return test(self, *args, **kwargs)
+        except unittest.SkipTest as error:
+            raise AssertionError(
+                "Postgres arm skipped although LARES_TEST_POSTGRES_DSN is set: %s"
+                % (error,)
+            ) from error
+
+    return required
+
+
+def postgres_arm(target):
+    """Gate a case on a live Postgres; a configured DSN makes the arm required.
+
+    Without ``LARES_TEST_POSTGRES_DSN`` the case is skipped as before. With it,
+    the case must run: a skip would report green while proving nothing, so it
+    becomes a failure instead (the #304 failure mode).
+    """
+    if not DSN:
+        return unittest.skip("set LARES_TEST_POSTGRES_DSN to run Postgres tests")(
+            target
+        )
+    if isinstance(target, type):
+        for name, value in list(vars(target).items()):
+            if name.startswith("test") and callable(value):
+                setattr(target, name, _required_postgres_case(value))
+        return target
+    return _required_postgres_case(target)
+
 
 # table -> key in ``hard_delete_user_data``'s ``erased`` result. The data
 # lives in :mod:`lares.dsar` so the export side reads the same inventory.
@@ -140,6 +184,17 @@ def _seed(repo, tag: str):
             "tenant_id": "default",
         }
     )
+    # #33 P30a: a scene and its cast belong to the conversation, so an erase
+    # must drop both through the conversation ids it removes.
+    repo.save_scene(
+        {
+            "id": "scene-" + tag,
+            "conversation_id": conversation,
+            "turn_policy": "round_robin",
+            "created_at": 1.0,
+        }
+    )
+    repo.join_scene("scene-" + tag, character, "lead", 1.0)
     repo.append_message(
         {
             "id": "msg-" + tag,
@@ -318,12 +373,35 @@ def _seed(repo, tag: str):
         }
     )
     repo.add_block(user, "target-" + tag, tenant_id="default")
+    # P32a (#35): a receipt names the subject, so an erase must drop it too.
+    repo.record_delivery(
+        "dec-" + tag,
+        "inbox",
+        "dk-" + tag,
+        now=1.0,
+        tenant_id="default",
+        user_id=user,
+        character_id=character,
+    )
     repo.save_proactive_prefs(
         {
             "user_id": user,
             "tenant_id": "default",
             "fatigue": 0.5,
             "fatigue_updated_at": 1.0,
+        }
+    )
+    # #710: an inbox row is the subject's delivery state over a proactive
+    # decision, so the erase has to remove it by user_id as well.
+    repo.save_inbox_item(
+        {
+            "id": "inb-" + tag,
+            "decision_id": "pd-" + tag,
+            "tenant_id": "default",
+            "user_id": user,
+            "character_id": character,
+            "created_at": 1.0,
+            "state": "unread",
         }
     )
     repo.save_idempotency(
@@ -410,6 +488,11 @@ def _seed(repo, tag: str):
             "updated_at": 1.0,
         }
     )
+    repo.save_turn_record({
+        "user_id": user, "conversation_id": conversation, "turn": 1,
+        "character_id": character, "prompt_text": "private " + tag,
+        "output_text": "reply " + tag, "created_at": 1.0,
+    })
     repo.enqueue_job(
         {
             "id": "job-" + tag,
@@ -424,6 +507,52 @@ def _seed(repo, tag: str):
             "pattern": "private topic " + tag,
             "created_at": 1.0,
             "meta": {"source": "coverage"},
+        }
+    )
+    # #55: a pending decision can quote the words before any relic exists.
+    repo.save_memory_approval(
+        {
+            "tenant_id": "default",
+            "user_id": user,
+            "character_id": character,
+            "tool": "write",
+            "payload": {"text": "subject approval"},
+            "created_at": 1.0,
+            "expires_at": 10.0,
+        }
+    )
+    # #46: the asset row is the bytes; erasing the uploader must remove it.
+    repo.save_media_asset(
+        {
+            "id": "media-" + tag,
+            "tenant_id": "default",
+            "user_id": user,
+            "sha256": (tag + "0" * 64)[:64],
+            "mime": "image/jpeg",
+            "size": 10,
+            "state": "quarantined",
+            "scan_labels": ["unknown"],
+            "decision": "unknown",
+            "decision_reason": "coverage",
+            "content": b"subject-media",
+            "created_at": 1.0,
+            "decided_at": None,
+            "retention_until": 2.0,
+        }
+    )
+    repo.save_media_review(
+        {
+            "id": "review-" + tag,
+            "tenant_id": "default",
+            "asset_id": "media-" + tag,
+            "queue": "media",
+            "state": "approved",
+            "reviewer": "moderator",
+            "decision": "approved",
+            "note": "coverage",
+            "decision_id": "decision-" + tag,
+            "created_at": 1.0,
+            "decided_at": 1.0,
         }
     )
     return user, character, conversation, memory
@@ -454,6 +583,7 @@ def _assert_erased(test, repo, ids) -> None:
 
     test.assertEqual(repo.get_embeddings([memory]), {})
     test.assertEqual(repo.list_memory_patterns(user_id=user), [])
+    test.assertEqual(repo.list_memory_approvals(user_id=user), [])
     test.assertEqual(repo.list_messages(conversation), [])
     test.assertEqual(
         [item for item in repo.list_conversations() if item["user_id"] == user],
@@ -480,6 +610,8 @@ def _assert_erased(test, repo, ids) -> None:
         [item for item in repo.list_proactive(character) if item.get("user_id") == user],
         [],
     )
+    test.assertIsNone(repo.get_media_asset("media-" + user[2:]))
+    test.assertIsNone(repo.get_media_review("review-" + user[2:]))
     test.assertIsNone(repo.get_idempotency("idem-" + user[2:]))
     test.assertEqual(
         [item for item in repo.list_outbox_events(limit=100)
@@ -488,6 +620,7 @@ def _assert_erased(test, repo, ids) -> None:
     )
     test.assertFalse(repo.outbox_offset_recorded("probe", "obx-" + user[2:]))
     test.assertEqual(repo.list_turn_traces(user_id=user), [])
+    test.assertIsNone(repo.get_turn_record(conversation, 1))
     test.assertEqual(repo.list_turn_retrievals(user_id=user), [])
     test.assertEqual(repo.list_stream_frames("default", conversation + ":1"), [])
     tag = user[2:]
@@ -572,7 +705,7 @@ class InventoryGuardTests(unittest.TestCase):
             self.assertTrue(reason.strip(), key)
             self.assertIsNone(TEMPORARY_WORDING.search(reason), key)
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_schema_matches_sqlite_inventory(self):
         from lares.postgres import PostgresRepository
 
@@ -652,7 +785,7 @@ class SqliteConversationlessTraceGuardTests(unittest.TestCase):
             repository.close()
 
 
-@unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+@postgres_arm
 class PostgresEraseCoverageTests(unittest.TestCase):
     def test_every_classified_table_is_erased(self):
         from lares.postgres import PostgresRepository
@@ -749,7 +882,7 @@ class JobsEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_sweeps_the_subject_job(self):
         from lares.postgres import PostgresRepository
 
@@ -949,7 +1082,7 @@ class WebhookPayloadEraseTests(unittest.TestCase):
     # a first erase over a freshly seeded row, so chaining it after
     # ``_assert_stubbed`` on the same database read a legitimate 0 as a failure
     # (postgres integration job 143568451251, 2026-12-02).
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_stubs_the_subject_payload(self):
         repository = self._fresh_postgres()
         try:
@@ -957,7 +1090,7 @@ class WebhookPayloadEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_erases_a_client_reference_id_delivery(self):
         repository = self._fresh_postgres(seed=False)
         try:
@@ -965,7 +1098,7 @@ class WebhookPayloadEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_erase_is_idempotent(self):
         repository = self._fresh_postgres()
         try:
@@ -1075,6 +1208,7 @@ TRUNCATED_SECTIONS = {
     "traces": False,
     "retrievals": False,
     "patterns": False,
+    "approvals": False,
     # #464
     "shares": False,
 }
@@ -1255,6 +1389,30 @@ class ExportTruncationTests(unittest.TestCase):
         self.assertEqual(payload["truncated"], {**TRUNCATED_SECTIONS, "events": True})
         self.assertEqual(len(payload["events"]), CAP)
 
+    def test_the_ledger_outcome_rides_on_the_subject_event(self):
+        # #34: every ledger row is written from ``append_proactive``, so the
+        # export must not return the judgement twice; the row the subject owns
+        # gains the outcome its event cannot carry.
+        self.repo.append_proactive(
+            {
+                "id": "pro-ledger",
+                "character_id": "chr-1",
+                "user_id": "u-1",
+                "kind": "decision",
+                "payload": {"note": "u1-own-proactive"},
+                "decision": {},
+                "created_at": 1.0,
+            }
+        )
+        self.repo.record_proactive_outcome("pro-ledger", outcome="reply")
+
+        proactive = self._payload()["proactive"]
+
+        ids = [row["id"] for row in proactive]
+        self.assertEqual(ids.count("pro-ledger"), 1)
+        row = next(row for row in proactive if row["id"] == "pro-ledger")
+        self.assertEqual(row["outcome"], "reply")
+
     def test_proactive_is_measured_before_the_owner_filter(self):
         self._proactive("subject", user="u-1")
         for index in range(CAP):
@@ -1304,7 +1462,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+@postgres_arm
 class PostgresOutboxEraseTests(unittest.TestCase):
     """#105: PG DSAR erase sweeps the subject's outbox rows in one transaction."""
 
@@ -1357,3 +1515,160 @@ class PostgresOutboxEraseTests(unittest.TestCase):
             row["id"] for row in self.repository.list_outbox_events(limit=100)
         }
         self.assertIn(removed["id"], remaining)
+
+
+# The Postgres coverage test above needs a DSN, so without one a missing DELETE
+# in that adapter's statements tuple would pass unnoticed. This reads the
+# adapter's own source instead: every table the classification promises must be
+# named by a DELETE in ``PostgresRepository.hard_delete_user_data``.
+def _postgres_erase_tables() -> set:
+    import ast
+    import pathlib
+    import re
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "lares" / "postgres.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "hard_delete_user_data":
+            tables = set()
+            for child in ast.walk(node):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    tables.update(re.findall(r"DELETE FROM ([a-z_]+)", child.value))
+            return tables
+    return set()
+
+
+class PostgresEraseStatementsTests(unittest.TestCase):
+    """A classified table must be deleted by the Postgres adapter too.
+
+    #712 pinned ``proactive_deliveries``; #714 pins ``scenes``; #710 pins
+    ``inbox_items``.
+    """
+
+    def test_delivery_receipts_are_named_by_a_delete(self):
+        self.assertIn("proactive_deliveries", _postgres_erase_tables())
+
+    def test_scenes_are_named_by_a_delete(self):
+        self.assertIn("scenes", _postgres_erase_tables())
+
+    def test_scene_members_are_named_by_a_delete(self):
+        self.assertIn("scene_members", _postgres_erase_tables())
+
+    def test_inbox_items_are_named_by_a_delete(self):
+        self.assertIn("inbox_items", _postgres_erase_tables())
+
+def _adapter_erase_named_tables(module: str) -> set:
+    """Tables named by a write in the adapter module's erase method.
+
+    ``hard_delete_user_data`` is written in SQL, so its statements are readable
+    as constants: every ``DELETE FROM <table>`` removes rows and every
+    ``UPDATE <table>`` overwrites subject payload with a stub (``webhook_events``
+    is erased that way). Reading the source is what makes this guard work
+    without a DSN: the DSN-gated coverage test cannot see a statement list that
+    never runs, which is how the same drift landed three times.
+    """
+    import ast
+    import pathlib
+    import re
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "lares" / module
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "hard_delete_user_data":
+            for child in ast.walk(node):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    names.update(
+                        re.findall(r"(?:DELETE FROM|UPDATE) ([a-z_]+)", child.value)
+                    )
+    return names
+
+
+class AdapterEraseStatementConsistencyTests(unittest.TestCase):
+    """Every classified table is erased by every adapter, not just by one.
+
+    #710, #712 and #714 were each a table that the DSAR inventory classified
+    while one adapter's erase method never named it: the subject erase then
+    reported the table as cleared while its rows stayed behind. Patching a
+    fourth table the same way is not the fix; this holds both statement lists
+    to the one inventory.
+    """
+
+    def test_postgres_statement_list_names_every_classified_table(self):
+        named = _adapter_erase_named_tables("postgres.py")
+        self.assertEqual(sorted(set(COVERED) - named), [])
+
+    def test_sqlite_statement_list_names_every_classified_table(self):
+        named = _adapter_erase_named_tables("repository.py")
+        self.assertEqual(sorted(set(COVERED) - named), [])
+
+    def test_a_missing_statement_turns_the_guard_red(self):
+        named = _adapter_erase_named_tables("postgres.py") - {"memories"}
+        self.assertEqual(sorted(set(COVERED) - named), ["memories"])
+
+
+class PostgresArmGuardTests(unittest.TestCase):
+    """A skipped arm in a DSN job is a red, not a green (#304 failure mode)."""
+
+    def _run(self, case_class):
+        # The probe arm below increments the counter exactly as a real arm
+        # would. Snapshot and restore it so a probe can never satisfy the
+        # empty-arm backstop in ``tearDownModule``.
+        module = sys.modules[__name__]
+        saved = module._POSTGRES_ARM_CASES
+        module._POSTGRES_ARM_CASES = 0
+        try:
+            suite = unittest.TestLoader().loadTestsFromTestCase(case_class)
+            result = unittest.TestResult()
+            suite.run(result)
+        finally:
+            module._POSTGRES_ARM_CASES = saved
+        return result
+
+    def test_the_empty_arm_backstop_still_fires(self):
+        module = sys.modules[__name__]
+        saved = module._POSTGRES_ARM_CASES
+        module._POSTGRES_ARM_CASES = 0
+        try:
+            with mock.patch.object(module, "DSN", "postgresql://probe/lares"):
+                with self.assertRaises(AssertionError):
+                    module.tearDownModule()
+        finally:
+            module._POSTGRES_ARM_CASES = saved
+
+    def test_a_required_arm_that_skips_fails(self):
+        with mock.patch.object(
+            sys.modules[__name__], "DSN", "postgresql://probe/lares"
+        ):
+
+            class SkippingArm(unittest.TestCase):
+                @postgres_arm
+                def test_arm(self):
+                    self.skipTest("postgres vanished mid-run")
+
+            result = self._run(SkippingArm)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn(
+            "Postgres arm skipped although LARES_TEST_POSTGRES_DSN is set",
+            result.failures[0][1],
+        )
+
+    def test_the_same_case_is_still_a_skip_without_a_dsn(self):
+        with mock.patch.object(sys.modules[__name__], "DSN", None):
+
+            class SkippingArm(unittest.TestCase):
+                @postgres_arm
+                def test_arm(self):
+                    self.skipTest("postgres vanished mid-run")
+
+            result = self._run(SkippingArm)
+        self.assertEqual(len(result.skipped), 1)
+        self.assertEqual(result.failures, [])
+
+
+def tearDownModule():
+    if DSN and not _POSTGRES_ARM_CASES:
+        raise AssertionError(
+            "LARES_TEST_POSTGRES_DSN is set but no Postgres arm case ran"
+        )

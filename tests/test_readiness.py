@@ -47,11 +47,41 @@ class ReadinessCheckTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "single-writer")
         self.assertEqual(
             set(payload["checks"]),
-            {"repository", "keyring", "cipher", "extraction", "outbox", "mode"},
+            {
+                "repository",
+                "keyring",
+                "cipher",
+                "extraction",
+                "outbox",
+                "mode",
+                "model",
+            },
         )
         self.assertEqual(payload["checks"]["repository"], {"status": "ok"})
         self.assertFalse(payload["checks"]["keyring"]["configured"])
         self.assertEqual(payload["checks"]["cipher"]["selected"], "dev")
+        self.assertEqual(payload["checks"]["model"]["status"], "ok")
+
+    def test_a_required_provider_that_resolved_to_the_demo_is_not_ready(self):
+        app = App(model_required=True)
+        status, payload = ready(app)
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["status"], "not_ready")
+        self.assertEqual(payload["checks"]["model"]["status"], "not_ready")
+        self.assertIn("no model provider", payload["checks"]["model"]["detail"])
+
+    def test_a_required_provider_with_a_real_gateway_is_ready(self):
+        from lares.llm import OpenAICompatibleGateway
+
+        app = App(
+            model_required=True,
+            gateway=OpenAICompatibleGateway(
+                "https://provider.test/v1", "key", "model"
+            ),
+        )
+        status, payload = ready(app)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["checks"]["model"]["status"], "ok")
 
     def test_a_configured_but_missing_key_directory_is_degraded_with_data(self):
         missing = os.path.join(tempfile.mkdtemp(), "not-here")
@@ -165,12 +195,34 @@ class ReadinessCheckTests(unittest.TestCase):
                 self.assertEqual(outbox["status"], "degraded")
                 self.assertIn(variable, outbox["detail"])
 
-    def test_distributed_mode_is_reported_as_not_implemented(self):
+    def test_distributed_mode_is_degraded_on_a_process_local_repository(self):
+        # #625 P07c-3: the process-local adapter cannot share frames or
+        # leases, so distributed mode must say so rather than claim success.
         with mock.patch.dict(os.environ, {"LARES_MODE": "distributed"}):
             _, payload = ready(self.app)
         self.assertEqual(payload["mode"], "distributed")
         self.assertEqual(payload["checks"]["mode"]["status"], "degraded")
+        self.assertIn("process-local", payload["checks"]["mode"]["detail"])
         self.assertEqual(payload["status"], "degraded")
+
+    def test_distributed_mode_is_ready_on_a_durable_repository(self):
+        directory = tempfile.mkdtemp()
+        repository = SqliteRepository(os.path.join(directory, "lares.db"))
+        self.addCleanup(repository.close)
+        app = App(repository=repository)
+        with mock.patch.dict(os.environ, {"LARES_MODE": "distributed"}):
+            status, payload = ready(app)
+        self.assertEqual(payload["mode"], "distributed")
+        self.assertEqual(payload["checks"]["mode"]["status"], "ok")
+        self.assertIn("shared", payload["checks"]["mode"]["detail"])
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ready")
+
+    def test_an_unknown_mode_is_degraded(self):
+        with mock.patch.dict(os.environ, {"LARES_MODE": "cluster"}):
+            _, payload = ready(self.app)
+        self.assertEqual(payload["checks"]["mode"]["status"], "degraded")
+        self.assertIn("unknown", payload["checks"]["mode"]["detail"])
 
     def test_outbox_lag_and_dead_letters_are_degraded(self):
         event = self.app.repo.append_outbox_event(

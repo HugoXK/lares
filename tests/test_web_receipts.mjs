@@ -116,7 +116,7 @@ try {
 
 /* Load the console the way the browser does. boot() finds no service and
    settles into its empty shelf, which is exactly what the stub is for. */
-const { applyReceipt, citationIsActionable, formatTrace, groundingBlock, receiptRecord, tracePath } = await import(
+const { applyReceipt, citationIsActionable, formatTrace, groundingBlock, receiptActionOutcome, receiptActionUrl, receiptRecord, tracePath } = await import(
   "../lares/web/app.js"
 );
 
@@ -201,15 +201,84 @@ test("an erased candidate renders as the non-actionable chip", () => {
 });
 
 test("a live candidate stays a button that opens its relic", () => {
+  /* #626 P18b-3: the chip no longer stands alone -- it carries the two actions
+     that correct it -- so the row is [chip, edit, forget] and the chip itself
+     is still the thing that opens the relic. */
   const record = receiptRecord({
     candidates: [{ memory_id: "mem_live", text: "Miso by the hearth", score: 0.64 }],
   });
-  const [button, ...rest] = groundingBlock(record).children;
+  const [row, ...rest] = groundingBlock(record).children;
 
   assert.equal(rest.length, 0);
+  assert.equal(row.tagName, "SPAN");
+  assert.match(row.className, /citation-row/);
+  const [button, edit, forget] = row.children;
   assert.equal(button.tagName, "BUTTON");
+  assert.match(button.className, /citation/);
   assert.equal(citationIsActionable({ memory_id: "mem_live", text: "Miso by the hearth" }), true);
   assert.equal(typeof button.handlers.get("click")?.[0], "function");
+  /* ``el`` appends text nodes rather than setting textContent, so a label is
+     the button's single text child. This stub has no dictionary loaded, which
+     is why it reads the key -- the strings themselves are asserted below. */
+  assert.equal(edit.children.map((child) => child.textContent).join(""), "citation.edit");
+  assert.equal(forget.children.map((child) => child.textContent).join(""), "citation.forget");
+  assert.equal(typeof forget.handlers.get("click")?.[0], "function");
+});
+
+test("the edit control opens an editor instead of opening the relic", () => {
+  /* #626 review F1: the second control shipped as a copy of the chip's own
+     handler, so a button labelled "edit" only navigated. The click path is
+     asserted here, because the label without the act is exactly what was
+     wrong. */
+  const record = receiptRecord({
+    candidates: [{ memory_id: "mem_live", text: "Miso by the hearth" }],
+  });
+  const [row] = groundingBlock(record).children;
+  const [chip, edit] = row.children;
+  assert.notEqual(
+    edit.handlers.get("click")[0],
+    chip.handlers.get("click")[0],
+    "edit must not be the chip's handler under a second label",
+  );
+
+  edit.handlers.get("click")[0]();
+  const editor = row.children[3];
+  assert.match(editor.className, /citation-edit/);
+  const [input, save] = editor.children;
+  assert.equal(input.tagName, "INPUT");
+  assert.equal(input.value, "Miso by the hearth", "the editor starts from the cited text");
+  assert.equal(save.children.map((child) => child.textContent).join(""), "citation.save");
+  assert.equal(typeof save.handlers.get("click")?.[0], "function");
+
+  const opened = row.children.length;
+  edit.handlers.get("click")[0]();
+  assert.equal(row.children.length, opened, "a second click does not stack a second editor");
+});
+
+test("the receipt actions write to the relic the chip names", () => {
+  assert.equal(receiptActionUrl("mem_live"), "/v1/memories/mem_live");
+  assert.equal(receiptActionUrl("mem/with space"), "/v1/memories/mem%2Fwith%20space");
+});
+
+test("a missing memory id cannot become a collection write", () => {
+  /* #626 F2: `String(memoryId || "")` turned a lost id into `/v1/memories/`,
+     the collection URL, so a PATCH or DELETE would aim at the collection
+     instead of one relic. The helper now refuses instead of encoding it. */
+  for (const missing of ["", "   ", null, undefined]) {
+    assert.throws(() => receiptActionUrl(missing), /memory id/, String(missing));
+  }
+});
+
+test("a write never lets the chip claim an outcome the service did not give", () => {
+  /* The dishonest version of this slice paints the chip erased the moment the
+     click returns. ``refetch`` is the only success outcome, because a 2xx says
+     the relic is gone *or* replaced and only the next receipt knows which. */
+  assert.equal(receiptActionOutcome(204), "refetch");
+  assert.equal(receiptActionOutcome(200), "refetch");
+  assert.equal(receiptActionOutcome(404), "terminal");
+  assert.equal(receiptActionOutcome(409), "terminal");
+  assert.equal(receiptActionOutcome(500), "error");
+  assert.equal(receiptActionOutcome(undefined), "error");
 });
 
 test("a corrected relic keeps a link to its successor instead of reading as erased", () => {
@@ -257,4 +326,17 @@ test("a receipt record carries the trace id it was handed", () => {
   });
   assert.equal(record.trace_id, "t1");
   assert.equal(record.turn_id, "conv_1:2");
+});
+
+test("the two receipt actions exist in both languages", async () => {
+  /* The chip actions are the only way to correct a relic from the receipt, and
+     a missing translation would ship as a raw key on a Chinese page. */
+  await import("../lares/web/locale.js");
+  const dict = globalThis.LaresI18nData?.DICT || {};
+  for (const key of ["citation.edit", "citation.forget", "citation.save", "citation.busy", "citation.terminal", "citation.forget.confirm", "note.citation_forgotten"]) {
+    const entry = dict[key];
+    assert.ok(Array.isArray(entry), `${key} is missing from the dictionary`);
+    assert.equal(entry.length, 2, `${key} must carry English and Chinese`);
+    for (const value of entry) assert.match(String(value || "").trim(), /\S/, `${key} has an empty side`);
+  }
 });

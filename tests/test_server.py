@@ -304,6 +304,10 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         self.assertEqual(response_headers.get("Idempotent-Replayed"), "true")
+        # #625 P07c-3: a replay is measured separately from a conflict.
+        self.assertIn(
+            "lares_idempotency_replays_total 1", self.server.metrics.render()
+        )
 
     def test_idempotency_conflict(self):
         headers = {"Idempotency-Key": "conflict-key"}
@@ -323,6 +327,30 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 409)
         self.assertEqual(payload["error"]["code"], "idempotency_conflict")
+        self.assertIn(
+            "lares_idempotency_conflicts_total 1", self.server.metrics.render()
+        )
+
+    def test_idempotency_in_progress_is_a_conflict_not_a_replay(self):
+        body = {"user_id": "u1", "amount": 4.99, "sku": "coins.small"}
+        raw = json.dumps(body).encode("utf-8")
+        self.server.app.repo.begin_idempotency(
+            "busy-key",
+            "POST",
+            "/v1/billing/coins",
+            hashlib.sha256(raw).hexdigest(),
+            ttl=60,
+            lease=60,
+            owner="other-replica",
+        )
+        status, payload, _ = self._request_full(
+            "POST", "/v1/billing/coins", body, {"Idempotency-Key": "busy-key"}
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "idempotency_in_progress")
+        metrics = self.server.metrics.render()
+        self.assertIn("lares_idempotency_conflicts_total 1", metrics)
+        self.assertNotIn("lares_idempotency_replays_total", metrics)
 
     def test_ready_endpoint(self):
         status, payload, _ = self._request_full("GET", "/ready")
@@ -1054,6 +1082,32 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertIn("LaresI18nData", module)
         self.assertNotIn('"motto":', module)
 
+    def test_console_discloses_that_the_companion_is_ai(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        self.assertIn('id="ai-notice"', page)
+        self.assertIn('data-i18n="ai.notice"', page)
+        self.assertIn('id="ai-notice-ack"', page)
+        self.assertIn('data-i18n="ai.badge"', page)
+        _, body, _ = self._get("/assets/app.js")
+        script = body.decode("utf-8")
+        self.assertIn("lares.aiNotice", script)
+        # #628: the stored acknowledgement has to actually hide the notice, so
+        # the JS keeps toggling the attribute and the served stylesheet must
+        # carry a rule that beats its own author `display: flex`. The comment
+        # on the rule is not enough - a UA `[hidden]` loses to any author
+        # declaration, which is what the review caught.
+        self.assertIn("aiNotice.hidden = aiNoticeAcknowledged()", script)
+        self.assertIn("aiNotice.hidden = true", script)
+        _, body, _ = self._get("/assets/style.css")
+        sheet = body.decode("utf-8")
+        start = sheet.index(".ai-notice[hidden]")
+        self.assertIn("display: none", sheet[start:start + 60])
+        # The guard must be a later rule than the base one, so a reader sees
+        # the fix at the place the bug was introduced.
+        self.assertLess(sheet.index(".ai-notice {"), start)
+
     @unittest.skipUnless(shutil.which("node"), "node is needed to run the boot")
     def test_locale_boot_honours_the_stored_locale(self):
         _, body, _ = self._get("/assets/locale.js")
@@ -1300,8 +1354,10 @@ main().catch((error) => {
         self.assertIn("status=all", script)
         self.assertIn('!== "superseded"', script)
         # A first click only opens a confirmation; DELETE is sent from the
-        # confirmation button.
-        self.assertIn("Forget this relic?", script)
+        # confirmation button. The copy lives in the dictionary because the
+        # receipt uses the same two-click row now (#626).
+        self.assertIn('t("relic.forget.confirm")', script)
+        self.assertIn("function confirmRow(", script)
         self.assertIn('method: "DELETE"', script)
         # The tombstone shows when and why it was forgotten and can be undone
         # until the service's window closes.

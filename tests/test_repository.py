@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -10,15 +12,30 @@ import unittest
 from unittest import mock
 
 from lares import migrations, repository
+from lares.audit import GENESIS, verify_chain
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
+from lares.experiments import assign_arm, parse_experiment
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
-from lares.postgres import PostgresRepository
+from lares.postgres import POSTGRES_SCHEMA, PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
+    STYLE_FEATURES,
+    DeliveryConflict,
     InMemoryRepository,
+    PersonaExperimentConflict,
+    PersonaExperimentNotFound,
+    PersonaExposureConflict,
+    PersonaPatchConflict,
+    PersonaPatchError,
+    PersonaVersionNotFound,
+    RelationshipAuditError,
     SqliteRepository,
+    _style_centroid,
     aging_sql_params,
+    compute_style_vector,
+    score_style,
+    style_similarity,
 )
 from lares.runtime import LarState
 
@@ -39,6 +56,170 @@ class AgingSqlParamsTests(unittest.TestCase):
         with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 300.0), \
                 mock.patch.object(repository, "QUEUE_AGING_CAP", 10.0):
             self.assertEqual(aging_sql_params(now), (now, 10.0, now, 300.0))
+
+class InboxSchemaTests(unittest.TestCase):
+    """P37a (#40): v28 is forward-only and both bootstraps carry the inbox."""
+
+    def test_v28_builds_the_inbox_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(inbox_items)")
+        }
+        self.assertEqual(
+            columns,
+            {
+                "id", "decision_id", "tenant_id", "user_id", "character_id",
+                "created_at", "read_at", "dismissed_at", "snoozed_until",
+                "state",
+            },
+        )
+        indexes = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA index_list(inbox_items)")
+        }
+        self.assertIn("idx_inbox_items_user", indexes)
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(any("inbox_items" in sql for sql in POSTGRES_SCHEMA))
+
+class VoiceStyleTests(unittest.TestCase):
+    """P24a (#27): the seven-feature vector is deterministic and text-free."""
+
+    TEXT = "I never said that. You heard me. Fine."
+
+    def test_the_vector_has_exactly_seven_features_and_is_stable(self):
+        first = compute_style_vector(self.TEXT)
+        self.assertEqual(len(STYLE_FEATURES), 7)
+        self.assertEqual(set(first), set(STYLE_FEATURES))
+        self.assertEqual(first, compute_style_vector(self.TEXT))
+
+    def test_a_fresh_process_prints_the_same_json(self):
+        code = (
+            "import json; from lares.repository import compute_style_vector; "
+            f"print(json.dumps(compute_style_vector({self.TEXT!r}), "
+            "sort_keys=True))"
+        )
+        fresh = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(
+            fresh, json.dumps(compute_style_vector(self.TEXT), sort_keys=True)
+        )
+
+    def test_features_describe_the_text_and_stay_bounded(self):
+        vector = compute_style_vector("yes!! 😀😀 Don't go. okay?")
+        self.assertEqual(
+            vector["signature_ngrams"], ["don't go", "go okay", "yes don't"]
+        )
+        self.assertGreater(vector["emoji_rate"], 0.0)
+        self.assertLess(vector["formality"], 1.0)
+        for key in ("lexical_diversity", "fragment_rate", "formality"):
+            self.assertGreaterEqual(vector[key], 0.0)
+            self.assertLessEqual(vector[key], 1.0)
+
+    def test_a_decimal_or_an_abbreviation_does_not_end_a_sentence(self):
+        # A zero-width split after any "." made "3.14" and "Dr." end sentences:
+        # two of the six axes similarity ranks (fragment_rate and
+        # mean_sentence_length) then carried the defect, and the bank slice
+        # stores whatever this returns, so the fix has to be definitional.
+        plain = compute_style_vector("It costs 3 dollars. Fine.")
+        decimal = compute_style_vector("It costs 3.14 dollars. Fine.")
+        self.assertEqual(decimal["fragment_rate"], plain["fragment_rate"])
+        self.assertGreater(decimal["mean_sentence_length"], 2.0)
+
+    def test_a_cjk_ender_still_ends_a_sentence_without_a_space(self):
+        # The ASCII enders now need whitespace after them; CJK punctuation ends
+        # a sentence directly, so that branch has to keep splitting.
+        self.assertEqual(
+            compute_style_vector("\u4f60\u597d\u3002\u518d\u89c1\uff01")[
+                "mean_sentence_length"
+            ],
+            1.0,
+        )
+
+    def test_a_typographic_apostrophe_scores_like_the_ascii_one(self):
+        # F2 at f101a03c: "_WORD" keeps U+2019 inside the token, so "Don\u2019t"
+        # was not the "don't" that _INFORMAL lists and the same sentence read
+        # 1.0 formal instead of 0.5. That apostrophe is what every IME and word
+        # processor produce, and formality is one of the six ranked axes.
+        ascii_vector = compute_style_vector("Don't go.")
+        typographic = compute_style_vector("Don\u2019t go.")
+        self.assertEqual(typographic["formality"], ascii_vector["formality"])
+        self.assertEqual(typographic, ascii_vector)
+        self.assertLess(typographic["formality"], 1.0)
+
+    def test_a_centroid_scores_one_against_its_own_members(self):
+        # F4 at 7e0652f2: the centroid averaged the already-scaled numbers and
+        # returned them raw, so style_similarity scaled a second time and the
+        # centroid of a group read ~0.5128 against its own members.
+        vector = compute_style_vector("Don't go. I told you twice about the car.")
+        self.assertEqual(style_similarity(_style_centroid([vector, vector]), vector), 1.0)
+        mixed = [vector, compute_style_vector("Fine. Thanks. Ok.")]
+        centroid = _style_centroid(mixed)
+        self.assertGreater(style_similarity(centroid, vector), 0.5)
+        self.assertLessEqual(style_similarity(centroid, vector), 1.0)
+        self.assertLess(style_similarity(centroid, vector), 1.0)
+
+    def test_similarity_is_one_for_identical_and_symmetric_otherwise(self):
+        left = compute_style_vector("I never said that. You heard me.")
+        right = compute_style_vector("Sure. Fine. Whatever!")
+        self.assertEqual(style_similarity(left, left), 1.0)
+        self.assertEqual(
+            style_similarity(left, right), style_similarity(right, left)
+        )
+        self.assertLess(style_similarity(left, right), 1.0)
+
+    def test_score_style_lists_top_mismatches_and_accepts_a_vector(self):
+        target = "Keep your voice down. Speak lower."
+        vector = compute_style_vector(target)
+        same = score_style(target, vector)
+        self.assertEqual((same["similarity"], same["mismatches"]), (1.0, []))
+        self.assertEqual(same["target_style"], vector)
+        reply = "However, therefore, regarding the matter, I sincerely agree."
+        report = score_style(reply, target)
+        self.assertLess(report["similarity"], 1.0)
+        distances = [item["distance"] for item in report["mismatches"]]
+        self.assertEqual(distances, sorted(distances, reverse=True))
+        self.assertTrue(report["mismatches"])
+        self.assertTrue(all(item["feature"] in STYLE_FEATURES
+                            for item in report["mismatches"]))
+        self.assertEqual(report["reply_style"], compute_style_vector(reply))
+
+
+_VOICE_BASE_STYLE = {
+    "lexical_diversity": 0.5,
+    "mean_sentence_length": 10.0,
+    "fragment_rate": 0.5,
+    "emoji_rate": 0.0,
+    "punctuation_rate": 0.2,
+    "formality": 0.5,
+    "signature_ngrams": [],
+}
+
+
+class VoiceExemplarSchemaTests(unittest.TestCase):
+    """P24a (#27): v26 is forward-only and both bootstraps carry the bank."""
+
+    def test_v26_builds_the_bank_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {row[1] for row in repo._connection.execute(
+            "PRAGMA table_info(voice_exemplars)")}
+        self.assertEqual(columns, {
+            "id", "character_id", "scene_tags", "text", "source", "consent",
+            "style_json", "created_at",
+        })
+        indexes = {row[1] for row in repo._connection.execute(
+            "PRAGMA index_list(voice_exemplars)")}
+        self.assertIn("idx_voice_exemplars_character", indexes)
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(any("voice_exemplars" in sql for sql in POSTGRES_SCHEMA))
+
 
 class RepositoryContract:
     def make_repo(self):
@@ -522,6 +703,207 @@ class RepositoryContract:
         restored = self.repo.get_state("lar_1")
         self.assertAlmostEqual(restored.affinity, 0.4)
         self.assertEqual(restored.pending, ["event"])
+
+    def test_relationship_dimensions_have_bounds(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "trust": 2.0,
+             "intimacy": -1.0, "tension": 0.5}
+        )
+        state = self.repo.get_relationship("c1", "u1")
+        self.assertEqual((state["trust"], state["intimacy"], state["tension"]),
+                         (1.0, 0.0, 0.5))
+        state = self.repo.apply_event("c1", "u1", "milestone",
+                                      {"trust": 9.0, "tension": -9.0}, source_turn=1)
+        self.assertEqual((state["trust"], state["tension"]), (1.0, 0.0))
+
+    def test_skipped_transition_does_not_create_relationship_row(self):
+        step, state = self.repo.apply_transition("c_missing", "u_missing", "repair", 1, now=1000.0)
+        self.assertEqual((step.applied, step.reason, state["trust"]), (False, "repair_not_applicable", 0.0))
+        self.assertIsNone(self.repo.get_relationship("c_missing", "u_missing"))
+        self.assertEqual(self.repo.list_relationship_events("c_missing", "u_missing"), [])
+
+    def test_apply_event_writes_state_and_event_together(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "trust": 0.5,
+             "intimacy": 0.2, "tension": 0.1, "updated_at": 1000.0}
+        )
+        state = self.repo.apply_event("c1", "u1", "repair",
+                                      {"trust": 0.2, "tension": -0.3}, source_turn=7)
+        self.assertEqual((state["trust"], state["tension"]), (0.7, 0.0))
+        self.assertEqual(self.repo.get_relationship("c1", "u1"), state)
+        # #777: the seeded 1000.0 is the defect detector. ``updated_at`` used
+        # to ride through unchanged, so this row looked frozen even though the
+        # dimensions beneath it moved.
+        self.assertGreater(state["updated_at"], 1000.0)
+        events = self.repo.list_relationship_events("c1", "u1")
+        self.assertEqual([(e["type"], e["source_turn"]) for e in events],
+                         [("repair", 7)])
+        self.assertIn("trust", events[0]["delta_json"])
+
+    def test_apply_event_is_idempotent_per_source_turn(self):
+        first = self.repo.apply_event("c1", "u1", "promise_kept",
+                                      {"trust": 0.3}, source_turn=4)
+        replay = self.repo.apply_event("c1", "u1", "promise_kept",
+                                       {"trust": 0.3}, source_turn=4)
+        self.assertEqual(first, replay)
+        self.assertAlmostEqual(self.repo.get_relationship("c1", "u1")["trust"], 0.3)
+        self.assertEqual(len(self.repo.list_relationship_events("c1", "u1")), 1)
+
+    def test_apply_event_keys_the_replay_by_conversation(self):
+        # #777: ``source_turn`` restarts at 1 in every conversation, so a key
+        # without ``conversation_id`` dropped the second conversation's turn 3
+        # as a replay of the first one's.
+        self.repo.apply_event("c1", "u1", "promise_kept", {"trust": 0.2},
+                              source_turn=3, conversation_id="conv_a")
+        state = self.repo.apply_event("c1", "u1", "conflict", {"tension": 0.4},
+                                      source_turn=3, conversation_id="conv_b")
+        self.assertAlmostEqual(state["trust"], 0.2)
+        self.assertAlmostEqual(state["tension"], 0.4)
+        events = self.repo.list_relationship_events("c1", "u1")
+        self.assertEqual(
+            sorted((e["type"], e["source_turn"], e["conversation_id"])
+                   for e in events),
+            [("conflict", 3, "conv_b"), ("promise_kept", 3, "conv_a")],
+        )
+
+    def test_decay_is_deterministic_and_never_crosses_neutral(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "trust": 0.8,
+             "intimacy": 0.2, "tension": 0.4, "updated_at": 1000.0}
+        )
+        week = self.repo.decayed_relationship("c1", "u1", now=1000.0 + 604800.0)
+        self.assertEqual((round(week["trust"], 6), round(week["intimacy"], 6),
+                          round(week["tension"], 6)), (0.4, 0.1, 0.2))
+        self.assertEqual(week, self.repo.decayed_relationship(
+            "c1", "u1", now=1000.0 + 604800.0))
+        self.assertAlmostEqual(
+            self.repo.decayed_relationship("c1", "u1", now=999.0)["trust"], 0.8)
+        far = self.repo.decayed_relationship("c1", "u1", now=1000.0 + 604800.0 * 40)
+        self.assertTrue(all(0.0 <= far[dim] < 1e-9
+                            for dim in ("trust", "intimacy", "tension")))
+
+    def test_reset_rolls_back_state_and_event_when_audit_fails(self):
+        self.repo.save_relationship(
+            {"character_id": "c_audit", "user_id": "u_audit",
+             "affinity": 0.8, "level": 4, "interactions": 9,
+             "last_interaction_at": 900.0, "trust": 0.7, "intimacy": 0.4,
+             "tension": 0.3, "updated_at": 1000.0})
+        before = self.repo.get_relationship("c_audit", "u_audit")
+        seen = []
+
+        def audit(result):
+            seen.append(result)
+            return None
+
+        with self.assertRaises(RelationshipAuditError):
+            self.repo.reset_relationship(
+                "c_audit", "u_audit", confirmed=True, actor="operator",
+                reason="audit must fail", now=1234.5, audit=audit)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["previous"]["trust"], 0.7)
+        self.assertEqual(seen[0]["state"]["trust"], 0.0)
+        self.assertEqual(self.repo.get_relationship("c_audit", "u_audit"), before)
+        self.assertEqual(self.repo.list_relationship_events("c_audit", "u_audit"), [])
+
+        result = self.repo.reset_relationship(
+            "c_audit", "u_audit", confirmed=True, actor="operator",
+            reason="audit succeeds", now=1234.5, audit=lambda _: "dec_audit")
+        self.assertEqual(result["decision_id"], "dec_audit")
+        self.assertEqual(result["state"]["trust"], 0.0)
+
+    def test_reset_event_does_not_collide_with_turn_zero_replay_key(self):
+        self.repo.save_relationship(
+            {"character_id": "c_turn0", "user_id": "u_turn0", "trust": 0.7,
+             "updated_at": 1000.0})
+        self.repo.reset_relationship(
+            "c_turn0", "u_turn0", confirmed=True, actor="operator",
+            reason="start over", now=1234.5)
+        state = self.repo.apply_event(
+            "c_turn0", "u_turn0", "repair", {"trust": 0.2}, source_turn=0)
+        self.assertAlmostEqual(state["trust"], 0.2)
+        self.assertEqual(
+            [event["type"] for event in
+             self.repo.list_relationship_events("c_turn0", "u_turn0")],
+            ["reset", "repair"])
+
+        # The transition planner has the same duplicate check; a reset event
+        # must not make a real transition at source_turn=0 look like a replay.
+        self.repo.save_relationship(
+            {"character_id": "c_turn0_tx", "user_id": "u_turn0_tx",
+             "trust": 0.7, "updated_at": 1000.0})
+        self.repo.reset_relationship(
+            "c_turn0_tx", "u_turn0_tx", confirmed=True, actor="operator",
+            reason="start over", now=1234.5)
+        transition, state = self.repo.apply_transition(
+            "c_turn0_tx", "u_turn0_tx", "milestone", 0,
+            conversation_id=None, now=1300.0)
+        self.assertTrue(transition.applied)
+        self.assertEqual(transition.reason, "applied")
+        self.assertAlmostEqual(state["trust"], 0.04)
+        self.assertEqual(
+            [event["type"] for event in
+             self.repo.list_relationship_events("c_turn0_tx", "u_turn0_tx")],
+            ["reset", "milestone"])
+
+    def test_reset_relationship_requires_confirmation_and_audits_event(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "affinity": 0.8,
+             "level": 4, "interactions": 9, "last_interaction_at": 900.0,
+             "trust": 0.7, "intimacy": 0.4, "tension": 0.3,
+             "updated_at": 1000.0})
+        with self.assertRaises(ValueError):
+            self.repo.reset_relationship("c1", "u1", reason="user correction")
+        with self.assertRaises(ValueError):
+            self.repo.reset_relationship(
+                "c1", "u1", confirmed=True, reason=" ", actor="operator")
+        self.assertAlmostEqual(
+            self.repo.get_relationship("c1", "u1")["trust"], 0.7)
+        self.assertEqual(self.repo.list_relationship_events("c1", "u1"), [])
+        result = self.repo.reset_relationship(
+            "c1", "u1", confirmed=True, actor="operator",
+            reason="user asked to start over", now=1234.5)
+        state = result["state"]
+        self.assertEqual(
+            (state["trust"], state["intimacy"], state["tension"],
+             state["affinity"], state["level"], state["interactions"],
+             state["last_interaction_at"], state["updated_at"]),
+            (0.0, 0.0, 0.0, 0.0, 0, 0, None, 1234.5))
+        self.assertEqual(
+            (result["previous"]["trust"], result["previous"]["tension"]),
+            (0.7, 0.3))
+        self.assertEqual(result["delta"],
+                         {"trust": -0.7, "intimacy": -0.4, "tension": -0.3})
+        self.assertEqual(self.repo.get_relationship("c1", "u1"), state)
+        events = self.repo.list_relationship_events("c1", "u1")
+        self.assertEqual([(e["type"], e["created_at"], e["source_turn"],
+                           e["conversation_id"]) for e in events],
+                         [("reset", 1234.5, 0, None)])
+        self.assertEqual(json.loads(events[0]["delta_json"]), result["delta"])
+        again = self.repo.reset_relationship(
+            "c1", "u1", confirmed=True, reason="repeat", now=1300.0)
+        self.assertEqual(len(self.repo.list_relationship_events("c1", "u1")), 2)
+        self.assertAlmostEqual(again["delta"]["trust"], 0.0)
+        self.assertIsNone(self.repo.reset_relationship(
+            "missing", "u1", confirmed=True, reason="none", now=1.0))
+
+    def test_concurrent_apply_loses_no_update(self):
+        errors = []
+
+        def worker(turn):
+            try:
+                self.repo.apply_event("c1", "u1", "milestone",
+                                      {"trust": 0.05}, source_turn=turn)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(turn,)) for turn in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertAlmostEqual(self.repo.get_relationship("c1", "u1")["trust"], 0.4)
+        self.assertEqual(len(self.repo.list_relationship_events("c1", "u1")), 8)
 
     def test_events_proactive_and_billing(self):
         self.repo.append_event({"type": "message.user", "session_id": "conv_1", "payload": {}})
@@ -1518,6 +1900,116 @@ class RepositoryContract:
         too_many = self._trace(spans=[{"name": "x", "span_id": "e" * 16}] * 129)
         with self.assertRaises(BadRequest):
             self.repo.save_turn_trace(too_many)
+    def _turn_record(self, **overrides):
+        record = {
+            "tenant_id": "t1", "user_id": "u1", "conversation_id": "conv_1",
+            "turn": 1, "character_id": "chr_1",
+            "prompt_text": "system: be kind\nuser: hello",
+            "retrieval": [{"memory_id": "mem_1"}], "params": {"temperature": 0.2},
+            "output_text": "hello back", "created_at": 1.0,
+        }
+        record.update(overrides)
+        return record
+
+    @staticmethod
+    def _digests(record):
+        return (
+            hashlib.sha256(record["prompt_text"].encode()).hexdigest(),
+            hashlib.sha256(record["output_text"].encode()).hexdigest(),
+        )
+
+    def test_turn_record_roundtrip_recomputes_hashes(self):
+        saved = self.repo.save_turn_record(self._turn_record(prompt_hash="x"))
+        self.assertEqual(
+            (saved["prompt_hash"], saved["output_hash"]), self._digests(saved)
+        )
+        self.assertEqual(
+            self.repo.get_turn_record("conv_1", 1, tenant_id="t1"), saved
+        )
+        self.assertEqual(saved["retrieval"], [{"memory_id": "mem_1"}])
+
+    def test_a_retried_finalisation_replaces_one_tenant_scoped_turn(self):
+        self.repo.save_turn_record(self._turn_record())
+        self.repo.save_turn_record(
+            self._turn_record(output_text="the corrected reply", created_at=2.0)
+        )
+        self.repo.save_turn_record(
+            self._turn_record(tenant_id="t2", conversation_id="conv_2")
+        )
+        loaded = self.repo.get_turn_record("conv_1", 1, tenant_id="t1")
+        self.assertEqual(loaded["output_text"], "the corrected reply")
+        self.assertEqual(loaded["created_at"], 2.0)
+        self.assertIsNone(self.repo.get_turn_record("conv_2", 1, tenant_id="t1"))
+
+    def test_turn_records_list_newest_first_and_scope(self):
+        for conversation, turn, tenant, created in (
+            ("conv_1", 1, "t1", 1.0),
+            ("conv_1", 2, "t1", 3.0),
+            ("conv_2", 1, "t1", 2.0),
+            ("conv_2", 1, "t2", 4.0),
+        ):
+            self.repo.save_turn_record(
+                self._turn_record(
+                    conversation_id=conversation,
+                    turn=turn,
+                    tenant_id=tenant,
+                    created_at=created,
+                )
+            )
+        rows = self.repo.list_turn_records(tenant_id="t1", limit=10)
+        self.assertEqual(
+            [(row["conversation_id"], row["turn"]) for row in rows],
+            [("conv_1", 2), ("conv_2", 1), ("conv_1", 1)],
+        )
+        self.assertEqual(
+            [row["turn"] for row in self.repo.list_turn_records(
+                tenant_id="t1", conversation_id="conv_1"
+            )],
+            [2, 1],
+        )
+        self.assertEqual(self.repo.list_turn_records(limit=0), [])
+        self.assertEqual(len(self.repo.list_turn_records(tenant_id="t2")), 1)
+
+    def test_turn_record_rejects_a_missing_identity_or_bad_json(self):
+        for bad in (
+            {"conversation_id": ""}, {"turn": 0}, {"retrieval": {"bad": True}}
+        ):
+            with self.assertRaises(BadRequest):
+                self.repo.save_turn_record(self._turn_record(**bad))
+
+    def test_a_fractional_or_boolean_turn_is_refused_not_truncated(self):
+        # #56 review F3: int(1.9) and int(True) both used to become turn 1,
+        # silently overwriting the real turn 1.
+        for bad in (1.9, True, "2"):
+            with self.assertRaises(BadRequest):
+                self.repo.save_turn_record(self._turn_record(turn=bad))
+
+    def test_a_colon_in_a_component_cannot_merge_two_turn_keys(self):
+        # #56 review F2: the id is the upsert key, so the triple must survive
+        # a conversation id that itself contains the separator.
+        first = self.repo.save_turn_record(self._turn_record(conversation_id="conv:a"))
+        second = self.repo.save_turn_record(
+            self._turn_record(conversation_id="conv", turn=2)
+        )
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertIsNotNone(self.repo.get_turn_record("conv:a", 1, tenant_id="t1"))
+        self.assertIsNotNone(self.repo.get_turn_record("conv", 2, tenant_id="t1"))
+
+    def test_turn_records_are_pruned_and_erased_with_the_subject(self):
+        self.repo.save_turn_record(self._turn_record(created_at=1.0))
+        self.repo.save_turn_record(
+            self._turn_record(tenant_id="t2", user_id="u2",
+                              conversation_id="conv_2", created_at=10.0)
+        )
+        self.assertEqual(self.repo.prune_turn_records(5.0), 1)
+        self.assertIsNone(self.repo.get_turn_record("conv_1", 1))
+        self.assertIsNotNone(
+            self.repo.get_turn_record("conv_2", 1, tenant_id="t2")
+        )
+        erased = self.repo.hard_delete_user_data("u2")
+        self.assertEqual(erased["turn_records"], 1)
+        self.assertIsNone(self.repo.get_turn_record("conv_2", 1, tenant_id="t2"))
+
     def test_a_failed_reservation_is_retried_not_replayed(self):
         # #235 review F1: a 5xx must not become the cached answer for the key.
         begun = self.repo.begin_idempotency(
@@ -1803,6 +2295,897 @@ class RepositoryContract:
         # The first window closed at 110; the renewal holds it to 115.
         self.assertFalse(self.repo.acquire_lease("tick", "dev-2", 10.0, now=114.0))
         self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 10.0, now=115.0))
+
+    # ---- #47: the audit ledger, shared by all three adapters
+    def _audit(self, tenant="t1", **payload):
+        return self.repo.append_audit(
+            {
+                "tenant_id": tenant,
+                "event_type": "auth.failure",
+                "actor": "api",
+                "payload": payload or {"n": 1},
+            }
+        )
+
+    def test_audit_chain_is_global_and_tenant_scoped(self):
+        self._audit("t1", n=1)
+        self._audit("t2", n=2)
+        self._audit("t1", n=3)
+        rows = self.repo.iter_audit()
+        self.assertEqual([row["tenant_id"] for row in rows], ["t1", "t2", "t1"])
+        first = rows[0]["seq"]
+        self.assertEqual([row["seq"] for row in rows], [first, first + 1, first + 2])
+        report = verify_chain(rows)
+        self.assertTrue(report["ok"], report)
+        # Each tenant starts at GENESIS; t1's second row follows t1's first,
+        # even though t2's row sits between them in the global sequence.
+        self.assertEqual(rows[1]["prev_hash"], GENESIS)
+        self.assertEqual(rows[2]["prev_hash"], rows[0]["hash"])
+
+    def test_audit_range_tenant_and_limit_filters(self):
+        for number in range(4):
+            self._audit("t1", n=number)
+        last = self._audit("t2", n=9)
+        first = self.repo.iter_audit()[0]["seq"]
+        self.assertEqual(
+            [row["seq"] for row in self.repo.iter_audit(first + 1, first + 3)],
+            [first + 1, first + 2, first + 3],
+        )
+        self.assertEqual(
+            [row["seq"] for row in self.repo.iter_audit(tenant_id="t2")],
+            [last["seq"]],
+        )
+        self.assertEqual(len(self.repo.iter_audit(limit=2)), 2)
+
+    def test_audit_rejects_an_entry_without_identity_or_object_payload(self):
+        for entry in (
+            {"tenant_id": "", "event_type": "e", "actor": "a", "payload": {}},
+            {"tenant_id": "t", "event_type": "", "actor": "a", "payload": {}},
+            {"tenant_id": "t", "event_type": "e", "actor": "", "payload": {}},
+            {"tenant_id": "t", "event_type": "e", "actor": "a", "payload": []},
+        ):
+            with self.assertRaises(BadRequest, msg=repr(entry)):
+                self.repo.append_audit(entry)
+        self.assertEqual(self.repo.iter_audit(), [])
+
+    def test_audit_rejects_a_payload_json_cannot_carry(self):
+        # The row is immutable and exempt from subject erase, so a value that is
+        # not an identifier or a hash is refused before it is stored (#47 F3).
+        for payload in (
+            {"x": float("nan")},
+            {"x": float("inf")},
+            {"x": object()},
+            {"note": "private text " * 40},
+        ):
+            with self.assertRaises(BadRequest, msg=repr(payload)):
+                self.repo.append_audit(
+                    {
+                        "tenant_id": "t",
+                        "event_type": "e",
+                        "actor": "a",
+                        "payload": payload,
+                    }
+                )
+        self.assertEqual(self.repo.iter_audit(), [])
+
+    def test_audit_rejects_an_oversized_field(self):
+        with self.assertRaises(BadRequest):
+            self.repo.append_audit(
+                {
+                    "tenant_id": "t",
+                    "event_type": "e",
+                    "actor": "a" * 500,
+                    "payload": {},
+                }
+            )
+        self.assertEqual(self.repo.iter_audit(), [])
+
+    def test_audit_rejects_a_prose_actor(self):
+        with self.assertRaises(BadRequest):
+            self.repo.append_audit(
+                {
+                    "tenant_id": "t",
+                    "event_type": "e",
+                    "actor": "Alice Smith, alice@example.com",
+                    "payload": {},
+                }
+            )
+        self.assertEqual(self.repo.iter_audit(), [])
+
+    def test_audit_joins_an_existing_transaction_and_rolls_back_with_it(self):
+        # #47 R3 F3: a moderation write and its ledger row are one transaction,
+        # and append_audit must not try to open a nested one.
+        with self.assertRaises(RuntimeError):
+            with self.repo.transaction():
+                self.repo.append_moderation(
+                    {
+                        "id": "mod_tx_1",
+                        "tenant_id": "t1",
+                        "content_type": "message",
+                        "content_id": "msg_1",
+                        "action": "report",
+                        "labels": [],
+                        "reporter_id": "user_1",
+                        "reason": None,
+                        "created_at": 1.0,
+                    }
+                )
+                self._audit("t1")
+                raise RuntimeError("rollback")
+        self.assertEqual(self.repo.list_moderation(tenant_id="t1"), [])
+        self.assertEqual(self.repo.iter_audit(), [])
+
+    def test_a_tenant_export_verifies_with_gaps_allowed(self):
+        # A tenant-scoped read has holes where other tenants sit; the chain it
+        # returns is still intact, which is what an export needs to prove (#47 F2).
+        self._audit("t1", n=1)
+        self._audit("t2", n=2)
+        self._audit("t1", n=3)
+        rows = self.repo.iter_audit(tenant_id="t1")
+        self.assertFalse(verify_chain(rows)["ok"])
+        report = verify_chain(rows, allow_gaps=True)
+        self.assertTrue(report["ok"], report)
+
+    def test_prune_events_leaves_the_audit_ledger(self):
+        self._audit("t1")
+        self.repo.append_event({"type": "x", "payload": {}, "created_at": 1.0})
+        self.repo.prune_events(1e12)
+        self.assertEqual(len(self.repo.iter_audit()), 1)
+
+    def test_concurrent_audit_appends_do_not_fork(self):
+        errors = []
+
+        def worker(index):
+            try:
+                for number in range(5):
+                    self._audit("t1", worker=index, n=number)
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append(error)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        rows = self.repo.iter_audit()
+        self.assertEqual(len(rows), 20)
+        self.assertEqual(len({row["seq"] for row in rows}), 20)
+        self.assertTrue(verify_chain(rows)["ok"], verify_chain(rows))
+
+
+    # ------------------------------------------------------------------ inbox
+    def inbox_row(self, decision_id, **fields):
+        row = {
+            "decision_id": decision_id,
+            "tenant_id": "t1",
+            "user_id": "u1",
+            "character_id": "c1",
+            "created_at": 1000.0,
+        }
+        row.update(fields)
+        return self.repo.save_inbox_item(row)
+
+    def test_inbox_read_is_idempotent_and_dismiss_hides(self):
+        first = self.inbox_row("dec_1")
+        second = self.inbox_row("dec_2", created_at=1001.0)
+        self.assertEqual(first["state"], "unread")
+        self.assertTrue(self.repo.mark_inbox_read(first["id"], now=1010.0))
+        self.assertFalse(self.repo.mark_inbox_read(first["id"], now=1020.0))
+        self.assertEqual(self.repo.get_inbox_item(first["id"])["read_at"], 1010.0)
+        with self.assertRaises(ValueError):
+            self.repo.snooze_inbox_item(second["id"], until=900.0, now=1030.0)
+        self.assertTrue(self.repo.dismiss_inbox_item(second["id"], now=1040.0))
+        self.assertFalse(self.repo.dismiss_inbox_item(second["id"], now=1050.0))
+        self.assertEqual(
+            self.repo.get_inbox_item(second["id"])["dismissed_at"], 1040.0
+        )
+        visible = self.repo.list_inbox_items(tenant_id="t1", user_id="u1")
+        self.assertEqual([item["id"] for item in visible], [first["id"]])
+        self.assertEqual(
+            len(
+                self.repo.list_inbox_items(
+                    tenant_id="t1", user_id="u1", state="dismissed"
+                )
+            ),
+            1,
+        )
+
+    def test_inbox_is_tenant_and_user_scoped(self):
+        item = self.inbox_row("dec_1")
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t2", user_id="u1"), []
+        )
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t1", user_id="u2"), []
+        )
+        self.assertIsNone(self.repo.get_inbox_item(item["id"], tenant_id="t2"))
+        self.assertIsNone(self.repo.get_inbox_item(item["id"], user_id="u2"))
+        self.assertIsNotNone(
+            self.repo.get_inbox_item(item["id"], tenant_id="t1", user_id="u1")
+        )
+
+    def test_inbox_dedupes_a_redelivered_decision(self):
+        first = self.inbox_row("dec_1")
+        again = self.inbox_row("dec_1", character_id="c2", created_at=2000.0)
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(again["character_id"], "c2")
+        self.assertEqual(again["created_at"], 1000.0)
+        self.assertEqual(
+            len(self.repo.list_inbox_items(tenant_id="t1", user_id="u1")), 1
+        )
+
+    def test_inbox_snooze_hides_until_expiry_then_returns(self):
+        item = self.inbox_row("dec_1")
+        self.assertTrue(
+            self.repo.snooze_inbox_item(item["id"], until=1100.0, now=1000.0)
+        )
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t1", user_id="u1", now=1050.0),
+            [],
+        )
+        later = self.repo.list_inbox_items(
+            tenant_id="t1", user_id="u1", now=1101.0
+        )
+        self.assertEqual([row["id"] for row in later], [item["id"]])
+        self.assertEqual(later[0]["state"], "snoozed")
+
+    def test_inbox_snooze_cannot_resurrect_a_dismissed_row(self):
+        item = self.inbox_row("dec_1")
+        self.assertTrue(self.repo.dismiss_inbox_item(item["id"], now=1010.0))
+        self.assertFalse(
+            self.repo.snooze_inbox_item(item["id"], until=2000.0, now=1020.0)
+        )
+        row = self.repo.get_inbox_item(item["id"])
+        self.assertEqual(row["state"], "dismissed")
+        self.assertIsNone(row["snoozed_until"])
+        self.assertEqual(row["dismissed_at"], 1010.0)
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t1", user_id="u1", now=2500.0), []
+        )
+
+    def test_inbox_snooze_refuses_a_started_row(self):
+        item = self.inbox_row("dec_1", state="started")
+        self.assertFalse(
+            self.repo.snooze_inbox_item(item["id"], until=2000.0, now=1020.0)
+        )
+        self.assertEqual(self.repo.get_inbox_item(item["id"])["state"], "started")
+
+    def test_inbox_snooze_reads_a_missing_row_before_the_clock(self):
+        # A missing id answers ``False``; only a row that could be snoozed
+        # raises for a past instant.
+        self.assertFalse(
+            self.repo.snooze_inbox_item("inb_missing", until=900.0, now=1000.0)
+        )
+        item = self.inbox_row("dec_1")
+        with self.assertRaises(ValueError):
+            self.repo.snooze_inbox_item(item["id"], until=900.0, now=1000.0)
+        self.assertEqual(self.repo.get_inbox_item(item["id"])["state"], "unread")
+        self.assertTrue(
+            self.repo.snooze_inbox_item(item["id"], until=2000.0, now=1000.0)
+        )
+        self.assertEqual(self.repo.get_inbox_item(item["id"])["state"], "snoozed")
+
+    def test_inbox_rejects_an_unknown_state(self):
+        with self.assertRaises(ValueError):
+            self.inbox_row("dec_bad", state="archived")
+        with self.assertRaises(ValueError):
+            self.inbox_row("dec_missing", user_id="")
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t1", user_id="u1"), []
+        )
+
+
+    # ------------------------------------------------- proactive ledger (#34)
+    def test_proactive_ledger_reports_ips_excludes_pending_and_replays_once(self):
+        base = dict(tenant_id="t1", user_id="u1", character_id="c1",
+                    context_json={"idle_hours": 30}, utility=0.71,
+                    model_version="rules-v1", created_at=1000.0)
+        d1 = self.repo.log_proactive_decision(dict(base, action="nudge"))
+        d2 = self.repo.log_proactive_decision(dict(base, action="wait", utility=0.2))
+        d3 = self.repo.log_proactive_decision(dict(base, action="nudge", created_at=1060.0))
+        first = self.repo.record_proactive_outcome(d1["id"], outcome="reply", latency=12.5)
+        again = self.repo.record_proactive_outcome(d1["id"], outcome="reply", latency=12.5)
+        self.assertEqual(first["decision_id"], again["decision_id"])
+        with self.assertRaises(BadRequest):
+            self.repo.record_proactive_outcome(d1["id"], outcome="mute", latency=12.5)
+        self.repo.record_proactive_outcome(d2["id"], outcome="ignore", latency=4.0)
+        report = self.repo.proactive_ips_report(since=0.0, tenant_id="t1")
+        self.assertEqual((report["decisions"], report["decided"], report["pending"]), (3, 2, 1))
+        self.assertEqual(report["outcome_rate"], 0.5)
+        self.assertAlmostEqual(report["ips"], 0.5)
+        self.assertTrue(report["ips_ci"][0] <= report["ips"] <= report["ips_ci"][1])
+        self.assertEqual(self.repo.get_proactive_decision(d3["id"])["propensity"], 1.0)
+        self.assertEqual(report["weights_version"], 1)
+
+    def test_append_proactive_logs_a_ledger_row_and_erase_removes_it(self):
+        self.repo.save_character({"id": "chr-ledger", "name": "A",
+                                  "card": {"name": "A"}, "created_at": 1.0,
+                                  "tenant_id": "t1"})
+        self.repo.append_proactive({
+            "id": "pro-ledger", "character_id": "chr-ledger", "user_id": "u-ledger",
+            "kind": "decision", "payload": {"kind": "check_in", "reason_code": "sent"},
+            "decision": {"selected": [{"kind": "check_in"}],
+                         "utilities": [{"kind": "check_in", "utility": 0.7}]},
+            "created_at": 1.0,
+        })
+        decision = self.repo.get_proactive_decision("pro-ledger")
+        self.assertEqual((decision["tenant_id"], decision["utility"]), ("t1", 0.7))
+        self.repo.record_proactive_outcome("pro-ledger", outcome="reply", latency=1.0)
+        erased = self.repo.hard_delete_user_data("u-ledger")
+        self.assertGreater(erased["proactive"], 0)
+        self.assertIsNone(self.repo.get_proactive_decision("pro-ledger"))
+        self.assertEqual(self.repo.proactive_ips_report(since=0.0, tenant_id="t1")["decisions"], 0)
+
+class PersonaVersionContract:
+    """#28: immutable versions and canonical reuse across all adapters."""
+
+    def test_persona_version_is_reused_by_canonical_spec_hash(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry", "temperature": 0.7})
+        again = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"temperature": 0.7, "voice": "dry"})
+        self.assertEqual((first["id"], first["semver"]), (again["id"], "1.0.0"))
+        self.assertEqual(len(self.repo.list_persona_versions("chr_pv")), 1)
+
+    def test_persona_edit_appends_and_leaves_the_old_row_intact(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm"})
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(second["semver"], "1.0.1")
+        self.assertEqual(self.repo.get_persona_version(first["id"])["spec"],
+                         {"voice": "dry"})
+        self.assertEqual(self.repo.get_persona_version(second["id"])["spec"],
+                         {"voice": "warm"})
+
+    def test_persona_semver_bump_policy_follows_spec_structure(self):
+        base = {"name": "Aurelia", "traits": {"warm": True},
+                "canon": ["keeps the ledger"]}
+        cases = (
+            ("patch", {"name": "Aurelia", "traits": {"warm": False},
+                       "canon": ["keeps the ledger"]}, "1.0.1"),
+            ("added_key", {**base, "voice": "dry"}, "1.1.0"),
+            ("nested_key", {**base, "traits": {"warm": True, "wry": True}},
+             "1.1.0"),
+            ("added_rule", {**base, "canon": ["keeps the ledger", "no AI"]},
+             "1.1.0"),
+            ("removed_key", {"name": "Aurelia", "traits": {"warm": True}},
+             "2.0.0"),
+            ("removed_rule", {**base, "canon": []}, "2.0.0"),
+            ("type_change", {**base, "traits": "warm"}, "2.0.0"),
+        )
+        for character, spec, expected in cases:
+            with self.subTest(character=character):
+                cid = "chr_bump_" + character
+                first = self.repo.save_persona_version(
+                    character_id=cid, spec=base)
+                second = self.repo.save_persona_version(
+                    character_id=cid, spec=spec)
+                self.assertEqual((first["semver"], second["semver"]),
+                                 ("1.0.0", expected))
+        cid = "chr_bump_series"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=cid, spec=base)["semver"], "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=cid, spec={**base, "voice": "dry"})["semver"], "1.1.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=cid, spec={**base, "voice": "warm"})["semver"], "1.1.1")
+
+    def test_persona_semver_bump_counts_lists_and_inspects_list_items(self):
+        cases = (
+            ("duplicate_removed", {"canon": ["r1", "r1"]},
+             {"canon": ["r1"]}, "major"),
+            ("duplicate_added", {"canon": ["r1"]},
+             {"canon": ["r1", "r1"]}, "minor"),
+            ("reordered", {"canon": ["r1", "r2"]},
+             {"canon": ["r2", "r1"]}, "patch"),
+            ("list_dict_key_added",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1", "text": "x", "severity": "soft"}]},
+             "minor"),
+            ("list_dict_scalar_edit",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1", "text": "y"}]}, "patch"),
+            ("list_dict_key_removed",
+             {"rules": [{"id": "r1", "text": "x"}]},
+             {"rules": [{"id": "r1"}]}, "major"),
+            ("list_dict_replaced_id",
+             {"rules": [{"id": "r2", "text": "y"}]},
+             {"rules": [{"id": "r3", "text": "z"}]}, "major"),
+            ("list_dict_replaced_id_two_entries",
+             {"rules": [{"id": "r1", "text": "x"},
+                        {"id": "r2", "text": "y"}]},
+             {"rules": [{"id": "r1", "text": "x"},
+                        {"id": "r3", "text": "z"}]}, "major"),
+            ("list_dict_missing_id_replaced",
+             {"rules": [{"text": "y"}]},
+             {"rules": [{"text": "z"}]}, "major"),
+            ("top_level_container_type_change",
+             {"rules": []}, ["rules"], "major"),
+            ("top_level_list_added_entry", ["a"], ["a", "b"], "minor"),
+            ("top_level_scalar_edit", "x", "y", "patch"),
+        )
+        for name, old, new, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    migrations.persona_semver_bump(old, new), expected)
+
+    def test_persona_semver_progression_handles_duplicates_and_list_dicts(self):
+        duplicate = "chr_semver_duplicate"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=duplicate, spec={"canon": ["r1", "r1"]})["semver"],
+            "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=duplicate, spec={"canon": ["r1"]})["semver"],
+            "2.0.0")
+        rules = "chr_semver_list_rules"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "x"}]})["semver"],
+            "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "x",
+                              "severity": "soft"}]})["semver"],
+            "1.1.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "y",
+                              "severity": "soft"}]})["semver"],
+            "1.1.1")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=rules,
+            spec={"rules": [{"id": "r1", "text": "y"}]})["semver"],
+            "2.0.0")
+
+    def test_persona_semver_progression_replacement_bumps_major(self):
+        replaced = "chr_semver_replaced_rule"
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=replaced,
+            spec={"rules": [{"id": "r2", "text": "y"}]})["semver"], "1.0.0")
+        self.assertEqual(self.repo.save_persona_version(
+            character_id=replaced,
+            spec={"rules": [{"id": "r3", "text": "z"}]})["semver"], "2.0.0")
+
+    def test_persona_semver_bump_pairs_large_mapping_list_by_id(self):
+        old = {"rules": [{"id": "r%d" % i, "text": "x"} for i in range(600)]}
+        new = {"rules": [{"id": "r%d" % i, "text": "y"} for i in range(600)]}
+        self.assertEqual(migrations.persona_semver_bump(old, new), "patch")
+
+    def test_persona_minor_and_major_rollback_versions_keep_history(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_bump_rb", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_bump_rb", spec={"voice": "dry", "mood": "calm"})
+        rolled = self.repo.rollback_persona_version("chr_bump_rb", first["id"])
+        self.assertEqual((first["semver"], second["semver"], rolled["semver"]),
+                         ("1.0.0", "1.1.0", "2.0.0"))
+        self.assertEqual(rolled["spec"], first["spec"])
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], rolled["id"]), [])
+
+    def test_persona_diff_reports_changed_fields_and_equal_versions(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry", "tone": "calm"})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm", "tone": "calm"})
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], second["id"]),
+                         [("voice", "dry", "warm")])
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], first["id"]), [])
+
+    def test_conversation_keeps_its_pin_and_a_new_one_takes_the_current_version(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry"})
+        conversation = self.repo.create_conversation({
+            "tenant_id": "t-pv", "character_id": "chr_pv",
+            "persona_version_id": first["id"]})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm"})
+        self.assertEqual(
+            self.repo.get_conversation(conversation["id"], tenant_id="t-pv")
+            ["persona_version_id"], first["id"])
+        newer = self.repo.create_conversation(
+            {"tenant_id": "t-pv", "character_id": "chr_pv"})
+        self.assertEqual(newer["persona_version_id"], second["id"])
+
+    def test_conditional_pin_switch_is_tenant_scoped_and_checks_expected(self):
+        one, two = [self.repo.save_persona_version(character_id="chr_cas", spec={"voice": v}) for v in ("dry", "warm")]
+        cid = self.repo.create_conversation({"tenant_id": "t", "character_id": "chr_cas", "persona_version_id": one["id"]})["id"]
+        cas = self.repo.compare_and_set_conversation_persona
+        self.assertEqual((cas(cid, tenant_id="other", expected=one["id"], target=two["id"]), cas(cid, tenant_id="t", expected=None, target=two["id"]), cas(cid, tenant_id="t", expected=one["id"], target=two["id"]), self.repo.get_conversation(cid, tenant_id="t")["persona_version_id"]), (False, False, True, two["id"]))
+        self.assertFalse(cas(cid, tenant_id="t", expected=one["id"], target=one["id"]))
+
+    def test_turn_save_preserves_a_concurrent_pin_and_pins_legacy_rows(self):
+        legacy = self.repo.create_conversation({
+            "id": "conv_turn_legacy", "tenant_id": "t-turn",
+            "character_id": "chr_turn_legacy"})
+        self.assertIsNone(legacy["persona_version_id"])
+        first = self.repo.save_persona_version(
+            character_id="chr_turn_legacy", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_turn_legacy", spec={"voice": "warm"})
+        cid = legacy["id"]
+        self.assertFalse(self.repo.save_conversation_turn(
+            cid, tenant_id="other", turn=2))
+        self.assertTrue(self.repo.save_conversation_turn(
+            cid, tenant_id="t-turn", turn=2))
+        row = self.repo.get_conversation(cid, tenant_id="t-turn")
+        self.assertEqual((row["turn"], row["persona_version_id"]),
+                         (2, second["id"]))
+        self.assertTrue(self.repo.compare_and_set_conversation_persona(
+            cid, tenant_id="t-turn", expected=second["id"],
+            target=first["id"]))
+        self.assertTrue(self.repo.save_conversation_turn(
+            cid, tenant_id="t-turn", turn=3))
+        row = self.repo.get_conversation(cid, tenant_id="t-turn")
+        self.assertEqual((row["turn"], row["persona_version_id"]),
+                         (3, first["id"]))
+
+    def test_a_pin_must_name_a_version_of_this_very_character(self):
+        mine = self.repo.save_persona_version(
+            character_id="chr_pin", spec={"voice": "dry"})
+        foreign = self.repo.save_persona_version(
+            character_id="chr_other", spec={"voice": "warm"})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.create_conversation({
+                "id": "conv_foreign", "character_id": "chr_pin",
+                "persona_version_id": foreign["id"]})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.create_conversation({
+                "id": "conv_dangling", "character_id": "chr_pin",
+                "persona_version_id": "pv_nope"})
+        stored = self.repo.create_conversation({
+            "id": "conv_ok", "character_id": "chr_pin",
+            "persona_version_id": mine["id"]})
+        self.assertEqual(stored["persona_version_id"], mine["id"])
+
+    def test_saving_a_conversation_without_a_character_is_a_value_error(self):
+        with self.assertRaises(ValueError):
+            self.repo.save_conversation({"id": "conv_x", "turn": 1})
+
+    def test_rollback_copies_the_spec_into_a_new_row_and_keeps_history(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm"})
+        rolled = self.repo.rollback_persona_version("chr_pv", first["id"])
+        self.assertNotEqual(rolled["id"], first["id"])
+        self.assertEqual(rolled["spec"], first["spec"])
+        self.assertEqual(self.repo.get_persona_version(first["id"])["spec"],
+                         {"voice": "dry"})
+        self.assertEqual(self.repo.get_persona_version(second["id"])["spec"],
+                         {"voice": "warm"})
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], rolled["id"]), [])
+
+    def test_a_character_save_versions_the_card(self):
+        character = {"id": "chr_pv_card", "name": "Aurelia",
+                     "card": {"name": "Aurelia", "description": "dry"},
+                     "created_at": 1.0, "tenant_id": "t-pv"}
+        self.repo.save_character(character)
+        character["card"] = {"name": "Aurelia", "description": "warm"}
+        self.repo.save_character(character)
+        rows = self.repo.list_persona_versions("chr_pv_card")
+        self.assertEqual([row["semver"] for row in rows], ["1.0.0", "1.0.1"])
+        self.assertEqual([row["spec"]["description"] for row in rows],
+                         ["dry", "warm"])
+
+    def test_bulk_pin_upgrade_is_all_or_nothing(self):
+        first = self.repo.save_persona_version(character_id="chr_bulk", spec={"voice": "dry"})
+        target = self.repo.save_persona_version(character_id="chr_bulk", spec={"voice": "warm"})
+        for cid, pin in (("conv_bulk_a", first["id"]), ("conv_bulk_b", first["id"]), ("conv_bulk_c", first["id"]), ("conv_bulk_z", target["id"])):
+            self.repo.create_conversation({"id": cid, "tenant_id": "t-bulk", "character_id": "chr_bulk", "persona_version_id": pin})
+        self.assertTrue(self.repo.bulk_upgrade_conversation_persona("chr_bulk", tenant_id="t-bulk", expected={"conv_bulk_a": first["id"], "conv_bulk_b": first["id"]}, target=target["id"]))
+        self.assertEqual((self.repo.get_conversation("conv_bulk_a")["persona_version_id"], self.repo.get_conversation("conv_bulk_b")["persona_version_id"]), (target["id"], target["id"]))
+        self.assertFalse(self.repo.bulk_upgrade_conversation_persona("chr_bulk", tenant_id="t-bulk", expected={"conv_bulk_c": first["id"], "conv_bulk_z": first["id"]}, target=target["id"]))
+        self.assertEqual((self.repo.get_conversation("conv_bulk_c")["persona_version_id"], self.repo.get_conversation("conv_bulk_z")["persona_version_id"]), (first["id"], target["id"]))
+        self.assertFalse(self.repo.bulk_upgrade_conversation_persona("chr_bulk", tenant_id="other", expected={"conv_bulk_c": first["id"]}, target=target["id"]))
+        self.assertEqual(self.repo.get_conversation("conv_bulk_c")["persona_version_id"], first["id"])
+
+    def test_missing_persona_version_raises_the_typed_error(self):
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.get_persona_version("pv_missing")
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.rollback_persona_version("chr_pv", "pv_missing")
+
+    def test_persona_experiment_store_is_immutable_across_adapters(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        payload = {"name": "onboarding", "arms": [
+            {"name": "treatment", "persona_version_id": treatment["id"],
+             "weight": 2},
+            {"name": "control", "persona_version_id": control["id"]}]}
+        first = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload=payload)
+        again = self.repo.save_persona_experiment(
+            character_id="chr_exp",
+            payload={**payload, "arms": list(reversed(payload["arms"]))})
+        self.assertEqual((first["id"], first["definition_hash"]),
+                         (again["id"], again["definition_hash"]))
+        self.assertEqual(
+            [a["name"] for a in first["definition"]["arms"]],
+            ["control", "treatment"])
+        self.assertEqual(self.repo.get_persona_experiment(
+            "chr_exp", "onboarding")["id"], first["id"])
+        self.assertEqual(self.repo.list_persona_experiments("chr_exp"),
+                         [first])
+        foreign = self.repo.save_persona_version(
+            character_id="chr_foreign", spec={"voice": "cold"})
+        with self.assertRaises(PersonaExperimentConflict):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={**payload, "salt": "v2"})
+        with self.assertRaises(PersonaExperimentNotFound):
+            self.repo.get_persona_experiment("chr_exp", "missing")
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={
+                    "name": "foreign", "arms": [
+                        {"name": "a", "persona_version_id": control["id"]},
+                        {"name": "b", "persona_version_id": foreign["id"]}]})
+        for character_id, bad in (
+            ("chr_exp", {**payload, "arms": payload["arms"][:1]}),
+            ("", payload),
+        ):
+            with self.assertRaises(ValueError):
+                self.repo.save_persona_experiment(
+                    character_id=character_id, payload=bad)
+        self.assertEqual(
+            [r["name"] for r in self.repo.list_persona_experiments("chr_exp")],
+            ["onboarding"])
+
+    def test_persona_patch_preview_apply_is_review_bound_and_idempotent(self):
+        base = self.repo.save_persona_version(
+            character_id="chr_patch",
+            spec={"name": "Aurelia", "traits": {"warm": True},
+                  "canon": ["must_mention: Aurelia"]})
+        patch = {"traits": {"wry": True}, "voice": "dry",
+                 "canon": ["must_mention: Aurelia"]}
+        preview = self.repo.preview_persona_patch("chr_patch", base["id"], patch)
+        self.assertEqual(
+            [row["field"] for row in preview["changes"]],
+            ["traits", "voice"])
+        self.assertEqual(preview["semver"], "1.1.0")
+        self.assertIsNone(preview["existing_version_id"])
+        self.assertEqual(len(preview["reviewed_hash"]), 64)
+        self.assertEqual(
+            len(self.repo.list_persona_versions("chr_patch")), 1)
+        self.assertEqual(self.repo.get_persona_version(base["id"])["spec"],
+                         base["spec"])
+        with self.assertRaises(PersonaPatchConflict):
+            self.repo.apply_persona_patch(
+                "chr_patch", base["id"], patch, reviewed_hash="0" * 64)
+        self.assertEqual(
+            len(self.repo.list_persona_versions("chr_patch")), 1)
+        applied = self.repo.apply_persona_patch(
+            "chr_patch", base["id"], patch,
+            reviewed_hash=preview["reviewed_hash"],
+            created_by="ops", notes="reviewed change")
+        self.assertNotEqual(applied["id"], base["id"])
+        self.assertEqual(applied["semver"], "1.1.0")
+        self.assertEqual((applied["created_by"], applied["notes"]),
+                         ("ops", "reviewed change"))
+        self.assertEqual(applied["spec"]["traits"], {"warm": True, "wry": True})
+        self.assertEqual(applied["spec"]["voice"], "dry")
+        with self.assertRaises(PersonaPatchConflict):
+            self.repo.apply_persona_patch(
+                "chr_patch", base["id"], patch,
+                reviewed_hash=preview["reviewed_hash"])
+        revert = {"traits": {"wry": None}, "voice": None,
+                  "canon": ["must_mention: Aurelia"]}
+        back = self.repo.preview_persona_patch("chr_patch", applied["id"], revert)
+        self.assertEqual(back["existing_version_id"], base["id"])
+        self.assertEqual(back["semver"], "1.0.0")
+        self.assertEqual(
+            self.repo.apply_persona_patch(
+                "chr_patch", applied["id"], revert,
+                reviewed_hash=back["reviewed_hash"])["id"],
+            base["id"])
+        self.assertEqual(
+            len(self.repo.list_persona_versions("chr_patch")), 2)
+
+    def test_persona_patch_rejects_bad_input_and_canon_conflicts(self):
+        base = self.repo.save_persona_version(
+            character_id="chr_patch_bad",
+            spec={"name": "Aurelia", "canon": ["must_mention: Aurelia"]})
+        foreign = self.repo.save_persona_version(
+            character_id="chr_patch_other", spec={"name": "Other"})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.preview_persona_patch("chr_patch_bad", "pv_missing", {})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.preview_persona_patch(
+                "chr_patch_bad", foreign["id"], {"name": "Other"})
+        with self.assertRaises(PersonaPatchConflict):
+            self.repo.apply_persona_patch(
+                "chr_patch_bad", base["id"], {"name": "Changed"},
+                reviewed_hash="")
+        for bad in ([], {}, {"name": "Aurelia"},
+                    {"x": float("nan")}, {"x": {1: "a"}},
+                    {"canon": ["must_mention: Aurelia",
+                               "must_not_contain: Aurelia"]}):
+            with self.subTest(patch=bad):
+                with self.assertRaises(PersonaPatchError):
+                    self.repo.preview_persona_patch(
+                        "chr_patch_bad", base["id"], bad)
+
+    def test_persona_patch_preview_is_json_type_and_presence_aware(self):
+        typed = self.repo.save_persona_version(
+            character_id="chr_patch_types", spec={"temperature": 1})
+        preview = self.repo.preview_persona_patch(
+            "chr_patch_types", typed["id"], {"temperature": True})
+        self.assertIs(preview["spec"]["temperature"], True)
+        self.assertEqual([row["field"] for row in preview["changes"]],
+                         ["temperature"])
+        self.assertEqual(type(preview["changes"][0]["before"]), int)
+        self.assertIs(preview["changes"][0]["after"], True)
+
+        explicit_null = self.repo.save_persona_version(
+            character_id="chr_patch_null",
+            spec={"voice": None, "name": "Aurelia"})
+        removed = self.repo.preview_persona_patch(
+            "chr_patch_null", explicit_null["id"], {"voice": None})
+        self.assertEqual([row["field"] for row in removed["changes"]],
+                         ["voice"])
+        self.assertEqual(removed["spec"], {"name": "Aurelia"})
+
+    def test_rollback_notes_are_reserved_for_internal_writes(self):
+        with self.assertRaises(ValueError):
+            self.repo.save_persona_version(
+                character_id="chr_pv_reserved", spec={"voice": "dry"},
+                notes="rollback:manual")
+        self.assertEqual(self.repo.list_persona_versions("chr_pv_reserved"), [])
+
+        base = self.repo.save_persona_version(
+            character_id="chr_pv_reserved_apply", spec={"voice": "dry"})
+        preview = self.repo.preview_persona_patch(
+            "chr_pv_reserved_apply", base["id"], {"voice": "warm"})
+        with self.assertRaises(ValueError):
+            self.repo.apply_persona_patch(
+                "chr_pv_reserved_apply", base["id"], {"voice": "warm"},
+                reviewed_hash=preview["reviewed_hash"], notes="rollback:manual")
+        self.assertEqual(
+            [row["id"] for row in
+             self.repo.list_persona_versions("chr_pv_reserved_apply")],
+            [base["id"]])
+
+    def test_persona_exposure_is_deterministic_idempotent_and_scoped(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        experiment = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload={
+                "name": "onboarding", "arms": [
+                    {"name": "treatment",
+                     "persona_version_id": treatment["id"]},
+                    {"name": "control",
+                     "persona_version_id": control["id"]}]})
+        conversation = self.repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_exp", "user_id": "u1"})
+        kwargs = dict(character_id="chr_exp", name="onboarding",
+                      conversation_id=conversation["id"], tenant_id="t1")
+        exposure = self.repo.record_persona_exposure(**kwargs)
+        chosen = assign_arm(parse_experiment(experiment["definition"]),
+                            conversation["id"])
+        self.assertEqual(
+            (exposure["algorithm"], exposure["experiment_hash"],
+             exposure["arm"], exposure["persona_version_id"]),
+            ("sha256-weighted-v1", experiment["definition_hash"],
+             chosen.name, chosen.persona_version_id))
+        self.assertEqual(self.repo.record_persona_exposure(**kwargs), exposure)
+        self.assertEqual(self.repo.get_persona_exposure(
+            experiment["id"], conversation["id"]), exposure)
+        self.assertEqual(
+            self.repo.list_persona_exposures(experiment["id"]), [exposure])
+        self.assertIsNone(self.repo.get_persona_exposure(
+            experiment["id"], "conv_missing"))
+        with self.assertRaises(BadRequest):
+            self.repo.record_persona_exposure(**{**kwargs, "tenant_id": "t2"})
+        other = self.repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_other", "user_id": "u1"})
+        with self.assertRaises(BadRequest):
+            self.repo.record_persona_exposure(
+                **{**kwargs, "conversation_id": other["id"]})
+        with self.assertRaises(PersonaExperimentNotFound):
+            self.repo.record_persona_exposure(
+                **{**kwargs, "name": "missing"})
+        self.repo.hard_delete_user_data("u1")
+        self.assertIsNone(self.repo.get_persona_exposure(
+            experiment["id"], conversation["id"]))
+        self.assertEqual(self.repo.list_persona_exposures(experiment["id"]), [])
+        self.assertEqual(self.repo.list_persona_experiments("chr_exp"), [experiment])
+
+
+    # --------------------------------------------------------- voice exemplars
+    def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
+                  consent=True, style=None):
+        return self.repo.save_exemplar({
+            "id": exemplar_id, "character_id": "lar_voice",
+            "scene_tags": list(tags), "text": text, "source": "approved",
+            "consent": consent,
+            "style_json": compute_style_vector(text) if style is None else style,
+            "created_at": created_at,
+        })
+
+    def test_exemplar_roundtrip_upserts_and_refuses_consent(self):
+        self.voice_row("ex_round", "Keep your voice down.")
+        self.assertEqual(self.repo.get_exemplar("ex_round")["scene_tags"],
+                         ["market"])
+        self.voice_row("ex_round", "Speak lower.", tags=("gate",), created_at=2.0)
+        self.assertEqual(len(self.repo.list_exemplars("lar_voice")), 1)
+        self.assertEqual(self.repo.get_exemplar("ex_round")["text"], "Speak lower.")
+        self.assertIsNone(self.repo.get_exemplar("ex_missing"))
+        self.assertEqual(self.repo.list_exemplars("lar_other"), [])
+        with self.assertRaises(ValueError):
+            self.voice_row("ex_bad", "x", consent="yes")
+
+    def test_unconsented_is_never_selectable_and_budget_stops(self):
+        self.voice_row("ex_no", "No consent here.", consent=False)
+        self.assertEqual(self.repo.select_exemplars("lar_voice", "market"), [])
+        self.assertEqual(self.repo.list_exemplars("lar_voice"), [])
+        self.assertEqual(len(self.repo.list_exemplars(
+            "lar_voice", include_unconsented=True)), 1)
+        self.voice_row("ex_yes", "Keep your voice down.", created_at=2.0)
+        picks = self.repo.select_exemplars("lar_voice", "market", 2, 4)
+        self.assertEqual([pick["id"] for pick in picks], ["ex_yes"])
+        self.assertTrue(picks[0]["reason"])
+        self.assertEqual(picks[0]["tokens"], 4)
+        self.assertEqual(
+            self.repo.select_exemplars("lar_voice", "market", 2, 3), [])
+
+    def test_a_non_binary_consent_is_refused_not_coerced(self):
+        # #27 review: ``bool(7)`` is a "yes" nobody gave, and this is the one
+        # field in the slice that must be exact.
+        for bad in (7, 2, -1, 1.0, "1", None, [1]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.voice_row("ex_coerced", "Keep your voice down.", consent=bad)
+        self.assertEqual(self.repo.list_exemplars("lar_voice"), [])
+        self.assertIsNone(self.repo.get_exemplar("ex_coerced"))
+        # The documented values still work and still read back as booleans.
+        for good, visible in ((True, 1), (1, 1), (False, 0), (0, 0)):
+            self.voice_row("ex_ok", "Keep your voice down.", consent=good)
+            self.assertEqual(
+                len(self.repo.list_exemplars(
+                    "lar_voice", include_unconsented=True)), 1)
+            self.assertEqual(len(self.repo.list_exemplars("lar_voice")), visible)
+
+    def test_an_over_budget_row_is_skipped_not_a_stop(self):
+        # #27 review: a 61-token row ranked first used to end the walk, so the
+        # cheap row behind it was never considered.
+        self.voice_row("ex_big", " ".join(["word"] * 61), ["market"], 3.0)
+        self.voice_row("ex_small", "A gate sample.", ["gate"], 1.0)
+        picks = self.repo.select_exemplars("lar_voice", "market", 2, 10)
+        self.assertEqual([p["id"] for p in picks], ["ex_small"])
+
+    def test_scene_match_outranks_style(self):
+        self.voice_row("ex_match", "On scene.", ["market"], 1.0,
+                       style=dict(_VOICE_BASE_STYLE, lexical_diversity=1.0))
+        self.voice_row("ex_off", "Off scene.", ["gate"], 2.0,
+                       style=dict(_VOICE_BASE_STYLE, lexical_diversity=0.0))
+        self.assertEqual(
+            [p["id"] for p in self.repo.select_exemplars(
+                "lar_voice", "market", 1, 64)],
+            ["ex_match"])
+
+    def test_style_ranks_and_each_tag_is_spent_once(self):
+        def styled(value):
+            return dict(_VOICE_BASE_STYLE, lexical_diversity=value)
+
+        self.voice_row("ex_far", "Far from bank voice.", ["market"], 4.0,
+                       style=styled(1.0))
+        self.voice_row("ex_near", "Close to bank voice.", ["market"], 3.0,
+                       style=styled(0.5))
+        self.voice_row("ex_gate", "A gate sample.", ["gate"], 2.0,
+                       style=styled(1.0))
+        self.voice_row("ex_road", "A road sample.", ["road"], 1.0,
+                       style=styled(0.0))
+        picks = self.repo.select_exemplars("lar_voice", "market", 4, 64)
+        self.assertEqual([p["id"] for p in picks],
+                         ["ex_near", "ex_gate", "ex_road"])
+        values = [p["style_similarity"] for p in picks]
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertTrue(all(p["reason"] for p in picks))
 
 
 class ShareContract:
@@ -2277,7 +3660,474 @@ class ShareContract:
         self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
 
 
-class InMemoryRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class DeliveryContract:
+    """P32a (#35): the delivery ledger, asserted for every adapter."""
+
+    def delivery(self, decision_id="dec_1", channel="inbox", dedupe_key="dk_1",
+                 now=1000.0, **fields):
+        return self.repo.record_delivery(
+            decision_id, channel, dedupe_key, now, **fields
+        )
+
+    def test_delivery_replay_is_idempotent(self):
+        first = self.delivery()
+        again = self.delivery(now=1010.0)
+        self.assertEqual((first["id"], again["attempts"]), (again["id"], 1))
+        self.assertEqual((again["state"], again["created_at"]), ("pending", 1000.0))
+        self.assertEqual(self.repo.get_delivery(first["id"])["dedupe_key"], "dk_1")
+
+    def test_dedupe_key_cannot_be_stolen(self):
+        self.delivery()
+        for decision_id, channel in (("dec_3", "inbox"), ("dec_1", "email")):
+            with self.assertRaises(DeliveryConflict):
+                self.repo.record_delivery(decision_id, channel, "dk_1", 1030.0)
+        with self.assertRaises(DeliveryConflict):
+            self.repo.suppress_delivery("dec_4", "inbox", "dk_1", "opt_out", 1040.0)
+        self.assertEqual(len(self.repo.list_deliveries()), 1)
+
+    def test_suppression_records_every_reason_and_never_overwrites(self):
+        for index, reason in enumerate(("opt_out", "block", "closed")):
+            receipt = self.repo.suppress_delivery(
+                f"dec_s{index}", "inbox", f"dk_s{index}", reason, 2000.0 + index)
+            self.assertEqual(
+                (receipt["state"], receipt["last_error"], receipt["attempts"]),
+                ("suppressed", reason, 0))
+        self.assertEqual(
+            [(r["last_error"], r["decision_id"])
+             for r in self.repo.list_deliveries("suppressed")],
+            [("closed", "dec_s2"), ("block", "dec_s1"), ("opt_out", "dec_s0")])
+        replay = self.delivery("dec_s0", "inbox", "dk_s0", now=3000.0)
+        self.assertEqual(
+            (replay["state"], replay["last_error"]), ("suppressed", "opt_out"))
+        delivered = self.delivery("dec_ok", "inbox", "dk_ok", now=4000.0)
+        self.assertEqual(self.repo.suppress_delivery(
+            "dec_ok", "inbox", "dk_ok", "opt_out", now=4010.0)["state"], "pending")
+        self.assertEqual(self.repo.get_delivery(delivered["id"])["attempts"], 1)
+        with self.assertRaises(ValueError):
+            self.repo.suppress_delivery("dec_bad", "inbox", "dk_bad", " ", now=1.0)
+
+    def test_delivery_reads_are_tenant_scoped_and_newest_first(self):
+        t1 = self.delivery("dec_1", "inbox", "dk_1", 1000.0, tenant_id="t1",
+                           user_id="u1", character_id="c1")
+        self.delivery("dec_2", "email", "dk_2", 1001.0, tenant_id="t1",
+                      user_id="u1", character_id="c1")
+        self.delivery("dec_3", "inbox", "dk_3", 1002.0, tenant_id="t2",
+                      user_id="u2", character_id="c2")
+        self.assertEqual(
+            [r["decision_id"] for r in self.repo.list_deliveries(tenant_id="t1")],
+            ["dec_2", "dec_1"])
+        self.assertIsNone(self.repo.get_delivery(t1["id"], tenant_id="t2"))
+        self.assertEqual(self.repo.list_deliveries(tenant_id="t9"), [])
+        with self.assertRaises(ValueError):
+            self.repo.list_deliveries(state="archived")
+
+
+class DeliverySchemaTests(unittest.TestCase):
+    """P32a (#35): v26 is forward-only and both bootstraps carry the ledger."""
+
+    def test_v26_builds_the_ledger_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {
+            row[1]
+            for row in repo._connection.execute(
+                "PRAGMA table_info(proactive_deliveries)"
+            )
+        }
+        self.assertEqual(columns, {
+            "id", "decision_id", "tenant_id", "user_id", "character_id",
+            "channel", "dedupe_key", "state", "attempts", "last_error",
+            "created_at", "delivered_at"})
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(
+            any("proactive_deliveries" in sql for sql in POSTGRES_SCHEMA)
+        )
+
+
+class SceneContract:
+    """P30a (#33): scenes, asserted for every adapter."""
+
+    def scene_fixture(self, tenant_id="t1"):
+        self.repo.save_character(
+            {
+                "id": "lar_1",
+                "name": "Aurelia",
+                "card": {"name": "Aurelia"},
+                "created_at": 1.0,
+                "tenant_id": tenant_id,
+            }
+        )
+        self.repo.save_conversation(
+            {
+                "id": "conv_1",
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 0,
+                "created_at": 10.0,
+                "tenant_id": tenant_id,
+            }
+        )
+        return self.repo.save_scene(
+            {
+                "id": "scene_1",
+                "conversation_id": "conv_1",
+                "world_id": "world_1",
+                "turn_policy": "round_robin",
+                "created_at": 20.0,
+            }
+        )
+
+    def test_scene_round_trip_and_tenant_isolation(self):
+        scene = self.scene_fixture()
+        self.assertEqual(
+            (scene["id"], scene["world_id"], scene["turn_policy"]),
+            ("scene_1", "world_1", "round_robin"),
+        )
+        self.assertEqual(
+            self.repo.get_scene("scene_1", tenant_id="t1")["turn_policy"],
+            "round_robin",
+        )
+        self.assertIsNone(self.repo.get_scene("scene_1", tenant_id="t2"))
+        self.assertIsNone(self.repo.get_scene("scene_missing"))
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_scenes(tenant_id="t1")],
+            ["scene_1"],
+        )
+        self.assertEqual(self.repo.list_scenes(tenant_id="t2"), [])
+        self.assertEqual(self.repo.list_scenes(conversation_id="conv_missing"), [])
+
+    def test_unknown_policy_and_missing_conversation_are_typed(self):
+        self.scene_fixture()
+        for scene in (
+            {"id": "scene_bad", "conversation_id": "conv_1", "turn_policy": "director"},
+            {"id": "scene_bad", "conversation_id": "conv_missing"},
+        ):
+            with self.assertRaises(BadRequest):
+                self.repo.save_scene(scene)
+        self.assertIsNone(self.repo.get_scene("scene_bad"))
+
+    def test_cast_is_idempotent_and_removable(self):
+        self.scene_fixture()
+        self.repo.save_character(
+            {"id": "lar_2", "name": "Bram", "card": {}, "created_at": 2.0,
+             "tenant_id": "t1"}
+        )
+        first = self.repo.join_scene("scene_1", "lar_1", "lead", 30.0)
+        self.repo.join_scene("scene_1", "lar_2", "cast", 31.0)
+        self.assertEqual(
+            [row["character_id"] for row in self.repo.list_scene_members("scene_1")],
+            ["lar_1", "lar_2"],
+        )
+        again = self.repo.join_scene("scene_1", "lar_1", "narrator", 32.0)
+        self.assertEqual((again["role"], again["joined_at"]), ("narrator", 30.0))
+        self.assertEqual(
+            [row["character_id"] for row in self.repo.list_scene_members("scene_1")],
+            ["lar_1", "lar_2"],
+        )
+        # Replaying the same join neither moves the member nor rewrites
+        # the first join time, so the cast order stays stable.
+        replay = self.repo.join_scene("scene_1", "lar_1", "narrator", 99.0)
+        self.assertEqual((replay["role"], replay["joined_at"]), ("narrator", 30.0))
+        self.assertEqual(
+            [
+                (row["character_id"], row["joined_at"])
+                for row in self.repo.list_scene_members("scene_1")
+            ],
+            [("lar_1", 30.0), ("lar_2", 31.0)],
+        )
+        self.assertEqual(len(self.repo.list_scene_members("scene_1")), 2)
+        self.assertTrue(self.repo.remove_scene_member("scene_1", "lar_2"))
+        self.assertFalse(self.repo.remove_scene_member("scene_1", "lar_2"))
+        self.assertEqual(
+            [row["character_id"] for row in self.repo.list_scene_members("scene_1")],
+            ["lar_1"],
+        )
+        for scene_id, character_id, role in (
+            ("scene_missing", "lar_1", "cast"),
+            ("scene_1", "lar_missing", "cast"),
+            ("scene_1", "lar_1", " "),
+        ):
+            with self.assertRaises(BadRequest):
+                self.repo.join_scene(scene_id, character_id, role)
+        self.assertEqual(first["role"], "lead")
+
+    def test_cast_is_tenant_scoped(self):
+        self.scene_fixture(tenant_id="t1")
+        for character_id, tenant_id in (("lar_2", "t2"), ("lar_3", "t1")):
+            self.repo.save_character(
+                {
+                    "id": character_id,
+                    "name": character_id,
+                    "card": {},
+                    "created_at": 2.0,
+                    "tenant_id": tenant_id,
+                }
+            )
+        joined = self.repo.join_scene(
+            "scene_1", "lar_3", "cast", 30.0, tenant_id="t1"
+        )
+        self.assertEqual(joined["character_id"], "lar_3")
+        # A foreign tenant cannot see the scene, so it can neither join nor
+        # remove members: the scene lookup refuses before any write.
+        for character_id in ("lar_1", "lar_2", "lar_missing"):
+            with self.assertRaises(BadRequest):
+                self.repo.join_scene(
+                    "scene_1", character_id, "cast", 40.0, tenant_id="t2"
+                )
+        # A foreign-tenant character cannot join this tenant's scene either.
+        with self.assertRaises(BadRequest):
+            self.repo.join_scene("scene_1", "lar_2", "cast", 40.0, tenant_id="t1")
+        self.assertEqual(
+            [
+                row["character_id"]
+                for row in self.repo.list_scene_members("scene_1", tenant_id="t1")
+            ],
+            ["lar_3"],
+        )
+        self.assertEqual(
+            self.repo.list_scene_members("scene_1", tenant_id="t2"), []
+        )
+        self.assertFalse(
+            self.repo.remove_scene_member("scene_1", "lar_3", tenant_id="t2")
+        )
+        self.assertEqual(
+            [
+                row["character_id"]
+                for row in self.repo.list_scene_members("scene_1", tenant_id="t1")
+            ],
+            ["lar_3"],
+        )
+
+
+class SceneSchemaTests(unittest.TestCase):
+    """P30a (#33): v27 and v40 are forward-only and both bootstraps carry them."""
+
+    def test_v27_v40_build_scenes_and_the_cast_with_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(scenes)")
+        }
+        self.assertEqual(
+            columns,
+            {"id", "conversation_id", "world_id", "turn_policy", "created_at"},
+        )
+        member_columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(scene_members)")
+        }
+        self.assertEqual(
+            member_columns, {"scene_id", "character_id", "role", "joined_at"}
+        )
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(
+            any("scenes" in sql for sql in migrations.POSTGRES_MIGRATION_STEPS[27])
+        )
+        self.assertTrue(
+            any("scene_members" in sql for sql in migrations.POSTGRES_MIGRATION_STEPS[40])
+        )
+
+
+class WorldFactContract:
+    """P27a (#30): worlds, visibility, knowledge and the timeline, per adapter.
+
+    The review of #30 found the read path had no tenant and no world in it and
+    no test could see that, so every cell of the visibility matrix is asserted
+    here against both adapters rather than probed once by hand.
+    """
+
+    NOW = 1000.0
+
+    def world(self, world_id="world_a", tenant_id="tenant-a"):
+        return self.repo.save_world(
+            {"id": world_id, "tenant_id": tenant_id, "name": "Aurelia's court"}
+        )["id"]
+
+    def fact(self, world_id, text, visibility, tenant_id="tenant-a", **window):
+        return self.repo.save_world_fact(
+            {"world_id": world_id, "fact": text, "visibility": visibility, **window},
+            tenant_id=tenant_id,
+        )
+
+    def know(self, fact_id, character_id="lar_1", knows=True, source="test"):
+        return self.repo.save_character_knowledge(
+            {"character_id": character_id, "fact_id": fact_id,
+             "knows": knows, "source": source}
+        )
+
+    def visible(self, character_id="lar_1", tenant_id="tenant-a",
+                world_id=None, as_of=None):
+        rows = self.repo.world_facts_for(
+            character_id, self.NOW if as_of is None else as_of,
+            tenant_id=tenant_id, world_id=world_id,
+        )
+        return sorted(row["fact"] for row in rows)
+
+    def forget_world(self, world_id):
+        worlds = getattr(self.repo, "worlds", None)
+        if worlds is not None:
+            worlds.pop(world_id, None)
+        else:
+            self.repo._execute("DELETE FROM worlds WHERE id = ?", (world_id,))
+
+    def test_only_public_is_free_and_every_other_level_needs_an_edge(self):
+        world = self.world()
+        facts = {level: self.fact(world, level, level)
+                 for level in repository.WORLD_VISIBILITIES}
+        self.assertEqual(self.visible(), ["public"])
+
+        for level in ("faction", "private", "secret"):
+            self.know(facts[level]["id"])
+        self.assertEqual(self.visible(),
+                         ["faction", "private", "public", "secret"])
+
+        # Revocation keeps the edge row and hides the fact again.
+        self.know(facts["secret"]["id"], knows=False, source="revoked")
+        self.assertEqual(self.visible(), ["faction", "private", "public"])
+        self.assertEqual(
+            [row["knows"] for row in self.repo.list_character_knowledge("lar_1")
+             if row["fact_id"] == facts["secret"]["id"]],
+            [False],
+        )
+
+    def test_the_timeline_is_half_open_and_excludes_the_future(self):
+        world = self.world()
+        self.fact(world, "undated", "public")
+        self.fact(world, "open", "public", valid_from=self.NOW - 10)
+        self.fact(world, "ended", "public", valid_from=self.NOW - 20,
+                  valid_to=self.NOW - 1)
+        # ``valid_to`` is exclusive: ending exactly now already excludes it.
+        self.fact(world, "ends-now", "public", valid_from=self.NOW - 20,
+                  valid_to=self.NOW)
+        self.fact(world, "future", "public", valid_from=self.NOW + 1)
+        self.assertEqual(self.visible(), ["open", "undated"])
+        self.assertEqual(self.visible(as_of=self.NOW + 2),
+                         ["future", "open", "undated"])
+        # A knowledge edge does not override the timeline.
+        future = [row for row in self.repo.list_world_facts(world, tenant_id="tenant-a")
+                  if row["fact"] == "future"][0]
+        self.know(future["id"])
+        self.assertEqual(self.visible(), ["open", "undated"])
+
+    def test_another_tenants_world_is_invisible(self):
+        mine = self.world()
+        theirs = self.world("world_b", tenant_id="tenant-b")
+        self.fact(mine, "mine", "public")
+        self.fact(theirs, "theirs", "public", tenant_id="tenant-b")
+        self.assertEqual(self.visible(), ["mine"])
+        self.assertEqual(self.visible(tenant_id="tenant-b"), ["theirs"])
+        # Naming the other tenant's world does not open a hole either.
+        self.assertEqual(self.visible(world_id=theirs), [])
+        self.assertEqual(self.visible(tenant_id="tenant-b", world_id=mine), [])
+
+    def test_world_id_narrows_the_read(self):
+        first = self.world()
+        second = self.world("world_c", tenant_id="tenant-a")
+        self.fact(first, "first", "public")
+        self.fact(second, "second", "public")
+        self.assertEqual(self.visible(), ["first", "second"])
+        self.assertEqual(self.visible(world_id=first), ["first"])
+        self.assertEqual(self.visible(world_id=second), ["second"])
+
+    def test_a_fact_whose_world_is_gone_is_invisible(self):
+        world = self.world()
+        self.fact(world, "orphan", "public")
+        self.assertEqual(self.visible(), ["orphan"])
+        self.forget_world(world)
+        self.assertEqual(self.visible(), [])
+        self.assertEqual(
+            [row["fact"] for row in self.repo.list_world_facts(
+                world, tenant_id="tenant-a")],
+            [],
+        )
+
+    def test_a_world_is_only_read_back_for_its_own_tenant(self):
+        world = self.world()
+        self.assertEqual(self.repo.get_world(world)["name"], "Aurelia's court")
+        self.assertIsNone(self.repo.get_world(world, tenant_id="tenant-b"))
+        self.assertIsNone(self.repo.get_world("world_missing"))
+
+    def test_an_edge_belongs_to_one_character(self):
+        world = self.world()
+        fact = self.fact(world, "secret", "secret")
+        self.know(fact["id"], character_id="lar_1")
+        self.know(fact["id"], character_id="lar_2", knows=False)
+        self.assertEqual(self.visible(character_id="lar_1"), ["secret"])
+        self.assertEqual(self.visible(character_id="lar_2"), [])
+        # One row per (character, fact): a second write replaces, never fans out.
+        self.know(fact["id"], character_id="lar_1", source="second")
+        rows = [row for row in self.repo.list_character_knowledge("lar_1")
+                if row["fact_id"] == fact["id"]]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], "second")
+
+    def test_can_know_does_not_answer_across_tenants(self):
+        world = self.world()
+        fact = self.fact(world, "public fact", "public")
+        self.assertTrue(self.repo.can_know(
+            "lar_1", fact["id"], self.NOW, tenant_id="tenant-a"))
+        self.assertFalse(self.repo.can_know(
+            "lar_1", fact["id"], self.NOW, tenant_id="tenant-b"))
+
+    def test_a_fact_is_only_written_into_its_own_tenants_world(self):
+        theirs = self.world("world_b", tenant_id="tenant-b")
+        with self.assertRaises(BadRequest):
+            self.fact(theirs, "planted", "public", tenant_id="tenant-a")
+        with self.assertRaises(BadRequest):
+            self.fact("world_does_not_exist", "nowhere", "public")
+        self.assertEqual(self.visible(), [])
+        self.assertEqual(self.visible(tenant_id="tenant-b"), [])
+
+    def test_an_inverted_window_is_refused_at_write_time(self):
+        world = self.world()
+        with self.assertRaises(BadRequest):
+            self.fact(world, "backwards", "public",
+                      valid_from=self.NOW, valid_to=self.NOW - 5)
+        self.assertEqual(self.visible(), [])
+
+    def test_the_timeline_order_is_stable_for_both_adapters(self):
+        world = self.world()
+        self.fact(world, "late", "public", valid_from=self.NOW - 1)
+        self.fact(world, "undated", "public")
+        self.fact(world, "early", "public", valid_from=self.NOW - 9,
+                  valid_to=self.NOW - 2)
+        self.fact(world, "middle", "public", valid_from=self.NOW - 5)
+        order = [row["fact"] for row in self.repo.world_facts_for(
+            "lar_1", self.NOW, tenant_id="tenant-a")]
+        self.assertEqual(order, ["undated", "middle", "late"])
+
+
+class PersonaExposureIntegrityTests(unittest.TestCase):
+    def test_tampered_exposure_row_is_refused(self):
+        repo = InMemoryRepository()
+        control = repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        repo.save_persona_experiment(
+            character_id="chr_exp", payload={
+                "name": "onboarding", "arms": [
+                    {"name": "control",
+                     "persona_version_id": control["id"]},
+                    {"name": "treatment",
+                     "persona_version_id": treatment["id"]}]})
+        conversation = repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_exp", "user_id": "u1"})
+        kwargs = dict(character_id="chr_exp", name="onboarding",
+                      conversation_id=conversation["id"], tenant_id="t1")
+        exposure = repo.record_persona_exposure(**kwargs)
+        repo.persona_exposures[exposure["id"]]["arm"] = "tampered"
+        with self.assertRaises(PersonaExposureConflict):
+            repo.record_persona_exposure(**kwargs)
+
+
+class InMemoryRepositoryTests(
+    RepositoryContract, DeliveryContract, ShareContract, SceneContract,
+    PersonaVersionContract, WorldFactContract, unittest.TestCase,
+):
     def make_repo(self):
         return InMemoryRepository()
 
@@ -2326,9 +4176,81 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
         self.assertTrue(any(text.startswith("live ") for text in texts))
 
 
-class SqliteRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class SqliteRepositoryTests(
+    RepositoryContract, DeliveryContract, ShareContract, SceneContract,
+    PersonaVersionContract, WorldFactContract, unittest.TestCase,
+):
     def make_repo(self):
         return SqliteRepository(":memory:")
+
+    def test_concurrent_patch_apply_keeps_one_reviewed_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            first = SqliteRepository(path)
+            second = SqliteRepository(path)
+            self.addCleanup(first.close)
+            self.addCleanup(second.close)
+            base = first.save_persona_version(
+                character_id="chr_patch_race", spec={"voice": "dry"})
+            preview = first.preview_persona_patch(
+                "chr_patch_race", base["id"], {"voice": "warm"})
+            results, errors = [], []
+            barrier = threading.Barrier(2)
+
+            def worker(repo):
+                try:
+                    barrier.wait(timeout=5)
+                    results.append(repo.apply_persona_patch(
+                        "chr_patch_race", base["id"], {"voice": "warm"},
+                        reviewed_hash=preview["reviewed_hash"]))
+                except Exception as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(repo,))
+                       for repo in (first, second)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10.0)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], PersonaPatchConflict)
+            rows = first.list_persona_versions("chr_patch_race")
+            self.assertEqual([row["semver"] for row in rows],
+                             ["1.0.0", "1.0.1"])
+    def test_concurrent_exposure_recording_keeps_one_row(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        experiment = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload={
+                "name": "onboarding", "arms": [
+                    {"name": "control",
+                     "persona_version_id": control["id"]},
+                    {"name": "treatment",
+                     "persona_version_id": treatment["id"]}]})
+        conversation = self.repo.create_conversation({
+            "tenant_id": "t1", "character_id": "chr_exp", "user_id": "u1"})
+        results, errors = [], []
+
+        def worker():
+            try:
+                results.append(self.repo.record_persona_exposure(
+                    character_id="chr_exp", name="onboarding",
+                    conversation_id=conversation["id"], tenant_id="t1"))
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len({row["id"] for row in results}), 1)
+        self.assertEqual(
+            len(self.repo.list_persona_exposures(experiment["id"])), 1)
 
     def faulty_connection(self, real, fail_on):
         class Faulty:
@@ -3154,7 +5076,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
 
         return conn, migrations.SqliteMigrationConnection(conn.execute, run_script)
 
-    def test_the_newest_step_is_the_memory_trust_step_on_both_dialects(self):
+    def test_the_newest_step_ships_on_both_dialects(self):
         # The dialect-parity assertions below were written for v19's ALTERs, so
         # they keep pointing at it by name; the *newest* step is asserted
         # separately, which is what catches a step registered on one ladder only.
@@ -3167,18 +5089,85 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "tenant and model keyed embeddings"),
+            (migrations.SCHEMA_VERSION,
+             "scene cast"),
         )
+        self.assertEqual(
+            len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
+            len(newest.statements[0].strip().split(";")) - 1,
+            "the newest step must register every statement on the Postgres ladder",
+        )
+        # #30 review: one command per element, because ``Migration.up``
+        # executes each statement on its own connection call.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[32]), 4)
+        newest_sql = "\n".join(migrations.POSTGRES_MIGRATION_STEPS[32])
+        for table in ("worlds", "world_facts", "character_knowledge"):
+            self.assertIn("CREATE TABLE IF NOT EXISTS " + table, newest_sql)
+        approvals = next(
+            item for item in migrations.STEPS if item.name == "memory write approvals"
+        )
+        self.assertEqual(approvals.version, 29)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[29]), 4)
+        self.assertIn(
+            "memory_approvals", migrations.POSTGRES_MIGRATION_STEPS[29][0]
+        )
+        # #56: the replay record ships in both dialects, one statement per
+        # element so each runs on its own connection call.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[34]), 5)
+        self.assertIn("turn_records", migrations.POSTGRES_MIGRATION_STEPS[34][0])
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
         )
         self.assertEqual(feature_flags.version, 24)
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 5)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[26]), 2)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[39]), 4)
         self.assertIn(
-            "tenant_id",
-            migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
+            "proactive_deliveries",
+            migrations.POSTGRES_MIGRATION_STEPS[26][0],
+        )
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[40]), 2)
+        self.assertIn("scene_members", migrations.POSTGRES_MIGRATION_STEPS[40][0])
+
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[30]), 4)
+        self.assertIn(
+            "proactive_decisions",
+            migrations.POSTGRES_MIGRATION_STEPS[30][0],
+        )
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[31]), 3)
+        self.assertIn(
+            "persona_versions",
+            migrations.POSTGRES_MIGRATION_STEPS[31][0],
+        )
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[27]), 2)
+        self.assertIn("scenes", migrations.POSTGRES_MIGRATION_STEPS[27][1])
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[28]), 2)
+        self.assertIn("inbox_items", migrations.POSTGRES_MIGRATION_STEPS[28][0])
+        embeddings = next(
+            item
+            for item in migrations.STEPS
+            if item.name == "tenant and model keyed embeddings"
+        )
+        self.assertEqual(embeddings.version, 25)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[25]), 5)
+        self.assertIn(
+            "tenant_id", migrations.POSTGRES_MIGRATION_STEPS[25][0]
+        )
+        self.assertIn(
+            "relationship_events",
+            migrations.POSTGRES_MIGRATION_STEPS[33][-1],
+        )
+        # #47: the audit chain is written by both dialects.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[35]), 2)
+        self.assertIn(
+            "audit_ledger",
+            migrations.POSTGRES_MIGRATION_STEPS[35][0],
+        )
+        # #27: the exemplar table came with its own tenant arm.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[36]), 2)
+        self.assertIn(
+            "voice_exemplars", migrations.POSTGRES_MIGRATION_STEPS[36][0]
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"

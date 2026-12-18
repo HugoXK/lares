@@ -127,13 +127,13 @@ class ServiceReaderModelTests(unittest.TestCase):
 
         return make_app(embedding_provider=FixedEmbedder(name, vector))
 
-    def _relic(self, app, character_id, memory_id, text):
+    def _relic(self, app, character_id, memory_id, text, *, user_id="keeper"):
         memory = new_memory(
             "fact",
             text,
             id=memory_id,
             branch_id="main",
-            meta={"character_id": character_id},
+            meta={"character_id": character_id, "user_id": user_id},
         )
         app.repo.save_memory(memory)
         return memory
@@ -164,7 +164,13 @@ class ServiceReaderModelTests(unittest.TestCase):
 
     def test_fork_does_not_relabel_a_foreign_model_vector(self):
         app, character, conversation = self._app("model-b", [1.0, 0.0])
-        parent = self._relic(app, character["id"], "mem_parent", "The ledger is kept.")
+        parent = self._relic(
+            app,
+            character["id"],
+            "mem_parent",
+            "The ledger is kept.",
+            user_id=conversation["user_id"],
+        )
         app.repo.save_embedding(parent.id, "model-a", [0.0, 1.0])
 
         child = app.branch_conversation(conversation["id"], {})

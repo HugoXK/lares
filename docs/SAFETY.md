@@ -76,6 +76,11 @@ deployment opts in with `LARES_AGE_GATE=require`; the default remains `off`.
   highest `required_level`, and the widest night window across rows), never one
   market's row; each decision reports the matrix `version`. The rows are
   deployment defaults, not legal advice - review them per market.
+- **Disclosure.** The console renders an explicit "you are talking with an AI
+  character, not a human" notice before the room, with an acknowledgement that
+  is remembered in this browser, plus an `AI companion` badge in the room
+  header. The notice is chrome: the server gate never trusts the local
+  acknowledgement, so clearing storage only shows the text again.
 - **Data.** Evidence is hashed in memory; only `{user_id, tenant_id, result,
   method, evidence_sha256, verified_at, expires_at, min_age, matrix_version}` is
   stored as one `age_verification` event - no evidence, birth date, document, or
@@ -199,6 +204,37 @@ different fixed heads, and both append the region's resources from
 `lares/policies/crisis_matrix.json`. A region absent from the matrix gets the
 international default instead of another market's phone number, and the matrix
 is versioned so a reply can be tied to the data that produced it.
+
+Every escalation appends one `crisis.escalated` event: `user_id`, severity,
+region, policy and matrix versions, the ids of the resources shown, and a
+SHA-256 of the normalised text. The message text is not copied into the record;
+it stays in the conversation the DSAR erase already removes. An `imminent`
+record sets `handoff_required`, so a webhook subscribed to `crisis.escalated`
+is the operator page. `lares crisis list` shows open rows and
+`lares crisis acknowledge <id> --actor <name>` appends the closure; the record
+is never edited. Acknowledging twice returns the first acknowledgement rather
+than writing a second one. Erasing the subject removes both events.
+
+### 4.1 Dependency-design guard
+
+`lares.dependency` is a versioned, deterministic rule set for outbound
+proactive copy. It blocks pressure to keep a streak, guilt about attention,
+monetisation of the relationship, and it flags generic engagement bait for
+review. The rules are data (`RULES`) and report a stable `code`, `severity`
+and the matched span — that span is the only fragment of the copy the payload
+keeps — so a reviewer can cite the exact rule and a test can pin it. Input is
+normalised (NFKC, typographic apostrophes folded to `'`, zero-width characters
+dropped) before any pattern runs.
+
+The proactive planner checks a candidate's `copy` before selecting it; a
+blocking violation drops the candidate with reason `dependency` instead of
+rewording it. The decision payload's `guard` array names every violation and
+the `policy_version` it was judged by. A candidate that carries no copy is not
+guessed: the shipped scheduler supplies no copy, so no in-tree proactive text
+is screened yet, and an out-of-tree adapter that writes the final text must
+pass it through the same `review()` before delivery. Ordinary
+affection ("I missed you", "good night") is explicitly allowed, and the tests
+pin that boundary.
 
 ## 5. Data
 
