@@ -1149,6 +1149,36 @@ lares db reindex --index                      # HNSW, configured dimension
 lares db reindex --index --index-kind ivfflat --index-lists 200
 ```
 
+That is the global index. A large tenant can instead build a tenant-scoped
+partial index so its vectors do not share one index with every other tenant.
+`--tenant` with `--index` both narrows the reindex and names the index:
+
+```bash
+lares db reindex --tenant t1 --index
+```
+
+The name is `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>` and
+the predicate is `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`; the
+id is escaped and an empty one is refused. The validity check, the drop of an
+invalid build and the report all use that tenant-named index, so building or
+retrying one tenant never touches the global index or another tenant's.
+Without `--tenant`, `--index` is the global index exactly as before. Whether a
+tenant uses its own index is an operator choice: there is no automatic
+row-count threshold and no planner heuristic that switches between them.
+
+Check with `EXPLAIN` that the plan can use the index for the tenant (tiny
+tables may still choose a sequential scan until they grow):
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT memory_id
+FROM memory_embeddings e
+WHERE e.tenant_id = 't1' AND e.model = 'text-embedding-3-small'
+  AND e.embedding_dim = 1536
+ORDER BY e.vector::vector(1536) <=> '<query vector>'::vector(1536)
+LIMIT 8;
+```
+
 Index creation runs outside the adapter lock, and `CONCURRENTLY` keeps reads
 available while Postgres builds. A failed or interrupted build leaves an
 invalid index; the next `--index` run drops and rebuilds it. A plain Postgres
@@ -1156,8 +1186,9 @@ server (no `vector` extension), SQLite, and the in-memory store report
 `mode: json` with `created: false` — they never pretend an ANN index exists.
 
 Rollback is the index alone: `DROP INDEX CONCURRENTLY
-idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`) and stop passing `--index`.
-Vectors, reads, and the other model's rows are untouched.
+idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`; add `_t<digest>` for a
+tenant index) and stop passing `--index`. Vectors, reads, and the other model's
+rows are untouched.
 
 ### Retrieval recall gate (P14b-3)
 

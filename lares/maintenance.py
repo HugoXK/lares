@@ -247,6 +247,7 @@ def ensure_embedding_index(
     app: Any,
     dimension: int,
     *,
+    tenant_id: Optional[str] = None,
     kind: str = "hnsw",
     lists: int = 100,
     concurrent: bool = True,
@@ -255,10 +256,15 @@ def ensure_embedding_index(
 
     The adapter owns the plan: SQLite and the in-memory store scan exactly and
     report that, while Postgres creates a pgvector HNSW/IVFFlat partial index
-    when the extension is installed. The report always names the mode and the
-    dimension, so an operator can tell "created" from "this server has no ANN".
+    when the extension is installed. With ``tenant_id`` the target is that
+    tenant's partial index, for a large tenant whose vectors should not share
+    the global index; the adapter rejects an empty id. The report always names
+    the mode, the dimension and the tenant, so an operator can tell "created"
+    from "this server has no ANN".
     """
 
+    if tenant_id is not None and not str(tenant_id).strip():
+        raise ValueError("embedding index tenant_id must not be empty")
     repo = app.repo
     ensure = getattr(repo, "ensure_embedding_index", None)
     if ensure is None:
@@ -266,13 +272,20 @@ def ensure_embedding_index(
             "mode": "unknown",
             "kind": str(kind).lower(),
             "dimension": int(dimension),
+            "tenant_id": None if tenant_id is None else str(tenant_id),
             "index": None,
             "created": False,
             "rebuilt": False,
             "reason": "adapter has no ANN index",
         }
     else:
-        result = ensure(dimension, kind=kind, lists=lists, concurrent=concurrent)
+        result = ensure(
+            dimension,
+            tenant_id=tenant_id,
+            kind=kind,
+            lists=lists,
+            concurrent=concurrent,
+        )
     provider = getattr(app, "embedding_provider", None)
     result["model"] = getattr(provider, "name", None)
     return result
