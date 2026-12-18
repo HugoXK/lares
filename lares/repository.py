@@ -8937,7 +8937,7 @@ class SqliteRepository(
         stored = self._delivery_by_key(dedupe_key)
         if stored is None:  # the unique key or our insert guarantees a row
             raise RuntimeError("delivery receipt vanished after insert")
-        return stored
+        return _replayed_delivery(stored, decision_id, channel, dedupe_key)
 
     def suppress_delivery(
         self, decision_id: str, channel: str, dedupe_key: str, reason: str,
@@ -8967,7 +8967,7 @@ class SqliteRepository(
         stored = self._delivery_by_key(dedupe_key)
         if stored is None:  # the unique key or our insert guarantees a row
             raise RuntimeError("delivery receipt vanished after insert")
-        return stored
+        return _replayed_delivery(stored, decision_id, channel, dedupe_key)
 
     def get_delivery(
         self, delivery_id: str, *, tenant_id: Optional[str] = None

@@ -3722,6 +3722,50 @@ class DeliveryContract:
             self.repo.list_deliveries(state="archived")
 
 
+class DeliveryInsertRaceContract:
+    """#785: a lost dedupe race must raise, never return the winner's receipt."""
+
+    def test_delivery_insert_race_never_returns_the_winners_receipt(self):
+        repo = self.repo
+
+        def race_winner_in(key, loser):
+            original_lookup = repo._delivery_by_key
+            calls = 0
+
+            def racing_lookup(dedupe_key):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    self.assertIsNone(original_lookup(dedupe_key))
+                    # The winner commits between our pre-select and our INSERT.
+                    repo.record_delivery("dec_winner", "inbox", dedupe_key, 1000.0)
+                    return None
+                return original_lookup(dedupe_key)
+
+            repo._delivery_by_key = racing_lookup
+            try:
+                with self.assertRaises(DeliveryConflict):
+                    loser()
+            finally:
+                repo._delivery_by_key = original_lookup
+
+        cases = (
+            ("dk_race_record", lambda: repo.record_delivery(
+                "dec_loser", "inbox", "dk_race_record", 1001.0)),
+            ("dk_race_suppress", lambda: repo.suppress_delivery(
+                "dec_loser", "email", "dk_race_suppress", "opt_out", 1001.0)),
+        )
+        for key, loser in cases:
+            race_winner_in(key, loser)
+            winner = repo.record_delivery("dec_winner", "inbox", key, 1002.0)
+            self.assertEqual(winner["decision_id"], "dec_winner")
+            self.assertEqual(
+                [r["decision_id"] for r in repo.list_deliveries()
+                 if r["dedupe_key"] == key],
+                ["dec_winner"],
+            )
+
+
 class DeliverySchemaTests(unittest.TestCase):
     """P32a (#35): v26 is forward-only and both bootstraps carry the ledger."""
 
@@ -4177,8 +4221,9 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
 
 
 class SqliteRepositoryTests(
-    RepositoryContract, DeliveryContract, ShareContract, SceneContract,
-    PersonaVersionContract, WorldFactContract, unittest.TestCase,
+    RepositoryContract, DeliveryContract, DeliveryInsertRaceContract,
+    ShareContract, SceneContract, PersonaVersionContract, WorldFactContract,
+    unittest.TestCase,
 ):
     def make_repo(self):
         return SqliteRepository(":memory:")
