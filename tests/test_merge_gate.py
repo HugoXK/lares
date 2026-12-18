@@ -179,6 +179,38 @@ class MergeGateRuleTests(unittest.TestCase):
         result = status(run(labels=T3, reviews=reviews, comments=[owner_row()]))
         self.assertFalse(result["R4 ordering"])
 
+    def test_a_dismissed_verdict_retires_the_earlier_approval_at_the_head(self):
+        # #780 at the 00:32 gate run: both verdicts share submitted_at and the
+        # newer one (higher id) is DISMISSED, so the reviewer's effective state
+        # has no approval even though the earlier row still says APPROVED.
+        labels = ("risk:T2", "state:merge-ready")
+        first = review("bot", "APPROVED", assoc="COLLABORATOR")
+        later = review("bot", "DISMISSED", assoc="COLLABORATOR")
+        first["id"], later["id"] = 6402537382, 6402537409
+        rc, out = run_main(labels=labels, reviews=[first, later])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL R1 seats: 0 distinct authorised APPROVED at head "
+                      "(need 1)", out)
+
+        # A fresh single APPROVED verdict at the same head is effective again.
+        fresh = review("bot", "APPROVED", assoc="COLLABORATOR",
+                       at="2026-01-01T00:01:00Z")
+        fresh["id"] = 6403230759
+        result = status(run(labels=labels, reviews=[first, later, fresh]))
+        self.assertTrue(result["R1 seats"])
+
+    def test_a_commented_review_does_not_retire_the_approval(self):
+        # GitHub's effective decisions are the latest opinionated review;
+        # COMMENTED is not one, so a discussion review does not revoke a PASS.
+        labels = ("risk:T2", "state:merge-ready")
+        approved = review("bot", "APPROVED", assoc="COLLABORATOR")
+        approved["id"] = 1
+        commented = review("bot", "COMMENTED", assoc="COLLABORATOR",
+                           at="2026-01-01T00:01:00Z")
+        commented["id"] = 2
+        result = status(run(labels=labels, reviews=[approved, commented]))
+        self.assertTrue(result["R1 seats"])
+
     def test_change_request_before_the_newest_approval_is_ok(self):
         reviews = [
             review("carol", "CHANGES_REQUESTED", at="2026-01-01T00:00:00Z"),

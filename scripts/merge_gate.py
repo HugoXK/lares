@@ -599,19 +599,48 @@ def binds_head(review, sha, head_time):
     return review_time(review) >= head_time
 
 
-def approved_at(reviews, sha, head_time, policy=None):
+# A review that states a verdict. COMMENTED is not one: a later comment review
+# does not retire an approval, while the latest opinionated row is the seat's
+# effective state.
+OPINIONATED = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+
+
+def effective_reviews(reviews, multi_seat=False):
+    """Each reviewer's latest opinionated review, one row per identity (#850).
+
+    GitHub keeps every review row, including an APPROVED row whose reviewer's
+    later verdict was DISMISSED, so filtering states alone read #780's 00:32
+    state as an approval while GitHub had none: the two verdicts shared a
+    submitted_at and the newer one (higher id) was DISMISSED. R1 counts seats,
+    and one review account can hold both T3 seats, so on a multi-seat tier the
+    declared seat is part of the identity, matching ``seat_identities``.
+    """
+    latest = {}
+    for order, review in enumerate(reviews):
+        if review.get("state") not in OPINIONATED:
+            continue
+        login = (review.get("user") or {}).get("login")
+        declared = declared_seat(review) if multi_seat else None
+        key = f"{login}|{declared}" if declared else login
+        when = (review_time(review), review.get("id") or 0, order)
+        if key not in latest or when > latest[key][0]:
+            latest[key] = (when, review)
+    return [review for _, review in latest.values()]
+
+
+def approved_at(reviews, sha, head_time, policy=None, multi_seat=False):
     return [
-        r for r in reviews
+        r for r in effective_reviews(reviews, multi_seat)
         if r.get("state") == "APPROVED"
         and authorised(r, policy)
         and binds_head(r, sha, head_time)
     ]
 
 
-def changes_at(reviews, sha, head_time, policy=None):
-    """Only an authorised reviewer can pin a PR red."""
+def changes_at(reviews, sha, head_time, policy=None, multi_seat=False):
+    """Only an authorised reviewer's effective verdict can pin a PR red."""
     return [
-        r for r in reviews
+        r for r in effective_reviews(reviews, multi_seat)
         if r.get("state") == "CHANGES_REQUESTED"
         and authorised(r, policy)
         and binds_head(r, sha, head_time)
@@ -723,7 +752,8 @@ def evaluate(pr, commit, reviews, comments, files, policy=None):
         detail = ", ".join(risk) if risk else "no risk:* label"
         out.append((False, "R1 seats", f"tier undecidable ({detail})"))
     else:
-        approvals_at_head = approved_at(reviews, head, head_time, policy)
+        approvals_at_head = approved_at(
+            reviews, head, head_time, policy, multi_seat=need > 1)
         seats = seat_identities(approvals_at_head, need)
         out.append((len(seats) >= need, "R1 seats",
                     f"{len(seats)} distinct authorised APPROVED at head (need {need})"))
@@ -763,8 +793,11 @@ def evaluate(pr, commit, reviews, comments, files, policy=None):
     else:
         out.append((True, "R3 owner", "n/a (not risk:T3)"))
 
-    changes = changes_at(reviews, head, head_time, policy)
-    approvals = approved_at(reviews, head, head_time, policy)
+    multi_seat = need is not None and need > 1
+    changes = changes_at(reviews, head, head_time, policy,
+                         multi_seat=multi_seat)
+    approvals = approved_at(reviews, head, head_time, policy,
+                            multi_seat=multi_seat)
     if changes and approvals:
         newest = max(review_time(r) for r in approvals)
         fresh = [r for r in changes if review_time(r) > newest]
