@@ -180,5 +180,7 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         # constructs ``Config(at_rest_mode="seal")`` cannot slip past an env
         # read that still says ``off``.
         at_rest_mode=config.at_rest_mode,
+        world_spoiler_guard=config.world_spoiler_guard,
+        world_spoiler_max_facts=config.world_spoiler_max_facts,
         world_fact_max_tokens=config.world_fact_max_tokens,
     )
