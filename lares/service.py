@@ -10316,6 +10316,7 @@ class App:
         truncated = {
             "transactions": False,
             "moderation": False,
+            "blocks": False,
             "events": False,
             "outbox": False,
             "proactive": False,
@@ -10332,6 +10333,10 @@ class App:
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
         truncated["transactions"] = len(transactions) >= cap
+
+        block_rows = self.repo.list_blocks(user_id, limit=cap)
+        truncated["blocks"] = len(block_rows) >= cap
+        blocks = [row for row in block_rows if row.get("user_id") == user_id]
 
         moderation_rows = self.repo.list_moderation(cap, tenant_id=None)
         truncated["moderation"] = len(moderation_rows) >= cap
@@ -10458,6 +10463,7 @@ class App:
             "relationships": relationships,
             "transactions": transactions,
             "moderation": moderation,
+            "blocks": blocks,
             "events": events,
             "outbox": outbox,
             "subscriptions": subscriptions,
