@@ -137,7 +137,7 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "character-owned immutable experiment definitions; no user_id column "
         "and a subject erase has no row to select (#28)"
     ),
-    "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    "lar_state": "per-character simulated runtime state; retained outside DSAR erase scope (ADR 0018)",
     # #27 P24a: exemplar text is keyed by character_id and carries no user_id,
     # the same class as characters/lore; a subject erase has no row to select.
     "voice_exemplars": (
@@ -341,7 +341,7 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "worlds": "tenant-owned world name; belongs to no single subject (#30)",
     "world_facts": "world truth read by a whole scene, not one subject (#30)",
     "character_knowledge": "a character's secret edges; exporting them would leak scene secrets (#30)",
-    "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    "lar_state": "per-character simulated runtime state; retained outside DSAR export scope (ADR 0018)",
     "voice_exemplars": (
         "character-owned voice examples keyed by character_id; there is no user "
         "linkage to export for one subject (#27 P24a)"
