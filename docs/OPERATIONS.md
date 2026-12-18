@@ -33,6 +33,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAX_BODY_BYTES` | `1000000` | request body limit |
 | `LARES_IDEMPOTENCY_TTL` | `86400` | idempotency key lifetime (seconds) |
 | `LARES_IDEMPOTENCY_LEASE` | `60` | in-flight reservation lease before a retry may take over (seconds) |
+| `LARES_STREAM_REPLAY_TTL` | `300` | seconds an SSE turn's frames stay replayable; applies to the local and shared `stream_frames` windows; must be greater than `0` |
+| `LARES_STREAM_REPLAY_MAX_FRAMES` | `1024` | frames kept per turn in the local window and shared `stream_frames` retention; must be at least `1` |
+| `LARES_STREAM_REPLAY_MAX_TURNS` | `64` | live turns the local SSE window holds before evicting the oldest; must be at least `1` |
 | `LARES_MODE` | `single-writer` | writer mode; `distributed` requires a repository another process can reach |
 | `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
 | `LARES_OIDC_ISSUER` | unset | OIDC issuer; with `_AUDIENCE`, enables JWT auth |
@@ -1251,6 +1254,13 @@ with another. A journal write never fails a live stream: the local window still
 serves the frame, and the next cross-replica resume reports the truth (404 for
 an unknown turn, `stream_gap` for an evicted one). Erasing a subject removes
 their frames in the same operation because a frame carries the reply text.
+
+The bounds are deployment settings: `LARES_STREAM_REPLAY_TTL` (default
+`300` seconds), `LARES_STREAM_REPLAY_MAX_FRAMES` (default `1024`), and
+`LARES_STREAM_REPLAY_MAX_TURNS` (default `64`). The TTL and frame cap also
+apply to the shared copy; the turn cap bounds the local window. A TTL at or
+below zero, a cap below one, or a non-numeric value fails config loading with
+the variable named instead of silently reverting to the default.
 
 Ledger writes are best-effort: a database error increments
 `lares_usage_ledger_failures_total` and never fails the user's turn. Reports

@@ -13,6 +13,7 @@ import time
 import unittest
 
 from lares.app import App
+from lares.config import Config
 from lares.server import LaresServer
 from lares.tracing import turn_key
 
@@ -67,8 +68,10 @@ class StreamIdTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def _request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+    def _request(self, method, path, body=None, headers=None, port=None):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", port or self.port, timeout=10
+        )
         request_headers = dict(headers or {})
         payload = None
         if body is not None:
@@ -84,12 +87,14 @@ class StreamIdTests(unittest.TestCase):
         connection.close()
         return status, raw, response_headers
 
-    def _stream(self, text, headers=None):
+    def _stream(self, text, headers=None, port=None, conversation_id=None):
+        conversation = conversation_id or self.conversation["id"]
         return self._request(
             "POST",
-            f"/v1/conversations/{self.conversation['id']}/messages?stream=1",
+            f"/v1/conversations/{conversation}/messages?stream=1",
             {"text": text},
             headers=headers,
+            port=port,
         )
 
     def _messages(self):
@@ -172,6 +177,57 @@ class StreamIdTests(unittest.TestCase):
         )
         self.assertNotIn("event: done", body)
         self.assertEqual(len(self._messages()), 4)
+
+    def test_configured_frame_cap_reaches_the_server_and_shared_window(self):
+        server = LaresServer(
+            App(), config=Config(stream_replay_max_frames=1), port=0
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        character = json.loads(
+            self._request("POST", "/v1/characters", CHARACTER, port=port)[1]
+        )
+        conversation = json.loads(
+            self._request(
+                "POST",
+                "/v1/conversations",
+                {"character_id": character["id"]},
+                port=port,
+            )[1]
+        )
+        status, body, _ = self._stream(
+            "I prefer tea.",
+            port=port,
+            conversation_id=conversation["id"],
+        )
+        self.assertEqual(status, 200)
+        frames = parse_frames(body)
+        self.assertGreaterEqual(len(frames), 3)
+        self.assertEqual(server.stream_replay.max_frames, 1)
+        turn_id = turn_key(conversation["id"], 1)
+        self.assertEqual(
+            [
+                row["seq"]
+                for row in server.app.repo.list_stream_frames("default", turn_id)
+            ],
+            [len(frames)],
+        )
+
+        status, replay_body, _ = self._stream(
+            "ignored",
+            headers={"Last-Event-ID": frames[0]["id"]},
+            port=port,
+            conversation_id=conversation["id"],
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [frame["event"] for frame in parse_frames(replay_body)],
+            ["stream_gap"],
+        )
 
     def test_a_resume_without_a_token_is_404(self):
         self.server.app.token = "s3cret"
