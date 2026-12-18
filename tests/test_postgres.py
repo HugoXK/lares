@@ -24,7 +24,9 @@ from test_repository import (
 from lares import apikeys
 from lares.app import App
 from lares.audit import verify_chain
+from lares.config import Config
 from lares.errors import BadRequest
+from lares.factory import build_raw_repository
 from lares.migrations import (
     POSTGRES_MIGRATION_STEPS,
     apply_schema_repair,
@@ -89,12 +91,24 @@ class EmbeddingIndexPlanTests(unittest.TestCase):
         self.assertIn('("vector"::vector(3)) vector_cosine_ops', ddl)
         self.assertIn("WHERE embedding_dim = 3", ddl)
         self.assertIn("USING hnsw", ddl)
+        self.assertIn("WITH (m = 16, ef_construction = 64)", ddl)
+
+    def test_hnsw_plan_honours_the_tuning_knobs(self):
+        _, ddl = embedding_index_ddl(
+            1536, m=32, ef_construction=128
+        )
+        self.assertIn("WITH (m = 32, ef_construction = 128)", ddl)
 
     def test_ivfflat_takes_a_lists_hint(self):
         name, ddl = embedding_index_ddl(768, kind="ivfflat", lists=64)
         self.assertEqual(name, "idx_memory_embeddings_ivfflat_768")
         self.assertIn("USING ivfflat", ddl)
         self.assertIn("WITH (lists = 64)", ddl)
+        # The HNSW-only knobs are ignored rather than rendered into IVFFlat.
+        _, ignored = embedding_index_ddl(
+            768, kind="ivfflat", lists=64, m=0, ef_construction=0
+        )
+        self.assertEqual(ignored, ddl)
 
     def test_a_non_concurrent_plan_omits_the_keyword(self):
         _, ddl = embedding_index_ddl(3, concurrent=False)
@@ -109,6 +123,10 @@ class EmbeddingIndexPlanTests(unittest.TestCase):
             lambda: embedding_index_ddl(3, kind="ivfflat", lists=40000),
             lambda: embedding_index_ddl(3, tenant_id=""),
             lambda: embedding_index_ddl(3, tenant_id="   "),
+            lambda: embedding_index_ddl(3, m=1),
+            lambda: embedding_index_ddl(3, m=101),
+            lambda: embedding_index_ddl(3, ef_construction=3),
+            lambda: embedding_index_ddl(3, ef_construction=1001),
         ):
             with self.assertRaises(ValueError):
                 call()
@@ -1170,6 +1188,80 @@ class LeaseTests(unittest.TestCase):
             with repository._transaction_scope():
                 pass
         self.assertEqual(repository._connections.stats()["in_use"], 0)
+
+
+class _RecordingConnection(FakeConnection):
+    """Fake connection that records each statement and returns fixed rows."""
+
+    def __init__(self, rows=None):
+        super().__init__()
+        self.statements = []
+        self.rows = list(rows or [])
+
+    def execute(self, sql, params=None):
+        self.statements.append((sql, params))
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class EmbeddingReadPathTests(unittest.TestCase):
+    def repository(self, mode, ef_search=40):
+        connection = _RecordingConnection()
+        repository = object.__new__(PostgresRepository)
+        repository._lock = threading.RLock()
+        repository._local = threading.local()
+        repository._connections = _ConnectionPool(lambda: connection, 1, 0.05)
+        repository._transaction_depth = 0
+        repository._embedding_mode = mode
+        repository._embedding_hnsw_ef_search = ef_search
+        self.addCleanup(repository.close)
+        return repository, connection
+
+    def test_pgvector_scan_sets_ef_search_in_the_query_transaction(self):
+        repository, connection = self.repository("pgvector", ef_search=77)
+        repository.exact_embedding_scan(
+            "tenant-a", [1.0, 0.0], 5, model="embed-1"
+        )
+        self.assertEqual(connection.transactions, 1)
+        self.assertEqual(
+            connection.statements[0][0], "SET LOCAL hnsw.ef_search = 77"
+        )
+        scan_sql, scan_params = connection.statements[1]
+        self.assertIn("<=>", scan_sql)
+        self.assertIn("ORDER BY distance ASC", scan_sql)
+        self.assertEqual(scan_params[-1], 5)
+
+    def test_json_mode_scan_emits_no_hnsw_setting(self):
+        repository, connection = self.repository("json", ef_search=77)
+        self.assertEqual(
+            repository.exact_embedding_scan(
+                "tenant-a", [1.0, 0.0], 5, model="embed-1"
+            ),
+            [],
+        )
+        self.assertEqual(connection.transactions, 0)
+        self.assertFalse(
+            any("hnsw.ef_search" in sql for sql, _ in connection.statements)
+        )
+
+    def test_the_factory_passes_the_configured_query_knob(self):
+        sentinel = object()
+        with mock.patch(
+            "lares.postgres.PostgresRepository", return_value=sentinel
+        ) as adapter:
+            built = build_raw_repository(
+                Config(
+                    database_url="postgresql://example/lares",
+                    embedding_hnsw_ef_search=77,
+                )
+            )
+        self.assertIs(built, sentinel)
+        adapter.assert_called_once_with(
+            "postgresql://example/lares",
+            at_rest=None,
+            embedding_hnsw_ef_search=77,
+        )
 
 
 @unittest.skipUnless(

@@ -32,6 +32,26 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    """A strict positive integer: a typo must fail startup, not fall back.
+
+    HNSW knobs change the recall/latency trade-off silently if a bad value is
+    treated as the default, so an unset variable takes ``default`` but a set
+    one must parse and be at least 1.
+    """
+
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be an integer >= 1") from error
+    if value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.getenv(name)
     if raw is None:
@@ -220,6 +240,13 @@ class Config:
     embedding_model: Optional[str] = None
     embedding_dim: int = 256
     embedding_timeout: float = 5.0
+    #: pgvector HNSW build/query knobs (#16 P14e). ``m`` and
+    #: ``ef_construction`` shape the index built by ``lares db reindex
+    #: --index``; ``ef_search`` is applied per query. Adaptive escalation is a
+    #: later card.
+    embedding_hnsw_m: int = 16
+    embedding_hnsw_ef_construction: int = 64
+    embedding_hnsw_ef_search: int = 40
     voice_scene_embeddings: bool = False
     async_extraction: bool = False
     trace_enabled: bool = True
@@ -440,6 +467,13 @@ class Config:
             embedding_model=os.getenv("LARES_EMBEDDING_MODEL") or None,
             embedding_dim=max(16, _env_int("LARES_EMBEDDING_DIM", 256)),
             embedding_timeout=max(0.1, _env_float("LARES_EMBEDDING_TIMEOUT", 5.0)),
+            embedding_hnsw_m=_env_positive_int("LARES_EMBEDDING_HNSW_M", 16),
+            embedding_hnsw_ef_construction=_env_positive_int(
+                "LARES_EMBEDDING_HNSW_EF_CONSTRUCTION", 64
+            ),
+            embedding_hnsw_ef_search=_env_positive_int(
+                "LARES_EMBEDDING_HNSW_EF_SEARCH", 40
+            ),
             voice_scene_embeddings=_env_bool("LARES_VOICE_SCENE_EMBEDDINGS", False),
             retention_days=max(0.0, _env_float("LARES_RETENTION_DAYS", 90.0)),
             tool_writes_per_turn=max(

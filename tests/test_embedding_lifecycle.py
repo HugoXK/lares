@@ -11,6 +11,7 @@ import io
 import json
 import os
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -201,6 +202,40 @@ class ReindexCliTests(unittest.TestCase):
             self.assertIsNone(index["index"])
             self.assertTrue(index["reason"])
 
+    def test_the_cli_passes_the_configured_hnsw_knobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "lares.sqlite3")
+            env = {
+                "LARES_DATABASE_URL": "sqlite:///" + path,
+                "LARES_EMBEDDING_HNSW_M": "32",
+                "LARES_EMBEDDING_HNSW_EF_CONSTRUCTION": "128",
+                "LARES_EMBEDDING_HNSW_EF_SEARCH": "80",
+            }
+            buffer = io.StringIO()
+            helper_report = {
+                "mode": "json",
+                "kind": "hnsw",
+                "dimension": 32,
+                "index": None,
+                "created": False,
+                "rebuilt": False,
+                "reason": "exact scan; no ANN index",
+            }
+            with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
+                buffer
+            ), patch(
+                "lares.maintenance.ensure_embedding_index",
+                return_value=helper_report,
+            ) as helper:
+                code = cli.main(["db", "reindex", "--index", "--json"])
+            self.assertEqual(code, 0)
+            self.assertIn("index", json.loads(buffer.getvalue()))
+            helper.assert_called_once()
+            kwargs = helper.call_args.kwargs
+            self.assertEqual(kwargs["m"], 32)
+            self.assertEqual(kwargs["ef_construction"], 128)
+            self.assertEqual(kwargs["ef_search"], 80)
+
 
 class IndexLifecycleTests(unittest.TestCase):
     def test_both_exact_scan_adapters_report_no_ann(self):
@@ -208,7 +243,9 @@ class IndexLifecycleTests(unittest.TestCase):
             sqlite = SqliteRepository(os.path.join(directory, "lares.sqlite3"))
             self.addCleanup(sqlite.close)
             for repo in (InMemoryRepository(), sqlite):
-                result = repo.ensure_embedding_index(3)
+                result = repo.ensure_embedding_index(
+                    3, m=32, ef_construction=128, ef_search=80
+                )
                 self.assertFalse(result["created"])
                 self.assertIsNone(result["index"])
                 self.assertEqual(result["dimension"], 3)
@@ -234,6 +271,27 @@ class IndexLifecycleTests(unittest.TestCase):
         for tenant in ("", "   "):
             with self.assertRaises(ValueError):
                 ensure_embedding_index(app, 2, tenant_id=tenant)
+
+    def test_the_helper_forwards_the_hnsw_knobs(self):
+        class CapturingRepo:
+            def ensure_embedding_index(self, dimension, **kwargs):
+                self.seen = (dimension, kwargs)
+                return {"mode": "json", "dimension": int(dimension)}
+
+        repo = CapturingRepo()
+        app = types.SimpleNamespace(
+            repo=repo,
+            embedding_provider=FixedProvider("model-a", [1.0, 0.0]),
+        )
+        result = ensure_embedding_index(
+            app, 2, m=32, ef_construction=128, ef_search=80
+        )
+        dimension, kwargs = repo.seen
+        self.assertEqual(dimension, 2)
+        self.assertEqual(kwargs["m"], 32)
+        self.assertEqual(kwargs["ef_construction"], 128)
+        self.assertEqual(kwargs["ef_search"], 80)
+        self.assertEqual(result["model"], "model-a")
 
 
 if __name__ == "__main__":

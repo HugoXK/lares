@@ -596,6 +596,8 @@ def upsert_sql(
 EMBEDDING_INDEX_KINDS = ("hnsw", "ivfflat")
 MAX_EMBEDDING_DIM = 2000
 MAX_IVFFLAT_LISTS = 32768
+HNSW_M_MIN, HNSW_M_MAX = 2, 100
+HNSW_EF_CONSTRUCTION_MIN, HNSW_EF_CONSTRUCTION_MAX = 4, 1000
 
 
 def embedding_index_ddl(
@@ -605,6 +607,8 @@ def embedding_index_ddl(
     kind: str = "hnsw",
     lists: int = 100,
     concurrent: bool = True,
+    m: int = 16,
+    ef_construction: int = 64,
 ) -> Tuple[str, str]:
     """Validate the knobs and render ``(index_name, ddl)`` for one dimension.
 
@@ -641,11 +645,33 @@ def embedding_index_ddl(
         predicate = f"WHERE tenant_id = '{literal}' AND embedding_dim = {dim}"
     name = f"idx_memory_embeddings_{name_kind}_{dim}{suffix}"
     modifier = "CONCURRENTLY " if concurrent else ""
-    with_clause = (
-        f"WITH (lists = {count}) "
-        if name_kind == "ivfflat"
-        else "WITH (m = 16, ef_construction = 64) "
-    )
+    if name_kind == "ivfflat":
+        with_clause = f"WITH (lists = {count}) "
+    else:
+        try:
+            hnsw_m = int(m)
+            hnsw_ef_construction = int(ef_construction)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "hnsw m and ef_construction must be integers"
+            ) from error
+        if not HNSW_M_MIN <= hnsw_m <= HNSW_M_MAX:
+            raise ValueError(
+                f"hnsw m must be {HNSW_M_MIN}..{HNSW_M_MAX}, got {hnsw_m}"
+            )
+        if not (
+            HNSW_EF_CONSTRUCTION_MIN
+            <= hnsw_ef_construction
+            <= HNSW_EF_CONSTRUCTION_MAX
+        ):
+            raise ValueError(
+                "hnsw ef_construction must be "
+                f"{HNSW_EF_CONSTRUCTION_MIN}..{HNSW_EF_CONSTRUCTION_MAX}, "
+                f"got {hnsw_ef_construction}"
+            )
+        with_clause = (
+            f"WITH (m = {hnsw_m}, ef_construction = {hnsw_ef_construction}) "
+        )
     ddl = (
         f"CREATE INDEX {modifier}IF NOT EXISTS {name} "
         f"ON memory_embeddings USING {name_kind} "
@@ -840,6 +866,7 @@ class PostgresRepository(SqliteRepository):
         *,
         apply_migrations: bool = True,
         at_rest: Optional[Any] = None,
+        embedding_hnsw_ef_search: int = 40,
     ) -> None:
         try:
             import psycopg
@@ -854,6 +881,14 @@ class PostgresRepository(SqliteRepository):
         self.path = dsn
         self._lock = threading.RLock()
         self._at_rest = at_rest
+        try:
+            self._embedding_hnsw_ef_search = int(embedding_hnsw_ef_search)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "embedding_hnsw_ef_search must be an integer >= 1"
+            ) from error
+        if self._embedding_hnsw_ef_search < 1:
+            raise ValueError("embedding_hnsw_ef_search must be an integer >= 1")
         self._transaction_depth = 0
         self._local = threading.local()
         self.pool = pool_settings()
@@ -3008,6 +3043,9 @@ class PostgresRepository(SqliteRepository):
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
+        m: int = 16,
+        ef_construction: int = 64,
+        ef_search: int = 40,
     ) -> Dict[str, Any]:
         """Create the ANN index for one embedding dimension, or report why not.
 
@@ -3021,12 +3059,23 @@ class PostgresRepository(SqliteRepository):
         ``mode: json``.
         """
 
+        try:
+            effective_ef_search = int(ef_search)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "hnsw ef_search must be an integer >= 1"
+            ) from error
+        if effective_ef_search < 1:
+            raise ValueError("hnsw ef_search must be an integer >= 1")
+        self._embedding_hnsw_ef_search = effective_ef_search
         name, ddl = embedding_index_ddl(
             dimension,
             tenant_id=tenant_id,
             kind=kind,
             lists=lists,
             concurrent=concurrent,
+            m=m,
+            ef_construction=ef_construction,
         )
         dim = int(dimension)
         tenant = None if tenant_id is None else str(tenant_id)
@@ -3095,17 +3144,25 @@ class PostgresRepository(SqliteRepository):
         # changing what is stored.
         dimension = len(values)
         literal = json.dumps(values)
-        rows = self._fetchall(
-            "SELECT e.memory_id AS memory_id, "
-            f"(e.vector::vector({dimension}) <=> ?::vector({dimension})) AS distance "
-            "FROM memory_embeddings e "
-            "JOIN memories m ON m.id = e.memory_id "
-            "WHERE e.tenant_id = ? AND e.model = ? "
-            "AND e.embedding_dim = ? "
-            "ORDER BY distance ASC, e.memory_id ASC "
-            "LIMIT ?",
-            (literal, str(tenant_id), model, dimension, limit),
-        )
+        # ``hnsw.ef_search`` is a transaction-local pgvector setting. Apply it
+        # in the same transaction as the scan so a pooled connection cannot
+        # hand the setting to the next query, and the planner sees it for this
+        # ``<=>`` read. JSON mode never reaches this branch.
+        with self._transaction_scope():
+            self._execute(
+                f"SET LOCAL hnsw.ef_search = {self._embedding_hnsw_ef_search}"
+            )
+            rows = self._fetchall(
+                "SELECT e.memory_id AS memory_id, "
+                f"(e.vector::vector({dimension}) <=> ?::vector({dimension})) AS distance "
+                "FROM memory_embeddings e "
+                "JOIN memories m ON m.id = e.memory_id "
+                "WHERE e.tenant_id = ? AND e.model = ? "
+                "AND e.embedding_dim = ? "
+                "ORDER BY distance ASC, e.memory_id ASC "
+                "LIMIT ?",
+                (literal, str(tenant_id), model, dimension, limit),
+            )
         return [
             {"memory_id": row["memory_id"], "score": 1.0 - float(row["distance"])}
             for row in rows

@@ -65,7 +65,11 @@ def build_raw_repository(
     if config.is_postgres:
         from .postgres import PostgresRepository
 
-        return PostgresRepository(config.database_url, at_rest=at_rest)
+        return PostgresRepository(
+            config.database_url,
+            at_rest=at_rest,
+            embedding_hnsw_ef_search=config.embedding_hnsw_ef_search,
+        )
     return SqliteRepository(config.sqlite_path, at_rest=at_rest)
 
 

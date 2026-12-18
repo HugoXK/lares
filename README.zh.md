@@ -461,6 +461,9 @@ SSE 流式返回回复，显示这条回复用了哪些 relic、critic 分数以
 | `LARES_EMBEDDING_MODEL` | 未设置 | embeddings 模型 id |
 | `LARES_EMBEDDING_DIM` | `256` | 确定性嵌入器维度 |
 | `LARES_EMBEDDING_TIMEOUT` | `5` | embeddings 超时（秒） |
+| `LARES_EMBEDDING_HNSW_M` | `16` | pgvector HNSW 构建参数 `m`（2..100，用于 `db reindex --index`） |
+| `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` | `64` | pgvector HNSW 构建参数 `ef_construction`（4..1000） |
+| `LARES_EMBEDDING_HNSW_EF_SEARCH` | `40` | 每次查询的 pgvector `hnsw.ef_search` |
 
 ### 记忆与维护
 

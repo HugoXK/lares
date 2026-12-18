@@ -4019,6 +4019,9 @@ class Repository(Protocol):
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
+        m: int = 16,
+        ef_construction: int = 64,
+        ef_search: int = 40,
     ) -> Dict[str, Any]: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
@@ -7567,6 +7570,9 @@ class InMemoryRepository(
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
+        m: int = 16,
+        ef_construction: int = 64,
+        ef_search: int = 40,
     ) -> Dict[str, Any]:
         """The in-memory store scans exactly; there is no ANN index to build."""
 
@@ -13397,6 +13403,9 @@ class SqliteRepository(
         kind: str = "hnsw",
         lists: int = 100,
         concurrent: bool = True,
+        m: int = 16,
+        ef_construction: int = 64,
+        ef_search: int = 40,
     ) -> Dict[str, Any]:
         """SQLite keeps the exact scan; only Postgres with pgvector has an ANN."""
 
