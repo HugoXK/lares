@@ -250,13 +250,19 @@ def ensure_embedding_index(
     kind: str = "hnsw",
     lists: int = 100,
     concurrent: bool = True,
+    m: int = 16,
+    ef_construction: int = 64,
+    ef_search: int = 40,
 ) -> Dict[str, Any]:
     """Create the ANN index for ``dimension`` through the adapter's port.
 
     The adapter owns the plan: SQLite and the in-memory store scan exactly and
     report that, while Postgres creates a pgvector HNSW/IVFFlat partial index
-    when the extension is installed. The report always names the mode and the
-    dimension, so an operator can tell "created" from "this server has no ANN".
+    when the extension is installed. ``m`` and ``ef_construction`` are the
+    HNSW build knobs; ``ef_search`` is the query knob, forwarded so the
+    adapter's read path applies the same configured value. The report always
+    names the mode and the dimension, so an operator can tell "created" from
+    "this server has no ANN".
     """
 
     repo = app.repo
@@ -272,7 +278,15 @@ def ensure_embedding_index(
             "reason": "adapter has no ANN index",
         }
     else:
-        result = ensure(dimension, kind=kind, lists=lists, concurrent=concurrent)
+        result = ensure(
+            dimension,
+            kind=kind,
+            lists=lists,
+            concurrent=concurrent,
+            m=m,
+            ef_construction=ef_construction,
+            ef_search=ef_search,
+        )
     provider = getattr(app, "embedding_provider", None)
     result["model"] = getattr(provider, "name", None)
     return result

@@ -6550,6 +6550,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         config.embedding_dim,
                         kind=args.index_kind,
                         lists=args.index_lists,
+                        m=config.embedding_hnsw_m,
+                        ef_construction=config.embedding_hnsw_ef_construction,
+                        ef_search=config.embedding_hnsw_ef_search,
                     )
             finally:
                 app.repo.close()

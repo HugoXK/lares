@@ -87,6 +87,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
 | `LARES_EMBEDDING_DIM` | `256` | dimension for the deterministic fallback embedder |
 | `LARES_EMBEDDING_TIMEOUT` | `5` | embeddings request timeout, seconds |
+| `LARES_EMBEDDING_HNSW_M` | `16` | pgvector HNSW build `m`; integer, used by `db reindex --index` (2..100) |
+| `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` | `64` | pgvector HNSW build `ef_construction`; integer (4..1000) |
+| `LARES_EMBEDDING_HNSW_EF_SEARCH` | `40` | pgvector query `ef_search`; applied per scan in the query transaction |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
@@ -1145,6 +1148,15 @@ model. Knobs:
 lares db reindex --index                      # HNSW, configured dimension
 lares db reindex --index --index-kind ivfflat --index-lists 200
 ```
+
+The DDL above uses the default build knobs. `LARES_EMBEDDING_HNSW_M` and
+`LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` change the `WITH (...)` clause on the
+next `--index` run; IVFFlat ignores both. `LARES_EMBEDDING_HNSW_EF_SEARCH` is
+applied as `SET LOCAL hnsw.ef_search = <n>` in the same transaction as each
+pgvector `<=>` scan, so it is transaction-scoped and cannot leak to the next
+query on a pooled connection. All three must be positive integers;
+`Config.from_env()` fails startup naming the variable otherwise. The HNSW
+builder also refuses `m` outside 2..100 and `ef_construction` outside 4..1000.
 
 Index creation runs outside the adapter lock, and `CONCURRENTLY` keeps reads
 available while Postgres builds. A failed or interrupted build leaves an

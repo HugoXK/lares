@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **pgvector HNSW tuning knobs (#16 P14e)**: `LARES_EMBEDDING_HNSW_M` (16),
+  `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` (64) and
+  `LARES_EMBEDDING_HNSW_EF_SEARCH` (40) are read by `Config.from_env()` and
+  must be positive integers. `lares db reindex --index` builds the HNSW index
+  with the configured `m` and `ef_construction`; the pgvector read path applies
+  `SET LOCAL hnsw.ef_search = <n>` in the same transaction as each `<=>` scan,
+  so the setting cannot leak across pooled connections. IVFFlat keeps its
+  `lists`-only DDL and ignores the HNSW knobs; SQLite and the in-memory store
+  still scan exactly and report `created: false`.
 - **A drifting Lar is corrected on the next turn (#26)**: every delivered
   reply now updates the persisted `persona_drift` baseline inside one
   repository transaction, and the first reply to cross the alarm appends one

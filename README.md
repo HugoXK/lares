@@ -580,6 +580,9 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
 | `LARES_EMBEDDING_DIM` | `256` | dimension for the deterministic embedder |
 | `LARES_EMBEDDING_TIMEOUT` | `5` | embeddings timeout, seconds |
+| `LARES_EMBEDDING_HNSW_M` | `16` | pgvector HNSW build `m` (2..100, used by `db reindex --index`) |
+| `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` | `64` | pgvector HNSW build `ef_construction` (4..1000) |
+| `LARES_EMBEDDING_HNSW_EF_SEARCH` | `40` | per-query pgvector `hnsw.ef_search` |
 
 ### Memory and maintenance
 

@@ -108,6 +108,34 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.embedding_timeout, 2.5)
         self.assertEqual(config.retention_days, 30.0)
 
+    def test_hnsw_tuning_config(self):
+        self.assertEqual(Config().embedding_hnsw_m, 16)
+        self.assertEqual(Config().embedding_hnsw_ef_construction, 64)
+        self.assertEqual(Config().embedding_hnsw_ef_search, 40)
+        env = {
+            "LARES_EMBEDDING_HNSW_M": "32",
+            "LARES_EMBEDDING_HNSW_EF_CONSTRUCTION": "128",
+            "LARES_EMBEDDING_HNSW_EF_SEARCH": "80",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            config = Config.from_env()
+        self.assertEqual(config.embedding_hnsw_m, 32)
+        self.assertEqual(config.embedding_hnsw_ef_construction, 128)
+        self.assertEqual(config.embedding_hnsw_ef_search, 80)
+
+    def test_hnsw_tuning_rejects_a_bad_value_by_name(self):
+        for name in (
+            "LARES_EMBEDDING_HNSW_M",
+            "LARES_EMBEDDING_HNSW_EF_CONSTRUCTION",
+            "LARES_EMBEDDING_HNSW_EF_SEARCH",
+        ):
+            for value in ("0", "-3", "not-a-number"):
+                with self.subTest(name=name, value=value):
+                    with patch.dict(os.environ, {name: value}, clear=True):
+                        with self.assertRaises(ValueError) as caught:
+                            Config.from_env()
+                    self.assertIn(name, str(caught.exception))
+
     def test_stripe_config(self):
         with patch.dict(
             os.environ,
