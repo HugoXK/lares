@@ -2986,6 +2986,24 @@ def _voice_promote(args: argparse.Namespace) -> int:
     return 0
 
 
+def _voice_embedder(config: Any, requested: Optional[bool]) -> Optional[Any]:
+    """The scene-embedding provider for ``lares voice exemplars`` (#27).
+
+    ``None`` means the exact scene-tag ranking; a provider means the ranking
+    also scores how close each tag is to the scene. The default comes from
+    ``LARES_VOICE_SCENE_EMBEDDINGS``, so a deployment whose embedding model is
+    configured can turn the tier on without a flag on every call.
+    """
+
+    if requested is None:
+        requested = bool(getattr(config, "voice_scene_embeddings", False))
+    if not requested:
+        return None
+    from .embeddings import build_provider
+
+    return build_provider(config)
+
+
 def _voice(args: argparse.Namespace) -> int:
     """Inspect a character's style profile and selected exemplars (#27)."""
 
@@ -3003,7 +3021,8 @@ def _voice(args: argparse.Namespace) -> int:
         return 2
 
     resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
-    repository = build_repository(Config.from_env())
+    config = Config.from_env()
+    repository = build_repository(config)
     try:
         character = repository.get_character(args.character, tenant_id=resolved)
         if character is None:
@@ -3039,12 +3058,22 @@ def _voice(args: argparse.Namespace) -> int:
             if args.reply is not None:
                 document["score"] = score_style(args.reply, style)
         else:
+            embedder = _voice_embedder(config, getattr(args, "embeddings", None))
+            try:
+                picks = repository.select_exemplars(
+                    args.character, args.scene, args.k, args.token_budget,
+                    embedder=embedder,
+                )
+            except ValueError as error:
+                # A provider that failed or answered with the wrong shape must
+                # not degrade into a silent exact-tag answer that looks like a
+                # ranking: the operator asked for embeddings and did not get them.
+                return fail(f"scene embedding failed: {error}", "embedding_failed")
             document = {
                 "character_id": args.character,
                 "scene": args.scene,
-                "exemplars": repository.select_exemplars(
-                    args.character, args.scene, args.k, args.token_budget
-                ),
+                "embeddings": getattr(embedder, "name", None) if embedder else None,
+                "exemplars": picks,
             }
     finally:
         repository.close()
@@ -3088,14 +3117,18 @@ def _voice(args: argparse.Namespace) -> int:
     if not picks:
         print("no exemplars")
         return 0
+    embedded = bool(document.get("embeddings"))
+    if embedded:
+        print("scene embeddings: " + _escape_terminal_text(document["embeddings"]))
     for pick in picks:
         print(
-            "{}  tags={} source={} style={:.4f} tokens={}  {}".format(
+            "{}  tags={} source={} scene={} style={:.4f} tokens={}  {}".format(
                 _escape_terminal_text(pick["id"]),
                 ",".join(
                     _escape_terminal_text(tag) for tag in pick["scene_tags"]
                 ),
                 _escape_terminal_text(pick["source"]),
+                "{:.4f}".format(float(pick["scene_similarity"])) if embedded else "-",
                 float(pick["style_similarity"]),
                 int(pick["tokens"]),
                 _escape_terminal_text(pick["reason"]),
@@ -3874,6 +3907,46 @@ def _world(args: argparse.Namespace) -> int:
         return 0
     finally:
         repository.close()
+
+
+def _lore_test(args: argparse.Namespace) -> int:
+    """Print stored lore activation for one text; never builds a prompt (#31)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .lore import select
+
+    repository = build_repository(Config.from_env())
+    try:
+        if repository.get_character(args.character) is None:
+            print("error: character not found", file=sys.stderr)
+            return 2
+        entries = repository.list_lore_entries(args.character)
+    finally:
+        repository.close()
+    if not entries:
+        print("lore: no character_book", file=sys.stderr)
+        return 3
+    selected, trace = select(entries, args.text)
+    rows = list(trace)
+    if args.json:
+        print(json.dumps({"text_hash": trace.text_hash, "trace": rows},
+                         sort_keys=True))
+        return 0
+    ordered = [row for row in rows if row["selected"]]
+    ordered += [row for row in rows if not row["selected"]]
+    for row in ordered:
+        print("{} {}: {} key={} priority={} position={} tokens={}".format(
+            "selected" if row["selected"] else "dropped ",
+            row["entry_id"],
+            row["reason"],
+            row["matched_key"] or "-",
+            row["priority"],
+            row["position"],
+            row["tokens"],
+        ))
+    print("text-hash: " + trace.text_hash)
+    return 0
 
 
 def _memory_undo(args: argparse.Namespace) -> int:
@@ -5973,6 +6046,15 @@ def build_parser() -> argparse.ArgumentParser:
     voice_exemplars.add_argument("--token-budget", type=int, default=256)
     voice_exemplars.add_argument("--tenant", default=None)
     voice_exemplars.add_argument("--json", action="store_true")
+    voice_exemplars.add_argument(
+        "--embeddings", dest="embeddings", action="store_true", default=None,
+        help="also rank by scene-embedding similarity "
+             "(default: LARES_VOICE_SCENE_EMBEDDINGS)",
+    )
+    voice_exemplars.add_argument(
+        "--no-embeddings", dest="embeddings", action="store_false",
+        help="exact scene-tag ranking only",
+    )
     voice_promote = voice_sub.add_parser(
         "promote",
         help="promote one approved assistant turn into the exemplar bank",
@@ -6109,6 +6191,17 @@ def build_parser() -> argparse.ArgumentParser:
     crypto_backfill_parser.add_argument("--batch", type=int, default=None)
     crypto_backfill_parser.add_argument("--dry-run", action="store_true")
     crypto_backfill_parser.add_argument("--json", action="store_true")
+
+    lore_parser = subparsers.add_parser(
+        "lore", help="inspect lorebook activation offline (no prompt, no model)"
+    )
+    lore_sub = lore_parser.add_subparsers(dest="action")
+    lore_test_parser = lore_sub.add_parser(
+        "test", help="print the activation trace for one turn"
+    )
+    lore_test_parser.add_argument("--character", required=True)
+    lore_test_parser.add_argument("--text", required=True)
+    lore_test_parser.add_argument("--json", action="store_true")
 
     keys_parser = subparsers.add_parser(
         "keys",
@@ -6757,6 +6850,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "character":
         return _character(args)
+
+    if args.command == "lore":
+        if args.action == "test":
+            return _lore_test(args)
+        _subparser(parser, "lore").print_help()
+        return 2
 
     if args.command == "world":
         if args.action == "show":

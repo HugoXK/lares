@@ -2922,19 +2922,87 @@ def _normalise_exemplar(exemplar: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _scene_similarities(
+    rows: Sequence[Mapping[str, Any]], scene: str, embedder: Optional[Any]
+) -> Dict[str, float]:
+    """Best scene-tag similarity per exemplar id; empty without an embedder.
+
+    The vectors are computed here rather than stored: a scene tag is a short
+    string, and a stored vector would have to be re-embedded every time the
+    embedding model changed. The scene and every distinct tag go out in one
+    batched provider call; the OpenAI-compatible provider splits a batch above
+    its ``max_batch`` into multiple HTTP requests. A provider that answers
+    with the wrong number of vectors, an empty or non-numeric vector, mixed
+    dimensions, or a non-finite value raises instead of ranking on a shifted
+    or malformed list.
+    """
+
+    if embedder is None or not scene:
+        return {}
+    tags = sorted({str(tag) for row in rows for tag in row.get("scene_tags") or []})
+    if not tags:
+        return {}
+    vectors = list(embedder.embed([scene] + tags))
+    if len(vectors) != len(tags) + 1:
+        raise ValueError("scene embedding provider returned the wrong vector count")
+    dimensions = set()
+    for vector in vectors:
+        if isinstance(vector, (str, bytes)) or not isinstance(vector, Sequence):
+            raise ValueError("scene embedding provider returned a malformed vector")
+        if not vector:
+            raise ValueError("scene embedding provider returned an empty vector")
+        dimensions.add(len(vector))
+        for value in vector:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    "scene embedding provider returned a non-numeric vector value"
+                )
+            if not math.isfinite(float(value)):
+                raise ValueError(
+                    "scene embedding provider returned a non-finite vector value"
+                )
+    if len(dimensions) != 1:
+        raise ValueError(
+            "scene embedding provider returned vectors with mixed dimensions"
+        )
+    scene_vector, by_tag = vectors[0], dict(zip(tags, vectors[1:]))
+    return {
+        str(row["id"]): max(
+            (
+                cosine(scene_vector, by_tag[str(tag)])
+                for tag in row.get("scene_tags") or []
+            ),
+            default=0.0,
+        )
+        for row in rows
+    }
+
+
 def _rank_exemplars(
-    rows: Sequence[Mapping[str, Any]], scene: str, k: int, token_budget: int
+    rows: Sequence[Mapping[str, Any]],
+    scene: str,
+    k: int,
+    token_budget: int,
+    embedder: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
-    """Rank a consented bank: scene match, style, recency; one pick per tag."""
+    """Rank a consented bank: scene match, scene similarity, style, recency.
+
+    Without an embedder every scene similarity is ``0.0``, so the order is
+    exactly the tag/style/recency order the bank had before: the embedding
+    tier only breaks ties the exact tag match left equal, and a scene that no
+    tag names stops being an arbitrary style ranking.
+    """
 
     limit, budget = max(0, int(k)), max(0, int(token_budget))
     if not limit or not budget or not rows:
         return []
     centroid = _style_centroid([row.get("style_json") or {} for row in rows])
+    scene_scores = _scene_similarities(rows, scene, embedder)
     ranked = sorted(
         (
             (
                 [str(tag) for tag in row.get("scene_tags") or []],
+                scene_scores.get(str(row["id"]), 0.0),
                 style_similarity(row.get("style_json") or {}, centroid),
                 float(row.get("created_at") or 0.0),
                 str(row["id"]),
@@ -2947,13 +3015,14 @@ def _rank_exemplars(
             -item[0].count(scene) if scene else 0,
             -item[1],
             -item[2],
-            item[3],
+            -item[3],
+            item[4],
         ),
     )
     picks: List[Dict[str, Any]] = []
     spent: set = set()
     tokens = 0
-    for tags, similarity, _created, _ident, cost, row in ranked:
+    for tags, scene_similarity, similarity, _created, _ident, cost, row in ranked:
         if tokens + cost > budget:
             # The budget filters rows, it does not end the walk: an expensive
             # first pick must not hide the cheap rows behind it.
@@ -2963,11 +3032,17 @@ def _rank_exemplars(
         pick = dict(row)
         pick.update(
             scene_tags=sorted(tags),
+            scene_similarity=scene_similarity,
             style_similarity=similarity,
             tokens=cost,
             reason=(
                 f"scene match {tags.count(scene) if scene else 0}; "
-                f"style {similarity:.3f}; {cost} tokens"
+                + (
+                    f"scene similarity {scene_similarity:.3f}; "
+                    if scene_scores
+                    else ""
+                )
+                + f"style {similarity:.3f}; {cost} tokens"
             ),
         )
         picks.append(pick)
@@ -3303,9 +3378,20 @@ class Repository(Protocol):
         """A character's bank, oldest first; consent is opt-in even here."""
 
     def select_exemplars(
-        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+        self,
+        character_id: str,
+        scene: str,
+        k: int = 3,
+        token_budget: int = 256,
+        *,
+        embedder: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
-        """Consented picks: scene match, then style; one per scene tag."""
+        """Consented picks: scene match, scene similarity, style; one per tag.
+
+        ``embedder`` is any object with ``embed(texts) -> vectors`` (see
+        ``lares.embeddings``). Without it the ranking is the exact-tag order
+        and every pick carries ``scene_similarity == 0.0``.
+        """
 
     def mark_inbox_read(
         self, inbox_id: str, *, now: Optional[float] = None
@@ -4672,10 +4758,16 @@ class InMemoryRepository(
         return rows
 
     def select_exemplars(
-        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+        self,
+        character_id: str,
+        scene: str,
+        k: int = 3,
+        token_budget: int = 256,
+        *,
+        embedder: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         return _rank_exemplars(
-            self.list_exemplars(character_id), scene, k, token_budget
+            self.list_exemplars(character_id), scene, k, token_budget, embedder
         )
 
     def mark_inbox_read(
@@ -8937,7 +9029,7 @@ class SqliteRepository(
         stored = self._delivery_by_key(dedupe_key)
         if stored is None:  # the unique key or our insert guarantees a row
             raise RuntimeError("delivery receipt vanished after insert")
-        return stored
+        return _replayed_delivery(stored, decision_id, channel, dedupe_key)
 
     def suppress_delivery(
         self, decision_id: str, channel: str, dedupe_key: str, reason: str,
@@ -8967,7 +9059,7 @@ class SqliteRepository(
         stored = self._delivery_by_key(dedupe_key)
         if stored is None:  # the unique key or our insert guarantees a row
             raise RuntimeError("delivery receipt vanished after insert")
-        return stored
+        return _replayed_delivery(stored, decision_id, channel, dedupe_key)
 
     def get_delivery(
         self, delivery_id: str, *, tenant_id: Optional[str] = None
@@ -9137,10 +9229,16 @@ class SqliteRepository(
         return [_exemplar_from_row(row) for row in rows]
 
     def select_exemplars(
-        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+        self,
+        character_id: str,
+        scene: str,
+        k: int = 3,
+        token_budget: int = 256,
+        *,
+        embedder: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         return _rank_exemplars(
-            self.list_exemplars(character_id), scene, k, token_budget
+            self.list_exemplars(character_id), scene, k, token_budget, embedder
         )
 
     def mark_inbox_read(

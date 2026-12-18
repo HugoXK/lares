@@ -14,6 +14,8 @@ import test_outbox
 from test_experiments import _experiment_payload
 from test_outbox import AdapterFailureContract, event
 from test_repository import (
+    DeliveryContract,
+    DeliveryInsertRaceContract,
     PersonaVersionContract,
     RepositoryContract,
     ShareContract,
@@ -165,7 +167,8 @@ class _FaultyConnection:
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
 class PostgresRepositoryTests(
-    RepositoryContract, PersonaVersionContract, ShareContract, unittest.TestCase
+    RepositoryContract, DeliveryContract, DeliveryInsertRaceContract,
+    PersonaVersionContract, ShareContract, unittest.TestCase
 ):
     def make_repo(self):
         from lares.postgres import PostgresRepository

@@ -13,6 +13,7 @@ from lares.errors import BadRequest
 from lares.observability import JsonFormatter, PlainFormatter, log_event
 from lares.pii import (
     _valid_cn_id,
+    _valid_iban,
     detect,
     evaluate_corpora,
     redact,
@@ -586,3 +587,51 @@ class GroupedIbanTailTests(unittest.TestCase):
         self.assertEqual([item["pii_class"] for item in found], ["iban"])
         start, end = found[0]["span"]
         self.assertEqual(text[start:end], "NL91 ABNA 0417 1643 00")
+
+
+class PersonaVersionIdIbanTests(unittest.TestCase):
+    """#846: a pv_ persona version id is not an IBAN, even when mod-97 passes."""
+
+    def test_a_persona_version_id_suffix_passing_mod97_is_not_an_iban(self):
+        # The suffix is 16 hex that passes mod-97; the "fd" prefix is not an
+        # IBAN country, so detect/redact must leave the opaque id untouched.
+        value = "pv_fd23832ac8994b83"
+        self.assertEqual(detect(value), [])
+        self.assertEqual(redact(value, "traces"), (value, []))
+        self.assertEqual(redact(value, "logs"), (value, []))
+
+    def test_a_be_shaped_persona_version_id_is_not_an_iban(self):
+        # BE is a real IBAN country and 16 is its standard length, so the
+        # suffix itself satisfies both the country and length checks. The
+        # internal pv_ shape is what keeps it an id rather than an IBAN.
+        self.assertTrue(_valid_iban("BE00000000000002"))
+        value = "pv_be00000000000002"
+        self.assertEqual(detect(value), [])
+        self.assertEqual(redact(value, "traces"), (value, []))
+        # The same suffix without the pv_ prefix is still a real IBAN.
+        self.assertEqual(classes_of("BE00000000000002"), ["iban"])
+
+    def test_an_iban_needs_a_known_country_and_its_standard_length(self):
+        self.assertFalse(_valid_iban("fd23832ac8994b83"))
+        # Mod-97 passes, but DE IBANs are 22 characters, not 16.
+        self.assertFalse(_valid_iban("DE00000000000066"))
+        for value in (
+            "GB82WEST12345698765432",
+            "DE89370400440532013000",
+            "FR1420041010050500013M02606",
+            "NL91ABNA0417164300",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(_valid_iban(value))
+
+    def test_real_ibans_remain_redacted_after_the_tightening(self):
+        for value in (
+            CANARIES["iban"],
+            "DE89370400440532013000",
+            "FR1420041010050500013M02606",
+            "NL91 ABNA 0417 1643 00",
+        ):
+            with self.subTest(value=value):
+                redacted, classes = redact(value, "logs")
+                self.assertEqual(classes, ["iban"])
+                self.assertEqual(redacted, "[redacted:iban]")

@@ -705,6 +705,8 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--token-budget`
 - `--tenant`
 - `--json`
+- `--embeddings`: also rank by scene-embedding similarity (default: LARES_VOICE_SCENE_EMBEDDINGS)
+- `--no-embeddings`: exact scene-tag ranking only
 
 ## lares voice promote
 
@@ -812,6 +814,17 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--batch`
 - `--dry-run`
+- `--json`
+
+## lares lore
+
+- `-h, --help`: show this help message and exit
+
+## lares lore test
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--text`
 - `--json`
 
 ## lares keys

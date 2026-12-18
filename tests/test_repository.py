@@ -13,6 +13,7 @@ from unittest import mock
 
 from lares import migrations, repository
 from lares.audit import GENESIS, verify_chain
+from lares.embeddings import DeterministicEmbedder
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.experiments import assign_arm, parse_experiment
 from lares.lore import entries_from_card
@@ -3187,6 +3188,94 @@ class PersonaVersionContract:
         self.assertEqual(values, sorted(values, reverse=True))
         self.assertTrue(all(p["reason"] for p in picks))
 
+    def test_scene_similarity_ranks_a_scene_no_tag_names(self):
+        # Same style on both rows, so without an embedder only recency decides
+        # and the unrelated tag wins; "night market" is closer to "market".
+        style = dict(_VOICE_BASE_STYLE)
+        self.voice_row("ex_night", "A night market sample.", ["night market"],
+                       1.0, style=style)
+        self.voice_row("ex_gate", "A gate sample.", ["gate"], 2.0, style=style)
+        plain = self.repo.select_exemplars("lar_voice", "market", 2, 64)
+        self.assertEqual([p["id"] for p in plain], ["ex_gate", "ex_night"])
+        self.assertEqual([p["scene_similarity"] for p in plain], [0.0, 0.0])
+        self.assertNotIn("scene similarity", plain[0]["reason"])
+        picks = self.repo.select_exemplars(
+            "lar_voice", "market", 2, 64, embedder=DeterministicEmbedder())
+        self.assertEqual([p["id"] for p in picks], ["ex_night", "ex_gate"])
+        self.assertGreater(picks[0]["scene_similarity"], 0.0)
+        self.assertEqual(picks[1]["scene_similarity"], 0.0)
+        self.assertIn("scene similarity", picks[0]["reason"])
+
+    def test_an_exact_scene_tag_still_outranks_scene_similarity(self):
+        self.voice_row("ex_exact", "On scene.", ["market"], 1.0)
+        self.voice_row("ex_close", "A night market sample.", ["night market"], 2.0)
+        picks = self.repo.select_exemplars(
+            "lar_voice", "market", 2, 64, embedder=DeterministicEmbedder())
+        self.assertEqual([p["id"] for p in picks], ["ex_exact", "ex_close"])
+
+    def test_the_scene_and_every_tag_go_out_in_one_batched_call(self):
+        self.voice_row("ex_night", "A night market sample.", ["night market"])
+        self.voice_row("ex_gate", "A gate sample.", ["gate"])
+        self.voice_row("ex_gate2", "Another gate sample.", ["gate"])
+
+        class Recorder:
+            name = "recorder"
+
+            def __init__(self):
+                self.calls = []
+
+            def embed(self, texts):
+                self.calls.append(list(texts))
+                return DeterministicEmbedder().embed(texts)
+
+        recorder = Recorder()
+        self.repo.select_exemplars(
+            "lar_voice", "market", 3, 64, embedder=recorder)
+        self.assertEqual(recorder.calls, [["market", "gate", "night market"]])
+
+    def test_a_provider_answering_the_wrong_shape_is_refused(self):
+        self.voice_row("ex_one", "Keep your voice down.")
+
+        class Broken:
+            name = "broken"
+
+            def embed(self, texts):
+                return [[0.0, 1.0]]
+
+        with self.assertRaises(ValueError):
+            self.repo.select_exemplars(
+                "lar_voice", "market", 2, 64, embedder=Broken())
+
+    def test_correctly_sized_but_malformed_vectors_are_refused(self):
+        self.voice_row("ex_one", "Keep your voice down.", ["market", "gate"])
+
+        class Fixed:
+            name = "fixed"
+
+            def __init__(self, vectors):
+                self.vectors = vectors
+
+            def embed(self, texts):
+                if len(texts) != len(self.vectors):
+                    raise AssertionError("unexpected batch size")
+                return self.vectors
+
+        cases = {
+            "empty": [[], [], []],
+            "one_empty": [[0.0, 1.0], [], [0.0, 1.0]],
+            "mixed_dimensions": [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0, 0.0]],
+            "nan": [[0.0, 1.0], [float("nan"), 0.0], [0.0, 1.0]],
+            "infinity": [[0.0, 1.0], [float("inf"), 0.0], [0.0, 1.0]],
+            "non_numeric": [[0.0, 1.0], ["0.5", 0.0], [0.0, 1.0]],
+            "boolean": [[0.0, 1.0], [True, 0.0], [0.0, 1.0]],
+            "string_vector": [[0.0, 1.0], "10", [0.0, 1.0]],
+            "not_a_sequence": [[0.0, 1.0], 7, [0.0, 1.0]],
+        }
+        for name, vectors in cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                self.repo.select_exemplars(
+                    "lar_voice", "market", 2, 64, embedder=Fixed(vectors))
+
 
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
@@ -3722,6 +3811,50 @@ class DeliveryContract:
             self.repo.list_deliveries(state="archived")
 
 
+class DeliveryInsertRaceContract:
+    """#785: a lost dedupe race must raise, never return the winner's receipt."""
+
+    def test_delivery_insert_race_never_returns_the_winners_receipt(self):
+        repo = self.repo
+
+        def race_winner_in(key, loser):
+            original_lookup = repo._delivery_by_key
+            calls = 0
+
+            def racing_lookup(dedupe_key):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    self.assertIsNone(original_lookup(dedupe_key))
+                    # The winner commits between our pre-select and our INSERT.
+                    repo.record_delivery("dec_winner", "inbox", dedupe_key, 1000.0)
+                    return None
+                return original_lookup(dedupe_key)
+
+            repo._delivery_by_key = racing_lookup
+            try:
+                with self.assertRaises(DeliveryConflict):
+                    loser()
+            finally:
+                repo._delivery_by_key = original_lookup
+
+        cases = (
+            ("dk_race_record", lambda: repo.record_delivery(
+                "dec_loser", "inbox", "dk_race_record", 1001.0)),
+            ("dk_race_suppress", lambda: repo.suppress_delivery(
+                "dec_loser", "email", "dk_race_suppress", "opt_out", 1001.0)),
+        )
+        for key, loser in cases:
+            race_winner_in(key, loser)
+            winner = repo.record_delivery("dec_winner", "inbox", key, 1002.0)
+            self.assertEqual(winner["decision_id"], "dec_winner")
+            self.assertEqual(
+                [r["decision_id"] for r in repo.list_deliveries()
+                 if r["dedupe_key"] == key],
+                ["dec_winner"],
+            )
+
+
 class DeliverySchemaTests(unittest.TestCase):
     """P32a (#35): v26 is forward-only and both bootstraps carry the ledger."""
 
@@ -4177,8 +4310,9 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
 
 
 class SqliteRepositoryTests(
-    RepositoryContract, DeliveryContract, ShareContract, SceneContract,
-    PersonaVersionContract, WorldFactContract, unittest.TestCase,
+    RepositoryContract, DeliveryContract, DeliveryInsertRaceContract,
+    ShareContract, SceneContract, PersonaVersionContract, WorldFactContract,
+    unittest.TestCase,
 ):
     def make_repo(self):
         return SqliteRepository(":memory:")

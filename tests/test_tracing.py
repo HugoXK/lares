@@ -153,6 +153,36 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(cleaned["nested"]["text"], "[number]")
         self.assertEqual(cleaned["note"], "call [number]")
 
+    def test_a_persona_version_id_is_stored_verbatim(self):
+        # #846: pv_ + 16 hex can pass IBAN mod-97 (~1 in 700). The id is an
+        # opaque handle and must survive redaction in trace attributes and
+        # free text alike; a real IBAN in the same payload still loses.
+        for version_id in (
+            "pv_fd23832ac8994b83",
+            "pv_be00000000000002",
+        ):
+            with self.subTest(version_id=version_id):
+                cleaned = clean_attributes(
+                    {
+                        "persona_version_id": version_id,
+                        "previous_persona_version_id": version_id,
+                        "note": f"persona {version_id}",
+                    }
+                )
+                self.assertEqual(cleaned["persona_version_id"], version_id)
+                self.assertEqual(
+                    cleaned["previous_persona_version_id"], version_id
+                )
+                self.assertEqual(cleaned["note"], f"persona {version_id}")
+        cleaned = clean_attributes(
+            {
+                "persona_version_id": "pv_fd23832ac8994b83",
+                "iban": "GB82WEST12345698765432",
+            }
+        )
+        self.assertEqual(cleaned["persona_version_id"], "pv_fd23832ac8994b83")
+        self.assertEqual(cleaned["iban"], "[redacted:iban:5432]")
+
     def test_a_hex_digest_is_stored_verbatim(self):
         # #790: a 64-char digest whose digits happen to spell a CN mobile
         # number was stored as ``...a1fb[redacted:phone:3824]f1e3...``, which is

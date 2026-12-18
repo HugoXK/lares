@@ -106,6 +106,24 @@ voice decisions of the character; when that window fills, JSON sets
 `"truncated": true` and the human output prints a scan-cap note on stderr, so a
 short list is never mistaken for a complete history.
 
+### Scene embeddings in selection
+
+`select_exemplars(character_id, scene, k, token_budget, embedder=...)` ranks by
+exact scene tag, then by how close each tag is to the scene, then by style and
+recency. `lares voice exemplars --embeddings` passes the configured provider
+(`lares.embeddings.build_provider`, so the deployment's embedding model when
+one is set and the deterministic hash projection otherwise);
+`--no-embeddings` and the default keep the exact-tag ranking byte for byte. A
+scene that no tag names is the case this changes: without an embedder such a
+scene falls back to style and recency, with one the nearest scene wins. Vectors
+are computed at selection time from the tags in one batched provider call (the
+OpenAI-compatible provider chunks a batch above 64 inputs into separate HTTP
+requests) and are never stored, and every pick carries `scene_similarity`
+(`0.0` when no embedder was supplied). A provider that fails or answers with
+the wrong shape, including an empty vector, mixed dimensions, or a non-finite
+value, exits `2` `embedding_failed` rather than degrading into an exact-tag
+answer that looks like a ranking.
+
 ## 4. Persona lock
 
 "Persona lock" means the character survives a model swap. The mechanism:
