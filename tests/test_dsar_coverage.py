@@ -80,15 +80,17 @@ EXPORT_SECTIONS = dsar.EXPORT_SECTIONS
 EXPORT_EXEMPTIONS = dsar.EXPORT_EXEMPTIONS
 
 # Research slices that still sit in ERASE_EXEMPTIONS and must name their
-# slice. ``jobs`` left this list when #174 made it a covered erase class.
-G_RESEARCH = ("lar_state",)
+# slice. ``jobs`` left this list when #174 made it a covered erase class;
+# ``lar_state`` left it when ADR 0018 recorded the out-of-scope decision (#852).
+G_RESEARCH = ()
 
-# Exemptions whose reason is a permanent property of the table rather than a
-# follow-up slice. Every other exemption must cite ``#<issue>`` so the entry
-# cannot outlive the card that removes it. Permanent entries still may not use
-# temporary language: "exempt for now" is never a reason.
+# Exemptions whose reason is a permanent property of the table or a recorded
+# scope decision, rather than a follow-up slice. Every other exemption must cite
+# ``#<issue>`` so the entry cannot outlive the card that removes it. "Permanent"
+# is this guard's citation category, not a claim that the audit covers values:
+# a new field/key or a value-shape change still needs re-review.
 PERMANENT_EXEMPTIONS = frozenset(
-    {"schema_migrations", "characters", "model_prices"}
+    {"schema_migrations", "characters", "model_prices", "lar_state"}
 )
 
 # Export exemptions whose reason is structural (a row that is derived, nested,
@@ -658,6 +660,17 @@ class InventoryGuardTests(unittest.TestCase):
 
     def test_permanent_exemptions_are_declared_exemptions(self):
         self.assertLessEqual(set(PERMANENT_EXEMPTIONS), set(EXEMPTIONS))
+
+    def test_lar_state_is_a_recorded_permanent_exemption(self):
+        # "Permanent" here is the guard's citation category: the decision is
+        # recorded and has no follow-up issue. Field/key drift is still caught
+        # by the audit test; value content in ``pending`` is a writer-level risk
+        # recorded in ADR 0018, not something this citation check can see.
+        self.assertNotIn("lar_state", G_RESEARCH)
+        self.assertIn("lar_state", PERMANENT_EXEMPTIONS)
+        self.assertIn("lar_state", PERMANENT_EXPORT_EXEMPTIONS)
+        self.assertIn("ADR 0018", EXEMPTIONS["lar_state"])
+        self.assertIn("ADR 0018", EXPORT_EXEMPTIONS["lar_state"])
 
     def test_temporary_wording_turns_the_guard_red(self):
         exemptions = dict(EXEMPTIONS)
