@@ -235,8 +235,6 @@ MIGRATION_LOCK_KEY = 0x6C617265732D6D69
 QUEUE_AGING_SECONDS = float(os.environ.get("LARES_QUEUE_AGING_SECONDS") or 300.0)
 QUEUE_AGING_CAP = float(os.environ.get("LARES_QUEUE_AGING_CAP") or 10.0)
 
-# #20 P17a: defaults for the repository-level memory bulk operation. Each
-# adapter stores the constructor value, so a test can lower the bound.
 DEFAULT_MAX_IDS_PER_CALL = 200
 DEFAULT_MAX_FILTER_RESULTS = 500
 
@@ -1163,6 +1161,9 @@ def memory_tenant(
 class _MemoryView(Memory):
     def __getitem__(self, key: str) -> Any:
         return {"pinned": bool(self.meta.get("pinned")), **self.to_dict()}[key]
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Memory) and self.to_dict() == other.to_dict()
 
 
 def _memory_input(value: Any) -> Memory:
