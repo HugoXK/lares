@@ -15,6 +15,15 @@ record.
   in the scan count and leaves the coverage base. A tenant with no active
   relics reports `no_data`, `--tenant` narrows both coverage and recall, and
   `--min-recall` exits `1` naming the tenant below the gate.
+- **pgvector HNSW tuning knobs (#16 P14e)**: `LARES_EMBEDDING_HNSW_M` (16),
+  `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` (64) and
+  `LARES_EMBEDDING_HNSW_EF_SEARCH` (40) are read by `Config.from_env()` and
+  must be positive integers. `lares db reindex --index` builds the HNSW index
+  with the configured `m` and `ef_construction`; the pgvector read path applies
+  `SET LOCAL hnsw.ef_search = <n>` in the same transaction as each `<=>` scan,
+  so the setting cannot leak across pooled connections. IVFFlat keeps its
+  `lists`-only DDL and ignores the HNSW knobs; SQLite and the in-memory store
+  still scan exactly and report `created: false`.
 - **A drifting Lar is corrected on the next turn (#26)**: every delivered
   reply now updates the persisted `persona_drift` baseline inside one
   repository transaction, and the first reply to cross the alarm appends one
@@ -382,6 +391,14 @@ record.
   merge; all use the erase-safe variants, so a row erased during the run is
   refused instead of resurrected. A dry run counts the rows, and a rekey run is
   repeatable after an interruption.
+- **Rotate and rekey from the CLI (#622)**: `lares crypto rotate` makes a new
+  key current and re-seals the tenant's rows under it; `--no-rekey` stops after
+  the rotation and leaves the dual-read window open. `lares crypto rekey` runs
+  the re-seal alone with `--dry-run` and `--batch`. A rotation that would rekey
+  refuses to start unless `LARES_AT_REST=seal`, so a mistaken rotation cannot
+  leave rows in a half-claimed state. `--batch` and the sealing seam are
+  validated before the key moves; a failure after the rotation names the new
+  key id and points at `lares crypto rekey` instead of a second `rotate`.
 - **Forward-only payload backfill (#622)**: `lares crypto backfill` rewrites
   the raw rows that still lack the sealed prefix in `messages`, `memories`,
   `turn_traces.spans_json`, and `turn_traces.prompt_preview` through the

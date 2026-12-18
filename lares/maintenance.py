@@ -251,6 +251,9 @@ def ensure_embedding_index(
     kind: str = "hnsw",
     lists: int = 100,
     concurrent: bool = True,
+    m: int = 16,
+    ef_construction: int = 64,
+    ef_search: int = 40,
 ) -> Dict[str, Any]:
     """Create the ANN index for ``dimension`` through the adapter's port.
 
@@ -258,9 +261,11 @@ def ensure_embedding_index(
     report that, while Postgres creates a pgvector HNSW/IVFFlat partial index
     when the extension is installed. With ``tenant_id`` the target is that
     tenant's partial index, for a large tenant whose vectors should not share
-    the global index; the adapter rejects an empty id. The report always names
-    the mode, the dimension and the tenant, so an operator can tell "created"
-    from "this server has no ANN".
+    the global index; the adapter rejects an empty id. ``m`` and
+    ``ef_construction`` are the HNSW build knobs; ``ef_search`` is the query
+    knob, forwarded so the adapter's read path applies the same configured
+    value. The report always names the mode, the dimension and the tenant, so
+    an operator can tell "created" from "this server has no ANN".
     """
 
     if tenant_id is not None and not str(tenant_id).strip():
@@ -285,6 +290,9 @@ def ensure_embedding_index(
             kind=kind,
             lists=lists,
             concurrent=concurrent,
+            m=m,
+            ef_construction=ef_construction,
+            ef_search=ef_search,
         )
     provider = getattr(app, "embedding_provider", None)
     result["model"] = getattr(provider, "name", None)

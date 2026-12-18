@@ -90,6 +90,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
 | `LARES_EMBEDDING_DIM` | `256` | dimension for the deterministic fallback embedder |
 | `LARES_EMBEDDING_TIMEOUT` | `5` | embeddings request timeout, seconds |
+| `LARES_EMBEDDING_HNSW_M` | `16` | pgvector HNSW build `m`; integer, used by `db reindex --index` (2..100) |
+| `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` | `64` | pgvector HNSW build `ef_construction`; integer (4..1000) |
+| `LARES_EMBEDDING_HNSW_EF_SEARCH` | `40` | pgvector query `ef_search`; applied per scan in the query transaction |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
@@ -1148,6 +1151,15 @@ model. Knobs:
 lares db reindex --index                      # HNSW, configured dimension
 lares db reindex --index --index-kind ivfflat --index-lists 200
 ```
+
+The DDL above uses the default build knobs. `LARES_EMBEDDING_HNSW_M` and
+`LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` change the `WITH (...)` clause on the
+next `--index` run; IVFFlat ignores both. `LARES_EMBEDDING_HNSW_EF_SEARCH` is
+applied as `SET LOCAL hnsw.ef_search = <n>` in the same transaction as each
+pgvector `<=>` scan, so it is transaction-scoped and cannot leak to the next
+query on a pooled connection. All three must be positive integers;
+`Config.from_env()` fails startup naming the variable otherwise. The HNSW
+builder also refuses `m` outside 2..100 and `ef_construction` outside 4..1000.
 
 That is the global index. A large tenant can instead build a tenant-scoped
 partial index so its vectors do not share one index with every other tenant.
@@ -2647,6 +2659,42 @@ plaintext row remains. Sealed rows with an absent key are the proof: the bytes
 are still stored and cannot be opened. The same report is what makes a
 forward-only migration honest — a nonzero `legacy` count means rows written
 before the switch are still readable.
+
+### Rotating a tenant key
+
+`lares crypto rotate` makes a new key current and then re-seals the tenant's
+payload rows under it:
+
+```bash
+lares crypto rotate --tenant acme                 # rotate, then rekey
+lares crypto rotate --tenant acme --no-rekey      # rotate only
+lares crypto rotate --tenant acme --key-id kid-7  # choose the new id
+lares crypto rekey --tenant acme --dry-run        # count rows only
+```
+
+The rotation itself never rewrites stored bytes. It moves the predecessor into
+the file's `retired` list, so old frames still open while the new key is
+current. Rekeying reads each row through the normal open path (which resolves
+the frame's `key_id`, retired or current) and writes it back through the normal
+seal path (which uses the current key). Messages are re-sealed per conversation
+with `replace_messages`, memories with `save_memory_if_present`, and traces with
+`merge_turn_trace_if_conversation_exists`; all three refuse a row whose
+conversation or character was erased while the rekey ran. A rekey run is
+repeatable: it re-seals every row of the tenant and reports what it rewrote, so
+an interrupted run can simply be started again.
+
+A default `rotate` validates `--batch` and builds the sealing seam *before* it
+touches the key file, so a non-positive batch or a missing/insecure cipher
+returns 2 with the current key unchanged. If the rotation itself succeeds but
+the re-seal then fails, the command exits 1 and names the new key id; finish
+with `lares crypto rekey --tenant acme` rather than rerunning `rotate`, which
+would retire another generation.
+
+Recycling the retired key is a separate, deliberate step: after a successful
+`crypto rekey`, `crypto check --tenant acme --require-sealed` should report no
+legacy plaintext, and only then should the retired entry be removed from the
+`0600` file. A shred deletes the whole file, including every retired
+generation.
 
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one
