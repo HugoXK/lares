@@ -2626,6 +2626,42 @@ are still stored and cannot be opened. The same report is what makes a
 forward-only migration honest — a nonzero `legacy` count means rows written
 before the switch are still readable.
 
+### Rotating a tenant key
+
+`lares crypto rotate` makes a new key current and then re-seals the tenant's
+payload rows under it:
+
+```bash
+lares crypto rotate --tenant acme                 # rotate, then rekey
+lares crypto rotate --tenant acme --no-rekey      # rotate only
+lares crypto rotate --tenant acme --key-id kid-7  # choose the new id
+lares crypto rekey --tenant acme --dry-run        # count rows only
+```
+
+The rotation itself never rewrites stored bytes. It moves the predecessor into
+the file's `retired` list, so old frames still open while the new key is
+current. Rekeying reads each row through the normal open path (which resolves
+the frame's `key_id`, retired or current) and writes it back through the normal
+seal path (which uses the current key). Messages are re-sealed per conversation
+with `replace_messages`, memories with `save_memory_if_present`, and traces with
+`merge_turn_trace_if_conversation_exists`; all three refuse a row whose
+conversation or character was erased while the rekey ran. A rekey run is
+repeatable: it re-seals every row of the tenant and reports what it rewrote, so
+an interrupted run can simply be started again.
+
+A default `rotate` validates `--batch` and builds the sealing seam *before* it
+touches the key file, so a non-positive batch or a missing/insecure cipher
+returns 2 with the current key unchanged. If the rotation itself succeeds but
+the re-seal then fails, the command exits 1 and names the new key id; finish
+with `lares crypto rekey --tenant acme` rather than rerunning `rotate`, which
+would retire another generation.
+
+Recycling the retired key is a separate, deliberate step: after a successful
+`crypto rekey`, `crypto check --tenant acme --require-sealed` should report no
+legacy plaintext, and only then should the retired entry be removed from the
+`0600` file. A shred deletes the whole file, including every retired
+generation.
+
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one
 `tenant.key_shredded` event carrying the tenant id and key id, and only then

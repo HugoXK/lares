@@ -373,6 +373,14 @@ record.
   merge; all use the erase-safe variants, so a row erased during the run is
   refused instead of resurrected. A dry run counts the rows, and a rekey run is
   repeatable after an interruption.
+- **Rotate and rekey from the CLI (#622)**: `lares crypto rotate` makes a new
+  key current and re-seals the tenant's rows under it; `--no-rekey` stops after
+  the rotation and leaves the dual-read window open. `lares crypto rekey` runs
+  the re-seal alone with `--dry-run` and `--batch`. A rotation that would rekey
+  refuses to start unless `LARES_AT_REST=seal`, so a mistaken rotation cannot
+  leave rows in a half-claimed state. `--batch` and the sealing seam are
+  validated before the key moves; a failure after the rotation names the new
+  key id and points at `lares crypto rekey` instead of a second `rotate`.
 - **Forward-only payload backfill (#622)**: `lares crypto backfill` rewrites
   the raw rows that still lack the sealed prefix in `messages`, `memories`,
   `turn_traces.spans_json`, and `turn_traces.prompt_preview` through the
