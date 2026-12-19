@@ -188,6 +188,24 @@ class AdaptiveEfSearchTests(unittest.TestCase):
         )
         self.assertEqual(set(repo.ef_searches), {None})
 
+    def test_non_adaptive_pgvector_reports_the_width_the_scan_uses(self):
+        repo = AdaptiveRepo(configured=40)
+        report = verify_embeddings(
+            AdaptiveApp(repo), sample=2, k=1, adaptive=False,
+            ef_search=20, ef_search_max=200,
+        )
+        row = report["tenants"][0]
+        self.assertEqual(
+            (
+                report["adaptive"],
+                row["ef_search_base"],
+                row["ef_search_used"],
+                row["escalations"],
+                repo.ef_searches,
+            ),
+            (False, 40, 40, 0, [None, None]),
+        )
+
 
 class VerifyReportTests(unittest.TestCase):
     def test_exact_mode_reports_full_recall_and_latency(self):
@@ -340,16 +358,18 @@ class SoftDeletedRowTests(unittest.TestCase):
 class VerifyCliTests(unittest.TestCase):
     def _run(self, arguments):
         buffer = io.StringIO()
+        error = io.StringIO()
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "lares.sqlite3")
             env = {"LARES_DATABASE_URL": "sqlite:///" + path}
             with patch.dict(os.environ, env, clear=False), \
-                    contextlib.redirect_stdout(buffer):
+                    contextlib.redirect_stdout(buffer), \
+                    contextlib.redirect_stderr(error):
                 code = cli.main(["embeddings", "verify"] + arguments)
-        return code, buffer.getvalue()
+        return code, buffer.getvalue(), error.getvalue()
 
     def test_an_empty_database_reports_no_data_and_exits_zero(self):
-        code, output = self._run(["--json"])
+        code, output, _ = self._run(["--json"])
         self.assertEqual(code, 0)
         report = json.loads(output)
         self.assertEqual(report["status"], "no_data")
@@ -360,16 +380,64 @@ class VerifyCliTests(unittest.TestCase):
         self.assertEqual(self._run(["--sample", "-1"])[0], 2)
 
     def test_adaptive_flag_is_reported_on_no_data(self):
-        code, output = self._run(["--adaptive", "--json"])
+        code, output, _ = self._run(["--adaptive", "--json"])
         self.assertEqual((code, json.loads(output)["adaptive"]), (0, True))
 
     def test_invalid_adaptive_bounds_exit_two(self):
         self.assertEqual(
-            self._run(["--ef-search", "8", "--ef-search-max", "8"])[0], 2
+            self._run(["--adaptive", "--ef-search", "8", "--ef-search-max", "8"])[0],
+            2,
         )
         self.assertEqual(
             self._run(["--adaptive", "--ef-search", "8", "--ef-search-max", "7"])[0],
             2,
+        )
+
+    def test_ef_search_overrides_require_adaptive(self):
+        for arguments, flag in (
+            (["--ef-search", "20"], "--ef-search"),
+            (["--ef-search-max", "200"], "--ef-search-max"),
+        ):
+            with self.subTest(flag=flag), \
+                    patch("lares.factory.build_app") as build:
+                code, _, error = self._run(arguments)
+                self.assertEqual(code, 2)
+                self.assertIn(flag, error)
+                self.assertIn("--adaptive", error)
+                build.assert_not_called()
+
+    def test_adaptive_forwards_explicit_overrides(self):
+        repo = type("Repo", (), {"close": lambda self: None})()
+        app = type("App", (), {"repo": repo})()
+        report = {
+            "model": "m",
+            "index_mode": "json",
+            "k": 1,
+            "tenants": [],
+            "status": "no_data",
+            "recall": None,
+            "adaptive": True,
+        }
+        out = io.StringIO()
+        env = {
+            "LARES_EMBEDDING_HNSW_EF_SEARCH": "40",
+            "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX": "200",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+                patch("lares.factory.build_app", return_value=app), \
+                patch(
+                    "lares.embedding_verify.verify_embeddings", return_value=report
+                ) as verify, \
+                contextlib.redirect_stdout(out):
+            code = cli.main([
+                "embeddings", "verify", "--adaptive",
+                "--ef-search", "20", "--ef-search-max", "200", "--json",
+            ])
+        kwargs = verify.call_args.kwargs
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            (kwargs["ef_search"], kwargs["ef_search_max"], kwargs["adaptive"]),
+            (20, 200, True),
         )
 
     def test_adaptive_forwards_the_configured_base_and_max(self):
