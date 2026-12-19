@@ -1202,6 +1202,27 @@ idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`; add `_t<digest>` for a
 tenant index) and stop passing `--index`. Vectors, reads, and the other model's
 rows are untouched.
 
+#### Background index build, progress, and abort
+
+`lares db reindex --index --background` reindexes in bounded batches and queues
+the ANN build as an `embedding.index_build` job instead of building inline,
+printing the job id (`--json` adds `index_job: {id, stage, index}`); without
+`--index` it exits 2. `jobs show <id>` reports status and stage/progress/abort;
+`jobs abort <id>` requests cooperative abort.
+
+The payload tracks knobs, `index`, `stage`, `progress`, and `abort_requested`
+(`queued` 0 -> `building` 10 -> `done` 100, or `aborted`/`failed`). Enqueue
+locks on `(dimension, tenant_id, kind)`: pending/running returns the existing
+job; the lease keeps two workers apart, and after completion a new job starts.
+
+Abort is cooperative (`jobs abort` exits 2 for non-index jobs): a flag set
+before the build writes `stage: aborted`, `progress: 100` untouched; set while
+building with `created: true`, the fresh index is dropped (`DROP INDEX
+CONCURRENTLY IF EXISTS ...`), payload `stage: aborted`, `dropped: true`;
+pre-existing/JSON (`created: false`) is never dropped. Exceptions write `stage:
+failed` and re-raise (dead-lettered after one attempt, `jobs replay --dead`);
+mid-DDL backend kills are out of scope.
+
 ### Retrieval recall gate (P14b-3)
 
 A fast vector store can still be wrong. `make bench-recall` (not wired into a

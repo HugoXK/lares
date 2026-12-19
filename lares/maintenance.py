@@ -62,6 +62,7 @@ class MaintenanceReport:
 
 
 EMBEDDING_BATCH = 32
+EMBEDDING_INDEX_JOB = "embedding.index_build"
 RETAINED_EVENT_TYPES = ("dsar.erased",)
 
 
@@ -296,6 +297,92 @@ def ensure_embedding_index(
         )
     provider = getattr(app, "embedding_provider", None)
     result["model"] = getattr(provider, "name", None)
+    return result
+
+
+def enqueue_embedding_index_build(
+    app: Any, dimension: int, *, tenant_id: Optional[str] = None,
+    kind: str = "hnsw", lists: int = 100, concurrent: bool = True,
+    m: int = 16, ef_construction: int = 64, ef_search: int = 40,
+) -> Dict[str, Any]:
+    """Queue one ANN index build; the build key is the enqueue lock."""
+    from .jobs import JobQueue
+    from .postgres import embedding_index_ddl
+
+    dim = int(dimension)
+    tenant = None if tenant_id is None else str(tenant_id)
+    normalized_kind = str(kind or "").strip().lower()
+    index_name, _ = embedding_index_ddl(
+        dim, tenant_id=tenant, kind=normalized_kind, lists=lists,
+        concurrent=concurrent, m=m, ef_construction=ef_construction,
+    )
+    repo = app.repo
+    for status in ("pending", "running"):
+        for job in repo.list_jobs(limit=1000, status=status):
+            p = job.get("payload") or {}
+            if (job.get("type") == EMBEDDING_INDEX_JOB
+                    and p.get("dimension") == dim
+                    and p.get("tenant_id") == tenant
+                    and str(p.get("kind") or "").lower() == normalized_kind):
+                return job
+    return JobQueue(repo).enqueue(
+        EMBEDDING_INDEX_JOB,
+        {"dimension": dim, "tenant_id": tenant, "kind": normalized_kind, "lists": int(lists),
+         "concurrent": bool(concurrent), "m": int(m), "ef_construction": int(ef_construction),
+         "ef_search": int(ef_search), "index": index_name, "stage": "queued", "progress": 0,
+         "abort_requested": False},
+        tenant_id=tenant or "default", max_attempts=1)
+
+
+def request_embedding_index_abort(app: Any, job_id: str) -> Optional[Dict[str, Any]]:
+    """Ask an index build to stop at its next stage boundary."""
+    repo = getattr(app, "repo", app)
+    job = repo.get_job(str(job_id))
+    if job is None:
+        return None
+    if job.get("type") != EMBEDDING_INDEX_JOB:
+        raise ValueError(f"job {job_id} is not an embedding index build")
+    payload = dict(job.get("payload") or {})
+    payload["abort_requested"] = True
+    return repo.update_job_payload(str(job_id), payload)
+
+
+def run_embedding_index_build(app: Any, job: Dict[str, Any]) -> Dict[str, Any]:
+    """Run an index build; abort is checked before and after the DDL call."""
+    repo, job_id = app.repo, str(job["id"])
+    fresh = repo.get_job(job_id) or job
+    payload = dict(fresh.get("payload") or {})
+    if payload.get("abort_requested"):
+        payload.update(stage="aborted", progress=100)
+        repo.update_job_payload(job_id, payload)
+        return payload
+    payload.update(stage="building", progress=10, started_at=time.time())
+    repo.update_job_payload(job_id, payload)
+    try:
+        result = ensure_embedding_index(
+            app, int(payload["dimension"]), tenant_id=payload.get("tenant_id"),
+            kind=payload.get("kind", "hnsw"), lists=payload.get("lists", 100),
+            concurrent=payload.get("concurrent", True), m=payload.get("m", 16),
+            ef_construction=payload.get("ef_construction", 64), ef_search=payload.get("ef_search", 40),
+        )
+    except Exception as error:
+        failed = dict((repo.get_job(job_id) or fresh).get("payload") or payload)
+        failed.update(stage="failed", error=str(error))
+        repo.update_job_payload(job_id, failed)
+        raise
+    current = dict((repo.get_job(job_id) or fresh).get("payload") or payload)
+    if current.get("abort_requested") and result.get("created"):
+        dropped = bool(repo.drop_embedding_index(
+            result.get("index") or payload.get("index"),
+            concurrent=bool(payload.get("concurrent", True)),
+        ))
+        current.update(stage="aborted", progress=100, dropped=dropped,
+                       finished_at=time.time())
+        repo.update_job_payload(job_id, current)
+        return current
+    current.update(stage="done", progress=100, finished_at=time.time(),
+                   index_report=result)
+    repo.update_job_payload(job_id, current)
     return result
 
 

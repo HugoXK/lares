@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .jobs import JobQueue
+from .maintenance import run_embedding_index_build
 from .outbox import Dispatcher
 from .repository import QUEUE_BATCH
 from .scheduler import ProactiveScheduler
@@ -40,6 +41,7 @@ class Worker:
             "maintenance.tick": self._maintenance_tick,
             "webhook_delivery": self._webhook_delivery,
             "media_scan": self._media_scan,
+            "embedding.index_build": self._embedding_index_build,
         }
 
     def _proactive_tick(self, job: Dict[str, Any]) -> Any:
@@ -62,6 +64,9 @@ class Worker:
         payload = dict(job.get("payload") or {})
         tenant = str(job.get("tenant_id") or "default")
         return self.app.scan_media_asset(str(payload.get("asset_id") or ""), tenant)
+
+    def _embedding_index_build(self, job: Dict[str, Any]) -> Any:
+        return run_embedding_index_build(self.app, job)
 
     def _maintenance_tick(self, job: Dict[str, Any]) -> Any:
         payload = job.get("payload") or {}

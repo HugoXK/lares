@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -3126,6 +3127,17 @@ class PostgresRepository(SqliteRepository):
             "rebuilt": rebuilt,
             "reason": "created",
         }
+
+    def drop_embedding_index(self, index_name: str, *, concurrent: bool = True) -> bool:
+        """Drop one embedding index on pgvector; refuse anything not ours."""
+        name = str(index_name)
+        if re.fullmatch(r"idx_memory_embeddings_[a-z0-9_]+", name) is None:
+            raise ValueError(f"invalid embedding index name: {index_name!r}")
+        if self._embedding_mode != "pgvector":
+            return False
+        self._run_ddl(
+            f"DROP INDEX {'CONCURRENTLY ' if concurrent else ''}IF EXISTS {name}")
+        return True
 
     def exact_embedding_scan(
         self, tenant_id: str, vector: Sequence[float], k: int, *, model: str

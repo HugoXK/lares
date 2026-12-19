@@ -3894,6 +3894,10 @@ class Repository(Protocol):
         """
         ...
 
+    def update_job_payload(
+        self, job_id: str, payload: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]: ...
+
     def retire_dead_job(
         self,
         job_id: str,
@@ -4023,6 +4027,9 @@ class Repository(Protocol):
         ef_construction: int = 64,
         ef_search: int = 40,
     ) -> Dict[str, Any]: ...
+    def drop_embedding_index(
+        self, index_name: str, *, concurrent: bool = True
+    ) -> bool: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
     def save_lore_entries(
@@ -6697,6 +6704,14 @@ class InMemoryRepository(
                 return None
             return copy.deepcopy(job)
 
+    def update_job_payload(self, job_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None:
+                return None
+            job["payload"], job["updated_at"] = copy.deepcopy(payload), time.time()
+            return copy.deepcopy(job)
+
     def retire_dead_job(
         self,
         job_id: str,
@@ -7586,6 +7601,9 @@ class InMemoryRepository(
             "rebuilt": False,
             "reason": "exact scan; no ANN index",
         }
+
+    def drop_embedding_index(self, index_name: str, *, concurrent: bool = True) -> bool:
+        return False
 
     # ------------------------------------------------------------------- lore
     def save_lore_entries(
@@ -12478,6 +12496,18 @@ class SqliteRepository(
             return None
         return job
 
+    def update_job_payload(self, job_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self._fetchone(
+                "SELECT id FROM jobs WHERE id = ?", (str(job_id),)
+            ) is None:
+                return None
+            self._execute(
+                "UPDATE jobs SET payload = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(payload, ensure_ascii=False), time.time(), str(job_id)),
+            )
+            return self.get_job(str(job_id))
+
     def retire_dead_job(
         self,
         job_id: str,
@@ -13419,6 +13449,11 @@ class SqliteRepository(
             "rebuilt": False,
             "reason": "exact scan; no ANN index",
         }
+
+    def drop_embedding_index(
+        self, index_name: str, *, concurrent: bool = True
+    ) -> bool:
+        return False
 
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         ids = list(dict.fromkeys(memory_ids))

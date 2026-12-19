@@ -876,7 +876,7 @@ def _jobs(args: argparse.Namespace) -> int:
     from .factory import build_repository
 
     if not getattr(args, "action", None):
-        print("usage: lares jobs {dead,replay}", file=sys.stderr)
+        print("usage: lares jobs {dead,replay,show,abort}", file=sys.stderr)
         return 2
     # Replay: --dead is required on purpose. A replay verb that silently
     # accepted live jobs would let one mistyped command reset a queue that is
@@ -892,6 +892,29 @@ def _jobs(args: argparse.Namespace) -> int:
     config = Config.from_env()
     repository = build_repository(config)
     try:
+        if args.action in ("show", "abort"):
+            from .maintenance import EMBEDDING_INDEX_JOB, request_embedding_index_abort
+
+            job = repository.get_job(str(args.job_id))
+            if job is None:
+                print("error: job not found: %s" % args.job_id, file=sys.stderr)
+                return 2
+            if job.get("type") != EMBEDDING_INDEX_JOB:
+                print("error: job %s is not an embedding index build" % args.job_id, file=sys.stderr)
+                return 2
+            if args.action == "abort":
+                job = request_embedding_index_abort(repository, str(args.job_id)) or job
+            payload = job.get("payload") or {}
+            if args.json:
+                print(json.dumps(job, ensure_ascii=False, default=str))
+            else:
+                print(
+                    "%s status=%s stage=%s progress=%s abort_requested=%s index=%s" % (
+                        job["id"], job.get("status"), payload.get("stage", "-"),
+                        payload.get("progress", "-"), payload.get("abort_requested", False),
+                        payload.get("index") or "-"))
+            return 0
+
         if args.action == "dead":
             # The tenant belongs in the query, not in a filter after LIMIT:
             # another tenant's dead letters would otherwise fill the page and
@@ -5432,6 +5455,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --index-kind ivfflat: the lists hint (default: 100)",
     )
     db_parser.add_argument(
+        "--background", action="store_true",
+        help="with --index: enqueue the ANN index build and print its job id",
+    )
+    db_parser.add_argument(
         "--json",
         action="store_true",
         help="print a single JSON document on stdout (check, plan, reindex)",
@@ -5511,6 +5538,11 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_replay.add_argument("--tenant", default=None)
     jobs_replay.add_argument("--limit", type=int, default=50)
     jobs_replay.add_argument("--json", action="store_true")
+    for verb, help_text in (("show", "show one job's status and index-build progress"),
+                            ("abort", "request abort of an embedding index build job")):
+        sub = jobs_sub.add_parser(verb, help=help_text)
+        sub.add_argument("job_id")
+        sub.add_argument("--json", action="store_true")
 
     crisis_parser = subparsers.add_parser(
         "crisis", help="list and acknowledge crisis escalations"
@@ -6770,9 +6802,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         config = Config.from_env()
         if args.action == "reindex":
+            if getattr(args, "background", False) and not args.index:
+                print("error: --background requires --index", file=sys.stderr)
+                return 2
             from .factory import build_app
             from .maintenance import (
                 EMBEDDING_BATCH,
+                enqueue_embedding_index_build,
                 ensure_embedding_index,
                 reindex_embeddings,
             )
@@ -6785,7 +6821,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     batch=args.batch or EMBEDDING_BATCH,
                     dry_run=args.dry_run,
                 )
-                if args.index and not args.dry_run:
+                if args.background and args.index and not args.dry_run:
+                    job = enqueue_embedding_index_build(
+                        app, config.embedding_dim, tenant_id=args.tenant,
+                        kind=args.index_kind, lists=args.index_lists,
+                        m=config.embedding_hnsw_m,
+                        ef_construction=config.embedding_hnsw_ef_construction,
+                        ef_search=config.embedding_hnsw_ef_search,
+                    )
+                    payload = job.get("payload") or {}
+                    report["index_job"] = {"id": job["id"], "stage": payload.get("stage"),
+                                           "index": payload.get("index")}
+                elif args.index and not args.dry_run:
                     report["index"] = ensure_embedding_index(
                         app,
                         config.embedding_dim,
@@ -6816,6 +6863,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         f"index {index['index'] or '-'} ({index['mode']}, "
                         f"dim {index['dimension']}): {index['reason']}"
                     )
+                index_job = report.get("index_job")
+                if index_job:
+                    print("index job %s %s (%s)" % (
+                        index_job["id"], index_job["stage"], index_job["index"] or "-"))
             return 0
         if args.action == "repair":
             from .migrations import (

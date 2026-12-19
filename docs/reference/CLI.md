@@ -173,6 +173,7 @@ Lares — agent-native companions that remember.
 - `--index`: with reindex: also create the ANN index for the embedding dimension
 - `--index-kind`: with --index: pgvector index kind (default: hnsw)
 - `--index-lists`: with --index-kind ivfflat: the lists hint (default: 100)
+- `--background`: with --index: enqueue the ANN index build and print its job id
 - `--json`: print a single JSON document on stdout (check, plan, reindex)
 
 ## lares embeddings
@@ -231,6 +232,18 @@ Lares — agent-native companions that remember.
 - `--dead`: required: replay refuses to touch jobs that are still alive
 - `--tenant`
 - `--limit`
+- `--json`
+
+## lares jobs show
+
+- `-h, --help`: show this help message and exit
+- `job_id`
+- `--json`
+
+## lares jobs abort
+
+- `-h, --help`: show this help message and exit
+- `job_id`
 - `--json`
 
 ## lares crisis
