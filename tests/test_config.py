@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from lares.config import Config
+from lares.config import Config, ConfigError
 from lares.tracing import clean_attributes, configure_redaction, redact_text
 
 
@@ -112,29 +112,55 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(Config().embedding_hnsw_m, 16)
         self.assertEqual(Config().embedding_hnsw_ef_construction, 64)
         self.assertEqual(Config().embedding_hnsw_ef_search, 40)
+        self.assertEqual(Config().embedding_hnsw_ef_search_max, 200)
         env = {
             "LARES_EMBEDDING_HNSW_M": "32",
             "LARES_EMBEDDING_HNSW_EF_CONSTRUCTION": "128",
             "LARES_EMBEDDING_HNSW_EF_SEARCH": "80",
+            "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX": "160",
         }
         with patch.dict(os.environ, env, clear=True):
             config = Config.from_env()
         self.assertEqual(config.embedding_hnsw_m, 32)
         self.assertEqual(config.embedding_hnsw_ef_construction, 128)
         self.assertEqual(config.embedding_hnsw_ef_search, 80)
+        self.assertEqual(config.embedding_hnsw_ef_search_max, 160)
 
     def test_hnsw_tuning_rejects_a_bad_value_by_name(self):
         for name in (
             "LARES_EMBEDDING_HNSW_M",
             "LARES_EMBEDDING_HNSW_EF_CONSTRUCTION",
             "LARES_EMBEDDING_HNSW_EF_SEARCH",
+            "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX",
         ):
             for value in ("0", "-3", "not-a-number"):
                 with self.subTest(name=name, value=value):
                     with patch.dict(os.environ, {name: value}, clear=True):
-                        with self.assertRaises(ValueError) as caught:
+                        with self.assertRaises(ConfigError) as caught:
                             Config.from_env()
                     self.assertIn(name, str(caught.exception))
+
+    def test_hnsw_ceiling_must_not_be_below_the_query_value(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LARES_EMBEDDING_HNSW_EF_SEARCH": "80",
+                "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX": "79",
+            },
+            clear=True,
+        ):
+            with self.assertRaises(ConfigError) as caught:
+                Config.from_env()
+        self.assertIn("LARES_EMBEDDING_HNSW_EF_SEARCH_MAX", str(caught.exception))
+        with patch.dict(
+            os.environ,
+            {
+                "LARES_EMBEDDING_HNSW_EF_SEARCH": "80",
+                "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX": "80",
+            },
+            clear=True,
+        ):
+            self.assertEqual(Config.from_env().embedding_hnsw_ef_search_max, 80)
 
     def test_stripe_config(self):
         with patch.dict(

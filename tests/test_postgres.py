@@ -1221,7 +1221,7 @@ class EmbeddingReadPathTests(unittest.TestCase):
     def test_pgvector_scan_sets_ef_search_in_the_query_transaction(self):
         repository, connection = self.repository("pgvector", ef_search=77)
         repository.exact_embedding_scan(
-            "tenant-a", [1.0, 0.0], 5, model="embed-1"
+            "tenant-a", [1.0, 0.0], 5, model="embed-1", ef_search=None
         )
         self.assertEqual(connection.transactions, 1)
         self.assertEqual(
@@ -1232,11 +1232,31 @@ class EmbeddingReadPathTests(unittest.TestCase):
         self.assertIn("ORDER BY distance ASC", scan_sql)
         self.assertEqual(scan_params[-1], 5)
 
+    def test_pgvector_scan_honours_an_explicit_ef_search(self):
+        repository, connection = self.repository("pgvector", ef_search=77)
+        repository.exact_embedding_scan(
+            "tenant-a", [1.0, 0.0], 5, model="embed-1", ef_search=25
+        )
+        self.assertEqual(connection.transactions, 1)
+        self.assertEqual(
+            connection.statements[0][0], "SET LOCAL hnsw.ef_search = 25"
+        )
+
+    def test_pgvector_scan_refuses_a_non_positive_ef_search(self):
+        repository, connection = self.repository("pgvector", ef_search=77)
+        for value in (0, -1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                repository.exact_embedding_scan(
+                    "tenant-a", [1.0, 0.0], 5, model="embed-1", ef_search=value
+                )
+        self.assertEqual(connection.transactions, 0)
+        self.assertEqual(connection.statements, [])
+
     def test_json_mode_scan_emits_no_hnsw_setting(self):
         repository, connection = self.repository("json", ef_search=77)
         self.assertEqual(
             repository.exact_embedding_scan(
-                "tenant-a", [1.0, 0.0], 5, model="embed-1"
+                "tenant-a", [1.0, 0.0], 5, model="embed-1", ef_search=99
             ),
             [],
         )

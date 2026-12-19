@@ -5448,6 +5448,13 @@ def build_parser() -> argparse.ArgumentParser:
     embeddings_verify.add_argument("--sample", type=int, default=100)
     embeddings_verify.add_argument("--k", type=int, default=10)
     embeddings_verify.add_argument("--min-recall", type=float, default=0.95)
+    embeddings_verify.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="raise ef_search for a sampled query until it meets --min-recall",
+    )
+    embeddings_verify.add_argument("--ef-search", type=int, default=None)
+    embeddings_verify.add_argument("--ef-search-max", type=int, default=None)
     embeddings_verify.add_argument("--json", action="store_true")
     doctor_parser = subparsers.add_parser(
         "doctor", help="run the nine isolated health checks and exit 1 on any fail"
@@ -6716,10 +6723,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.k <= 0:
             print("error: --k must be positive", file=sys.stderr)
             return 2
-        app = build_app(Config.from_env())
+        config = Config.from_env()
+        ef_search = (
+            args.ef_search
+            if args.ef_search is not None
+            else config.embedding_hnsw_ef_search
+        )
+        ef_search_max = (
+            args.ef_search_max
+            if args.ef_search_max is not None
+            else config.embedding_hnsw_ef_search_max
+        )
+        if ef_search < 1:
+            print("error: --ef-search must be a positive integer", file=sys.stderr)
+            return 2
+        if ef_search_max < 1:
+            print(
+                "error: --ef-search-max must be a positive integer",
+                file=sys.stderr,
+            )
+            return 2
+        if (
+            args.adaptive
+            or args.ef_search is not None
+            or args.ef_search_max is not None
+        ) and ef_search_max <= ef_search:
+            print(
+                "error: --ef-search-max must be greater than --ef-search",
+                file=sys.stderr,
+            )
+            return 2
+        app = build_app(config)
         try:
             report = verify_embeddings(
-                app, tenant_id=args.tenant, sample=args.sample, k=args.k
+                app,
+                tenant_id=args.tenant,
+                sample=args.sample,
+                k=args.k,
+                adaptive=args.adaptive,
+                ef_search=ef_search,
+                ef_search_max=ef_search_max,
+                min_recall=args.min_recall,
             )
         finally:
             app.repo.close()
