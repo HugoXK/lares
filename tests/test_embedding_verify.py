@@ -10,7 +10,11 @@ from unittest.mock import patch
 
 from lares import cli
 from lares.auth import reset_principal, set_principal
-from lares.embedding_verify import audit_embeddings, verify_embeddings
+from lares.embedding_verify import (
+    audit_embeddings,
+    verify_cutover,
+    verify_embeddings,
+)
 from lares.repository import InMemoryRepository, SqliteRepository
 from lares.service import App
 
@@ -357,6 +361,148 @@ class AuditEmbeddingsTests(unittest.TestCase):
         for kwargs in ({"k": 0}, {"sample": -1}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 audit_embeddings(app, **kwargs)
+
+
+class CutoverVerifyTests(unittest.TestCase):
+    """P14i #870: a cutover is ready only with full coverage and recall."""
+
+    def test_empty_store_is_no_data(self):
+        app = App(embedding_provider=FixedProvider(), repository=InMemoryRepository())
+        report = verify_cutover(app, sample=5, k=3)
+        self.assertEqual(report["status"], "no_data")
+        self.assertEqual(
+            (report["model"], report["index_mode"], report["min_recall"]),
+            ("model-a", "json", 0.95),
+        )
+        self.assertEqual((report["tenants"], report["reasons"]), ([], []))
+
+    def test_coverage_and_recall_gate_ready_and_match_the_audit(self):
+        app = seeded(2)
+        ids = sorted(
+            memory.id
+            for memory in app.repo.list_memories(
+                include_all=False, tenant_id="default"
+            )
+        )
+        app.repo.delete_embeddings([ids[0]])
+        report = verify_cutover(app, sample=10, k=3)
+        row = report["tenants"][0]
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(
+            (row["relics"], row["embedded"], row["coverage"]), (2, 1, 0.5)
+        )
+        self.assertEqual(row["reasons"], ["coverage 0.5 < 1.0"])
+        self.assertEqual(report["reasons"], row["reasons"])
+
+        app = seeded(3)
+        audit = audit_embeddings(app, sample=10, k=3)
+        report = verify_cutover(app, sample=10, k=3)
+        row, audit_row = report["tenants"][0], audit["tenants"][0]
+        self.assertEqual((report["status"], row["ready"]), ("ready", True))
+        self.assertEqual((row["reasons"], report["reasons"]), ([], []))
+        for key in ("relics", "embedded", "coverage", "recall"):
+            self.assertEqual(row[key], audit_row[key])
+
+    def test_low_ann_recall_blocks_and_matches_the_audit(self):
+        app = seeded()
+        app.repo = DropBestResult(app.repo)
+        audit = audit_embeddings(app, sample=1, k=3)
+        report = verify_cutover(app, sample=1, k=3, min_recall=0.95)
+        row, audit_row = report["tenants"][0], audit["tenants"][0]
+        self.assertEqual((report["status"], row["ready"]), ("blocked", False))
+        for key in ("relics", "embedded", "coverage", "recall", "dim", "model"):
+            self.assertEqual(row[key], audit_row[key])
+        self.assertEqual(len(row["reasons"]), 1)
+        self.assertTrue(row["reasons"][0].startswith("recall "))
+        self.assertIn("< 0.95", row["reasons"][0])
+        self.assertEqual(report["reasons"], row["reasons"])
+
+
+class CutoverCliTests(unittest.TestCase):
+    def _seed(self, app, tenant=None, count=3):
+        token = set_principal({"tenant_id": tenant}) if tenant else None
+        try:
+            character = app.create_character({
+                "name": "Aurelia", "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.", "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            })
+            conversation = app.create_conversation({"character_id": character["id"]})
+            for index in range(count):
+                app.post_message(
+                    conversation["id"], {"text": "I prefer tea number %d." % index}
+                )
+        finally:
+            if token is not None:
+                reset_principal(token)
+
+    def _run(self, arguments, seed=0, delete_one=False, tenant=None):
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            env = {
+                "LARES_DATABASE_URL": "sqlite:///" + os.path.join(directory, "x.sqlite3")
+            }
+            if seed or tenant:
+                from lares.config import Config
+                from lares.factory import build_app
+
+                with patch.dict(os.environ, env, clear=False):
+                    app = build_app(Config.from_env())
+                    try:
+                        if seed:
+                            self._seed(app, count=seed)
+                        if delete_one:
+                            ids = sorted(
+                                memory.id
+                                for memory in app.repo.list_memories(
+                                    include_all=False, tenant_id="default"
+                                )
+                            )
+                            app.repo.delete_embeddings([ids[0]])
+                        if tenant:
+                            self._seed(app, tenant=tenant, count=2)
+                    finally:
+                        app.repo.close()
+            with patch.dict(os.environ, env, clear=False), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                code = cli.main(["embeddings", "cutover"] + arguments)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_exit_codes_json_human_and_tenant_filter(self):
+        code, output, _ = self._run(["--json"])
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual(report["status"], "no_data")
+        self.assertEqual(
+            (report["model"], report["index_mode"], report["min_recall"]),
+            ("deterministic-hash-256", "json", 0.95),
+        )
+        self.assertEqual((report["tenants"], report["reasons"]), ([], []))
+        code, output, _ = self._run(["--json"], seed=3)
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        row = report["tenants"][0]
+        self.assertEqual(report["status"], "ready")
+        self.assertEqual(
+            (row["tenant_id"], row["coverage"], row["recall"], row["ready"]),
+            ("default", 1.0, 1.0, True),
+        )
+        code, output, error = self._run([], seed=2, delete_one=True)
+        self.assertEqual(code, 1)
+        self.assertIn("status: blocked", output)
+        self.assertIn("0.5000", output)
+        self.assertIn("coverage 0.5 < 1.0", error)
+        code, output, _ = self._run(
+            ["--tenant", "t2", "--json"], seed=2, delete_one=True, tenant="t2"
+        )
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual(report["status"], "ready")
+        self.assertEqual([row["tenant_id"] for row in report["tenants"]], ["t2"])
+        self.assertEqual(report["tenants"][0]["coverage"], 1.0)
+        self.assertEqual(self._run(["--k", "0"])[0], 2)
+        self.assertEqual(self._run(["--sample", "-1"])[0], 2)
 
 
 class AuditEmbeddingsCliTests(unittest.TestCase):

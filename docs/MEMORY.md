@@ -59,6 +59,11 @@ failing.
 
 A stored vector carries its identity, keyed since v25 by
 `(tenant_id, memory_id, model)`: one relic holds one vector per model.
+Provider identity names the space: the deterministic embedder is
+`deterministic-hash-<dim>` (default `deterministic-hash-256`) and the
+OpenAI-compatible embedder is `openai-compatible-embeddings:<model>`, so a
+dimension or model change writes a new row instead of comparing or
+overwriting another space.
 `save_embedding` compares the offered dimension with the same tenant and model's
 rows and refuses a disagreement with `EmbeddingDimensionMismatch`; a vector
 whose relic is gone keeps the `''` tenant sentinel so a scan never attributes
@@ -78,7 +83,9 @@ A model swap never silently mixes spaces. Retrieval, topic matching and fork
 copy read `get_embeddings(..., model=<active provider>)`, and the maintenance
 backfill treats a relic as missing when it has no row for the active model.
 `lares db reindex` runs that rebuild explicitly in bounded batches and keeps
-the previous model's rows, so a rollback is immediate (see OPERATIONS).
+the previous model's rows, so a rollback is immediate. `lares embeddings
+cutover` is the read-only gate before the env flip: a tenant is ready only
+with coverage `1.0` and recall at or above the target (see OPERATIONS).
 
 On a pgvector server `lares db reindex --index` adds an HNSW (or IVFFlat)
 partial index per embedding dimension; the reader casts the stored JSON to the

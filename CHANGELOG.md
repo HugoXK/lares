@@ -6,6 +6,17 @@ The first public release will be `0.1.0`. Until then this section is the working
 record.
 
 - **A large tenant can build its own partial ANN index (#860)**: `lares db reindex --tenant t1 --index` creates `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>`, filtered `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`, so that tenant's vectors do not share the global index; `--index` without `--tenant` still builds the global per-dimension index. The tenant id is escaped and an empty one is refused; the adapter's validity check and invalid-index drop use the tenant-named index only, so the global and other tenants' indexes are untouched. SQLite and the in-memory store still report `mode: json` with `created: false` and never claim an ANN. The choice is the operator's: no row-count threshold and no automatic planner heuristic; OPERATIONS shows the `EXPLAIN` check.
+- **A verified embedding model/dimension cutover (#870, #16)**: provider
+  identities name their space — `deterministic-hash-<dim>` for the
+  deterministic embedder and `openai-compatible-embeddings:<model>` for the
+  remote one — so a dimension or model change writes its own
+  `(tenant_id, memory_id, model)` row, never raises
+  `EmbeddingDimensionMismatch` for another space, and leaves old rows for
+  rollback. `verify_cutover()` and read-only `lares embeddings cutover` gate
+  the flip on the audit: a tenant is ready only with coverage `1.0` and recall
+  at/above the target; exit is 0 for `ready`/`no_data`, 1 for `blocked` naming
+  reasons, and 2 for invalid arguments. OPERATIONS documents build, verify,
+  flip and rollback.
 - **The embedding index has an audit view (#861, #16)**: `lares audit
   embeddings` reports the model, index mode, vector dimension and coverage of
   the active corpus (`relics`/`embedded`, with `coverage: null` when there are

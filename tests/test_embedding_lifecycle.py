@@ -93,6 +93,25 @@ class ModelSwapTests(unittest.TestCase):
         self.assertEqual(again["reindexed"], 0)
         self.assertEqual(again["already"], len(ids))
 
+    def test_dimension_change_is_a_new_identity_and_reindex_keeps_both(self):
+        from lares.embeddings import DeterministicEmbedder
+
+        app, ids = self._seeded(DeterministicEmbedder(256))
+        old = app.repo.get_embeddings(ids, model="deterministic-hash-256")
+        self.assertEqual(set(old), set(ids))
+        self.assertTrue(all(len(vector) == 256 for vector in old.values()))
+
+        app.embedding_provider = DeterministicEmbedder(512)
+        report = reindex_embeddings(app)
+        self.assertEqual(report["model"], "deterministic-hash-512")
+        new = app.repo.get_embeddings(ids, model="deterministic-hash-512")
+        self.assertEqual(set(new), set(ids))
+        self.assertTrue(all(len(vector) == 512 for vector in new.values()))
+        self.assertEqual(
+            set(app.repo.get_embeddings(ids, model="deterministic-hash-256")),
+            set(ids),
+        )
+
     def test_reindex_dry_run_writes_nothing(self):
         app, ids = self._seeded(FixedProvider("model-a", [1.0, 0.0]))
         app.embedding_provider = FixedProvider("model-b", [0.0, 1.0])

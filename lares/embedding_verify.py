@@ -284,3 +284,63 @@ def audit_embeddings(
         "tenants": tenants,
         "status": status,
     }
+
+
+def verify_cutover(
+    app: Any,
+    *,
+    tenant_id: Optional[str] = None,
+    sample: int = DEFAULT_SAMPLE,
+    k: int = DEFAULT_K,
+    min_recall: float = DEFAULT_MIN_RECALL,
+) -> Dict[str, Any]:
+    """P14i #870: gate a model/dimension switch before the env flip.
+
+    Reuses :func:`audit_embeddings` so the cutover view and the audit report
+    always agree on the same sample. A tenant is ready only when its active
+    corpus has a vector under the configured identity (coverage 1.0) and its
+    measured recall, when there is a neighbour to measure, is at or above the
+    target. The check is read-only: it never embeds, reindexes, or flips
+    configuration, so an operator can run it before and after a rebuild.
+    """
+
+    audit = audit_embeddings(app, tenant_id=tenant_id, sample=sample, k=k)
+    tenants: List[Dict[str, Any]] = []
+    reasons: List[str] = []
+    for row in audit["tenants"]:
+        tenant_reasons: List[str] = []
+        relics = int(row["relics"])
+        coverage = row["coverage"]
+        recall = row["recall"]
+        if relics and coverage != 1.0:
+            tenant_reasons.append(f"coverage {coverage} < 1.0")
+        if recall is not None and recall < min_recall:
+            tenant_reasons.append(f"recall {recall} < {min_recall}")
+        tenants.append(
+            {
+                "tenant_id": row["tenant_id"],
+                "model": row["model"],
+                "dim": row["dim"],
+                "relics": relics,
+                "embedded": row["embedded"],
+                "coverage": coverage,
+                "recall": recall,
+                "ready": not tenant_reasons,
+                "reasons": tenant_reasons,
+            }
+        )
+        reasons.extend(tenant_reasons)
+    if audit["status"] == "no_data":
+        status = "no_data"
+    elif tenants and all(row["ready"] for row in tenants):
+        status = "ready"
+    else:
+        status = "blocked"
+    return {
+        "status": status,
+        "model": audit["model"],
+        "index_mode": audit["index_mode"],
+        "min_recall": float(min_recall),
+        "tenants": tenants,
+        "reasons": reasons,
+    }

@@ -49,6 +49,17 @@ class DeterministicEmbedderTests(unittest.TestCase):
             sum(value * value for value in first) ** 0.5, 1.0, places=6
         )
 
+    def test_name_carries_the_dimension(self):
+        self.assertEqual(
+            DeterministicEmbedder(256).name, "deterministic-hash-256"
+        )
+        self.assertEqual(
+            DeterministicEmbedder(512).name, "deterministic-hash-512"
+        )
+        self.assertNotEqual(
+            DeterministicEmbedder().name, DeterministicEmbedder(512).name
+        )
+
     def test_similar_texts_score_higher(self):
         embedder = DeterministicEmbedder()
         tea_a, tea_b, cat = embedder.embed(
@@ -72,6 +83,22 @@ class ProviderTests(unittest.TestCase):
     def test_build_provider_defaults_to_deterministic(self):
         provider = build_provider(Config())
         self.assertIsInstance(provider, DeterministicEmbedder)
+
+    def test_remote_name_carries_the_model(self):
+        small = OpenAICompatibleEmbedder(
+            "https://api.test/v1", "key", "text-embedding-3-small"
+        )
+        large = OpenAICompatibleEmbedder(
+            "https://api.test/v1", "key", "text-embedding-3-large"
+        )
+        self.assertEqual(
+            (small.name, large.name),
+            (
+                "openai-compatible-embeddings:text-embedding-3-small",
+                "openai-compatible-embeddings:text-embedding-3-large",
+            ),
+        )
+        self.assertNotEqual(small.name, large.name)
 
     def test_build_provider_uses_remote_when_configured(self):
         config = Config(

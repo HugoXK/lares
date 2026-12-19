@@ -1130,6 +1130,39 @@ after an interruption. `--dry-run` writes nothing and exits 0. A provider
 error or a response with the wrong number of vectors fails the command; the
 relics already embedded stay, so the next run resumes where this one stopped.
 
+#### Model or dimension change (verified cutover)
+
+Provider identity names the vector space: `deterministic-hash-<dim>` for the
+deterministic embedder and `openai-compatible-embeddings:<model>` for the
+remote one. A dimension or model change writes a new
+`(tenant_id, memory_id, model)` row, never compares across spaces, and leaves
+old rows for rollback. Build the new space before flipping (`--index` adds the
+pgvector index when available; SQLite and the in-memory store report
+`mode: json`):
+
+```bash
+LARES_EMBEDDING_MODEL=<new> LARES_EMBEDDING_DIM=<new> lares db reindex --index
+```
+
+Reindex is additive. Verify with the new environment before flipping; the
+read-only check reuses `audit_embeddings` for the same sample:
+
+```bash
+LARES_EMBEDDING_MODEL=<new> LARES_EMBEDDING_DIM=<new> \
+  lares embeddings cutover --min-recall 0.95
+lares embeddings cutover --tenant t1 --sample 500 --k 20 --json
+```
+
+A tenant is `ready` only with coverage `1.0` on its active corpus and recall
+`None` or at least `--min-recall`; otherwise it is `blocked` with reasons such
+as `coverage 0.500000 < 1.0` or `recall 0.666667 < 0.95`. Status is `no_data`
+for an empty store, `ready` when every tenant is ready, else `blocked`. The
+command prints per-tenant model/dim/coverage/recall and status, exiting `0`
+for `ready`/`no_data`, `1` for `blocked` (reasons on stderr), and `2` for
+invalid `--sample`/`--k`. Flip `LARES_EMBEDDING_MODEL`/`LARES_EMBEDDING_DIM`
+and restart to switch; to roll back restore the previous values and restart
+(old rows were never deleted).
+
 The SQLite and in-memory stores scan exactly. Postgres probes for the
 `vector` extension once at startup and orders by `<=>` when it is present;
 without it the adapter keeps the JSON exact scan and never raises.

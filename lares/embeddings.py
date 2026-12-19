@@ -50,10 +50,11 @@ class EmbeddingProvider(Protocol):
 class DeterministicEmbedder:
     """Signed hash projection over the deterministic token stream."""
 
-    name = "deterministic-hash-256"
-
     def __init__(self, dim: int = DEFAULT_DIM) -> None:
         self.dim = max(16, int(dim))
+        # The projection space depends on the dimension: a different dim is a
+        # different vector space, so it must land in its own identity row.
+        self.name = f"deterministic-hash-{self.dim}"
 
     def _project(self, text: str) -> List[float]:
         vector = [0.0] * self.dim
@@ -74,8 +75,6 @@ class DeterministicEmbedder:
 class OpenAICompatibleEmbedder:
     """Embeddings gateway for OpenAI-compatible ``POST /embeddings``."""
 
-    name = "openai-compatible-embeddings"
-
     def __init__(
         self,
         base_url: str,
@@ -92,6 +91,9 @@ class OpenAICompatibleEmbedder:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
+        # Models may share a dimension yet live in incompatible spaces; keep
+        # the model id in the provider identity so reads never mix them.
+        self.name = f"openai-compatible-embeddings:{self.model}"
         self.timeout = timeout
         self.max_batch = max(4, int(max_batch))
 

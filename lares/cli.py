@@ -3561,6 +3561,62 @@ def _audit_embeddings(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _embeddings_cutover(args: argparse.Namespace) -> int:
+    import json
+
+    from .config import Config
+    from .embedding_verify import verify_cutover
+    from .factory import build_app
+
+    if args.sample < 0:
+        print("error: --sample must not be negative", file=sys.stderr)
+        return 2
+    if args.k <= 0:
+        print("error: --k must be positive", file=sys.stderr)
+        return 2
+    app = build_app(Config.from_env())
+    try:
+        report = verify_cutover(
+            app,
+            tenant_id=args.tenant,
+            sample=args.sample,
+            k=args.k,
+            min_recall=args.min_recall,
+        )
+    finally:
+        app.repo.close()
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print(
+            "status: %s (model %s, index %s, min recall %.2f)"
+            % (report["status"], report["model"], report["index_mode"],
+               report["min_recall"])
+        )
+        for row in report["tenants"]:
+            print(
+                "tenant %s: model %s dim %s coverage %s recall %s ready=%s"
+                % (row["tenant_id"], row["model"], row["dim"] or "-",
+                   "n/a" if row["coverage"] is None else "%.4f" % row["coverage"],
+                   "n/a" if row["recall"] is None else "%.4f" % row["recall"],
+                   "yes" if row["ready"] else "no")
+            )
+        if not report["tenants"] and report["status"] == "no_data":
+            print(
+                "no active relics to check for model %s; "
+                "run `lares db reindex` first" % report["model"]
+            )
+    if report["status"] == "blocked":
+        for row in report["tenants"]:
+            for reason in row["reasons"]:
+                print(
+                    "problem: tenant %s %s" % (row["tenant_id"], reason),
+                    file=sys.stderr,
+                )
+        return 1
+    return 0
+
+
 def _audit_tools(args: argparse.Namespace) -> int:
     """Print the agent tool calls recorded for one turn.
 
@@ -5437,7 +5493,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="print a single JSON document on stdout (check, plan, reindex)",
     )
     embeddings_parser = subparsers.add_parser(
-        "embeddings", help="verify ANN recall against the exact vector scan"
+        "embeddings",
+        help="verify ANN recall and gate embedding model/dimension cutovers",
     )
     embeddings_sub = embeddings_parser.add_subparsers(dest="action")
     embeddings_verify = embeddings_sub.add_parser(
@@ -5449,6 +5506,15 @@ def build_parser() -> argparse.ArgumentParser:
     embeddings_verify.add_argument("--k", type=int, default=10)
     embeddings_verify.add_argument("--min-recall", type=float, default=0.95)
     embeddings_verify.add_argument("--json", action="store_true")
+    embeddings_cutover = embeddings_sub.add_parser(
+        "cutover",
+        help="gate a model or dimension switch on full coverage and recall",
+    )
+    embeddings_cutover.add_argument("--tenant", default=None)
+    embeddings_cutover.add_argument("--sample", type=int, default=100)
+    embeddings_cutover.add_argument("--k", type=int, default=10)
+    embeddings_cutover.add_argument("--min-recall", type=float, default=0.95)
+    embeddings_cutover.add_argument("--json", action="store_true")
     doctor_parser = subparsers.add_parser(
         "doctor", help="run the nine isolated health checks and exit 1 on any fail"
     )
@@ -6701,6 +6767,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("\nstopping")
         return 0
     if args.command == "embeddings":
+        if args.action == "cutover":
+            return _embeddings_cutover(args)
         import json
 
         from .config import Config
@@ -6708,7 +6776,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .factory import build_app
 
         if args.action != "verify":
-            print("usage: lares embeddings {verify}", file=sys.stderr)
+            print("usage: lares embeddings {verify,cutover}", file=sys.stderr)
             return 2
         if args.sample < 0:
             print("error: --sample must not be negative", file=sys.stderr)

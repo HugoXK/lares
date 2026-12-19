@@ -188,6 +188,15 @@ Lares — agent-native companions that remember.
 - `--min-recall`
 - `--json`
 
+## lares embeddings cutover
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--sample`
+- `--k`
+- `--min-recall`
+- `--json`
+
 ## lares doctor
 
 - `-h, --help`: show this help message and exit
