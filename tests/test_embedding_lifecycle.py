@@ -11,6 +11,8 @@ import io
 import json
 import os
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -396,6 +398,55 @@ class EmbeddingIndexBuildJobTests(unittest.TestCase):
         self.assertEqual(Worker(app).tick()["failed"], 1)
         failed = repo.get_job(job["id"])
         self.assertEqual((failed["status"], failed["payload"]["stage"]), ("dead", "failed"))
+
+    def test_concurrent_enqueue_and_abort_race_keep_one_job_and_flag(self):
+        app = App(repository=InMemoryRepository())
+        ids, barrier = [], threading.Barrier(2)
+
+        def enqueue():
+            barrier.wait()
+            ids.append(enqueue_embedding_index_build(app, 256)["id"])
+
+        threads = [threading.Thread(target=enqueue) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(set(ids)), 1)
+
+        class RaceRepository(SpyIndexRepository):
+            raced = False
+
+            def patch_job_payload(self, job_id, patch):
+                if patch.get("stage") == "building" and not self.raced:
+                    self.raced = True
+                    super().patch_job_payload(job_id, {"abort_requested": True})
+                return super().patch_job_payload(job_id, patch)
+
+        race = RaceRepository(created=True)
+        race_app = App(repository=race)
+        job = enqueue_embedding_index_build(race_app, 256)
+        race.job_id = job["id"]
+        run_embedding_index_build(race_app, job)
+        p = race.get_job(job["id"])["payload"]
+        self.assertEqual((p["stage"], p["abort_requested"], len(race.drop_calls)),
+                         ("aborted", True, 1))
+
+    def test_build_renews_lease_during_long_ddl(self):
+        class SlowRepository(SpyIndexRepository):
+            def ensure_embedding_index(self, dimension, **kwargs):
+                time.sleep(0.45)
+                return super().ensure_embedding_index(dimension, **kwargs)
+
+        repo = SlowRepository(created=True)
+        app = App(repository=repo)
+        job = enqueue_embedding_index_build(app, 256)
+        repo.job_id = job["id"]
+        claimed = repo.claim_job(time.time(), 0.3)
+        started = time.time()
+        run_embedding_index_build(app, claimed, lease=0.3)
+        self.assertGreater(repo.get_job(job["id"])["locked_at"], started)
+        self.assertEqual(repo.recover_stale_jobs(time.time(), lease=0.3), 0)
 
 
 class IndexJobRepositoryTests(unittest.TestCase):

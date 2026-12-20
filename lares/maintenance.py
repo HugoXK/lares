@@ -17,7 +17,9 @@ in the CLI, and in tests without a model.
 
 from __future__ import annotations
 
+import threading
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -317,21 +319,30 @@ def enqueue_embedding_index_build(
         concurrent=concurrent, m=m, ef_construction=ef_construction,
     )
     repo = app.repo
-    for status in ("pending", "running"):
-        for job in repo.list_jobs(limit=1000, status=status):
-            p = job.get("payload") or {}
-            if (job.get("type") == EMBEDDING_INDEX_JOB
-                    and p.get("dimension") == dim
-                    and p.get("tenant_id") == tenant
-                    and str(p.get("kind") or "").lower() == normalized_kind):
-                return job
-    return JobQueue(repo).enqueue(
-        EMBEDDING_INDEX_JOB,
-        {"dimension": dim, "tenant_id": tenant, "kind": normalized_kind, "lists": int(lists),
-         "concurrent": bool(concurrent), "m": int(m), "ef_construction": int(ef_construction),
-         "ef_search": int(ef_search), "index": index_name, "stage": "queued", "progress": 0,
-         "abort_requested": False},
-        tenant_id=tenant or "default", max_attempts=1)
+    lock = f"embedding-index:{dim}:{tenant or ''}:{normalized_kind}"
+    owner = "enqueue-" + uuid.uuid4().hex
+    # The lease makes the pending/running check and the enqueue one critical
+    # section across processes, not just within one interpreter (#871).
+    while not repo.acquire_lease(lock, owner, 30.0):
+        time.sleep(0.01)
+    try:
+        for status in ("pending", "running"):
+            for job in repo.list_jobs(limit=1000, status=status):
+                p = job.get("payload") or {}
+                if (job.get("type") == EMBEDDING_INDEX_JOB
+                        and p.get("dimension") == dim
+                        and p.get("tenant_id") == tenant
+                        and str(p.get("kind") or "").lower() == normalized_kind):
+                    return job
+        return JobQueue(repo).enqueue(
+            EMBEDDING_INDEX_JOB,
+            {"dimension": dim, "tenant_id": tenant, "kind": normalized_kind, "lists": int(lists),
+             "concurrent": bool(concurrent), "m": int(m), "ef_construction": int(ef_construction),
+             "ef_search": int(ef_search), "index": index_name, "stage": "queued", "progress": 0,
+             "abort_requested": False},
+            tenant_id=tenant or "default", max_attempts=1)
+    finally:
+        repo.release_lease(lock, owner)
 
 
 def request_embedding_index_abort(app: Any, job_id: str) -> Optional[Dict[str, Any]]:
@@ -342,22 +353,34 @@ def request_embedding_index_abort(app: Any, job_id: str) -> Optional[Dict[str, A
         return None
     if job.get("type") != EMBEDDING_INDEX_JOB:
         raise ValueError(f"job {job_id} is not an embedding index build")
-    payload = dict(job.get("payload") or {})
-    payload["abort_requested"] = True
-    return repo.update_job_payload(str(job_id), payload)
+    return repo.patch_job_payload(str(job_id), {"abort_requested": True})
 
 
-def run_embedding_index_build(app: Any, job: Dict[str, Any]) -> Dict[str, Any]:
+def run_embedding_index_build(
+    app: Any, job: Dict[str, Any], *, lease: float = 300.0
+) -> Dict[str, Any]:
     """Run an index build; abort is checked before and after the DDL call."""
     repo, job_id = app.repo, str(job["id"])
     fresh = repo.get_job(job_id) or job
     payload = dict(fresh.get("payload") or {})
     if payload.get("abort_requested"):
-        payload.update(stage="aborted", progress=100)
-        repo.update_job_payload(job_id, payload)
-        return payload
-    payload.update(stage="building", progress=10, started_at=time.time())
-    repo.update_job_payload(job_id, payload)
+        done = {"stage": "aborted", "progress": 100}
+        updated = repo.patch_job_payload(job_id, done)
+        return (updated or {}).get("payload") or {**payload, **done}
+    updated = repo.patch_job_payload(
+        job_id, {"stage": "building", "progress": 10, "started_at": time.time()})
+    payload = dict((updated or fresh).get("payload") or payload)
+    stop, interval = threading.Event(), max(0.05, float(lease) / 3.0)
+
+    def heartbeat() -> None:
+        while not stop.wait(interval):
+            try:
+                repo.renew_job_lease(job_id)
+            except Exception:
+                pass
+
+    beat = threading.Thread(target=heartbeat, daemon=True, name=f"lease-{job_id}")
+    beat.start()
     try:
         result = ensure_embedding_index(
             app, int(payload["dimension"]), tenant_id=payload.get("tenant_id"),
@@ -366,23 +389,25 @@ def run_embedding_index_build(app: Any, job: Dict[str, Any]) -> Dict[str, Any]:
             ef_construction=payload.get("ef_construction", 64), ef_search=payload.get("ef_search", 40),
         )
     except Exception as error:
-        failed = dict((repo.get_job(job_id) or fresh).get("payload") or payload)
-        failed.update(stage="failed", error=str(error))
-        repo.update_job_payload(job_id, failed)
+        stop.set()
+        repo.patch_job_payload(job_id, {"stage": "failed", "error": str(error)})
         raise
+    finally:
+        stop.set()
+        beat.join(timeout=1.0)
     current = dict((repo.get_job(job_id) or fresh).get("payload") or payload)
     if current.get("abort_requested") and result.get("created"):
         dropped = bool(repo.drop_embedding_index(
             result.get("index") or payload.get("index"),
             concurrent=bool(payload.get("concurrent", True)),
         ))
-        current.update(stage="aborted", progress=100, dropped=dropped,
-                       finished_at=time.time())
-        repo.update_job_payload(job_id, current)
-        return current
-    current.update(stage="done", progress=100, finished_at=time.time(),
-                   index_report=result)
-    repo.update_job_payload(job_id, current)
+        updated = repo.patch_job_payload(job_id, {
+            "stage": "aborted", "progress": 100, "dropped": dropped,
+            "finished_at": time.time()})
+        return (updated or {}).get("payload") or current
+    repo.patch_job_payload(job_id, {
+        "stage": "done", "progress": 100, "finished_at": time.time(),
+        "index_report": result})
     return result
 
 

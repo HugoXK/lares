@@ -66,7 +66,7 @@ class Worker:
         return self.app.scan_media_asset(str(payload.get("asset_id") or ""), tenant)
 
     def _embedding_index_build(self, job: Dict[str, Any]) -> Any:
-        return run_embedding_index_build(self.app, job)
+        return run_embedding_index_build(self.app, job, lease=self.lease)
 
     def _maintenance_tick(self, job: Dict[str, Any]) -> Any:
         payload = job.get("payload") or {}

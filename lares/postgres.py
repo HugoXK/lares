@@ -3302,6 +3302,17 @@ class PostgresRepository(SqliteRepository):
             updated = self._fetchone("SELECT * FROM jobs WHERE id = ?", (row["id"],))
             return self._job_from_row(updated) if updated else None
 
+    def patch_job_payload(self, job_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not patch:
+            return self.get_job(str(job_id))
+        with self._lock:
+            changed = self._execute_count(
+                "UPDATE jobs SET payload = (payload::jsonb || CAST(? AS jsonb))::text, "
+                "updated_at = ? WHERE id = ?",
+                (json.dumps(patch, ensure_ascii=False), time.time(), str(job_id)),
+            )
+        return self.get_job(str(job_id)) if changed else None
+
     def credit_queue_tenants(self, now: float, amount: float = 1.0) -> int:
         """Same credits as SQLite, in Postgres's upsert dialect."""
 
