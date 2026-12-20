@@ -186,6 +186,26 @@ def lorebook_document(
     }
 
 
+def _as_embedding(value: Any, index: int) -> Any:
+    """Finite ``float`` list or ``None``; NaN/Infinity are rejected (#884)."""
+
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("lorebook entry {} embedding must be a list".format(index))
+    try:
+        vector = [float(item) for item in value]
+    except (TypeError, ValueError):
+        raise ValueError(
+            "lorebook entry {} embedding must contain numbers".format(index)
+        ) from None
+    if any(not math.isfinite(item) for item in vector):
+        raise ValueError(
+            "lorebook entry {} embedding must contain finite numbers".format(index)
+        )
+    return vector
+
+
 def entries_from_lorebook(document: Any) -> List[Dict[str, Any]]:
     """Map an untrusted lorebook document to repository-ready rows (#884).
 
@@ -204,9 +224,20 @@ def entries_from_lorebook(document: Any) -> List[Dict[str, Any]]:
         if not isinstance(book, dict):
             raise ValueError("character_book must be an object")
         try:
-            return entries_from_card(dict(document))
+            rows = entries_from_card(dict(document))
         except (TypeError, ValueError) as error:
             raise ValueError(str(error) or "invalid character_book") from None
+        for index, row in enumerate(rows):
+            vector = row.get("embedding")
+            if vector is not None and any(
+                not math.isfinite(item) for item in vector
+            ):
+                raise ValueError(
+                    "lorebook entry {} embedding must contain finite numbers".format(
+                        index
+                    )
+                )
+        return rows
     if document.get("format") != LOREBOOK_FORMAT:
         raise ValueError(
             "unsupported lorebook format; expected {} or a character_book".format(
@@ -231,19 +262,7 @@ def entries_from_lorebook(document: Any) -> List[Dict[str, Any]]:
         if not content:
             continue
         embedding = raw.get("embedding")
-        if embedding is None:
-            vector = None
-        else:
-            if not isinstance(embedding, (list, tuple)):
-                raise ValueError(
-                    "lorebook entry {} embedding must be a list".format(index)
-                )
-            try:
-                vector = [float(value) for value in embedding]
-            except (TypeError, ValueError):
-                raise ValueError(
-                    "lorebook entry {} embedding must contain numbers".format(index)
-                ) from None
+        vector = _as_embedding(embedding, index)
         entry: Dict[str, Any] = {
             "keys": _as_keys(raw.get("keys")),
             "secondary_keys": _as_keys(raw.get("secondary_keys")),

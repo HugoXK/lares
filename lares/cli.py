@@ -14,6 +14,7 @@ import os
 import pathlib
 import random
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -4116,6 +4117,17 @@ def _world(args: argparse.Namespace) -> int:
         repository.close()
 
 
+def _export_mode(target: str) -> int:
+    """An export keeps an existing target's mode, else applies the umask (#884)."""
+
+    try:
+        return stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        current = os.umask(0)
+        os.umask(current)
+        return 0o666 & ~current
+
+
 def _lore_export(args: argparse.Namespace) -> int:
     """Export one character's lorebook as portable JSON; never builds an app (#884)."""
 
@@ -4143,6 +4155,7 @@ def _lore_export(args: argparse.Namespace) -> int:
     directory = os.path.dirname(target) or "."
     temporary = None
     try:
+        mode = _export_mode(target)
         handle, temporary = tempfile.mkstemp(
             dir=directory, prefix=".lorebook-", suffix=".tmp"
         )
@@ -4150,6 +4163,7 @@ def _lore_export(args: argparse.Namespace) -> int:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
         os.replace(temporary, target)
         temporary = None
     except OSError as error:
@@ -4191,7 +4205,10 @@ def _lore_import(args: argparse.Namespace) -> int:
             else:
                 with open(args.file, "r", encoding="utf-8") as handle:
                     text = handle.read()
-        except OSError as error:
+        except (OSError, ValueError) as error:
+            # A non-UTF-8 file or stdin fails with UnicodeDecodeError (a
+            # ValueError) before json.loads; untrusted bytes are unreadable
+            # input, not a traceback (#884 review F1).
             message = " ".join(str(error).split())
             print("error: cannot read {}: {}".format(args.file, message), file=sys.stderr)
             return 2
@@ -4212,15 +4229,18 @@ def _lore_import(args: argparse.Namespace) -> int:
             return 3
     repository = build_repository(Config.from_env())
     try:
+        if repository.get_character(args.character) is None:
+            print("error: character not found", file=sys.stderr)
+            return 2
         if args.from_character is not None:
-            if repository.get_character(args.from_character) is None:
-                print("error: character not found", file=sys.stderr)
-                return 2
             if args.from_character == args.character:
                 print(
                     "error: source and target characters are equal",
                     file=sys.stderr,
                 )
+                return 2
+            if repository.get_character(args.from_character) is None:
+                print("error: character not found", file=sys.stderr)
                 return 2
             source = repository.list_lore_entries(args.from_character)
             try:

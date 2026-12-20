@@ -56,7 +56,8 @@ def run_cli(repo, *argv, stdin=None):
         contextlib.redirect_stderr(err),
     ]
     if stdin is not None:
-        patches.append(mock.patch("sys.stdin", io.StringIO(stdin)))
+        stream = stdin if hasattr(stdin, "read") else io.StringIO(stdin)
+        patches.append(mock.patch("sys.stdin", stream))
     with contextlib.ExitStack() as stack:
         for patch in patches:
             stack.enter_context(patch)
@@ -236,6 +237,20 @@ class LorebookDocumentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     lore.entries_from_lorebook(document)
 
+    def test_import_rejects_non_finite_embeddings(self):
+        documents = (
+            {"format": "lares.lorebook.v1",
+             "entries": [{"content": "ok", "embedding": [0.5, float("nan")]}]},
+            {"format": "lares.lorebook.v1",
+             "entries": [{"content": "ok", "embedding": [float("inf")]}]},
+            {"character_book": {"entries": [
+                {"content": "ok", "embedding": [0.5, float("-inf")]}]}},
+        )
+        for document in documents:
+            with self.subTest(document=document):
+                with self.assertRaises(ValueError):
+                    lore.entries_from_lorebook(document)
+
 
 class LoreExportCliTests(unittest.TestCase):
     def test_export_prints_a_versioned_document_without_ids(self):
@@ -338,6 +353,29 @@ class LoreExportCliTests(unittest.TestCase):
             self.assertTrue(err.startswith("error: cannot write "))
             self.assertFalse(os.path.exists(target))
             self.assertEqual(os.listdir(folder), [])
+        self.assertTrue(repo.closed)
+
+    def test_export_output_mode_uses_umask_and_preserves_existing_mode(self):
+        rows = [entry("chr_a:0", ["sun"], "Sun lore", created_at=1700000000.0)]
+        repo = FakeRepository({"chr_a": {"id": "chr_a"}}, {"chr_a": rows})
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, "book.json")
+            code, _, err = run_cli(
+                repo, "export", "--character", "chr_a", "--output", target
+            )
+            self.assertEqual(code, 0, err)
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            self.assertEqual(
+                os.stat(target).st_mode & 0o777, 0o666 & ~current_umask
+            )
+
+            os.chmod(target, 0o640)
+            code, _, err = run_cli(
+                repo, "export", "--character", "chr_a", "--output", target
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(os.stat(target).st_mode & 0o777, 0o640)
         self.assertTrue(repo.closed)
 
 
@@ -512,6 +550,9 @@ class LoreImportCliTests(unittest.TestCase):
             (json.dumps({"format": "lares.lorebook.v1", "entries": ["x"]}), 2),
             (json.dumps({"format": "lares.lorebook.v1",
                          "entries": [{"content": "ok", "embedding": "bad"}]}), 2),
+            (json.dumps({"format": "lares.lorebook.v1",
+                         "entries": [{"content": "ok",
+                                      "embedding": [float("nan")]}]}), 2),
             (json.dumps({"format": "lares.lorebook.v1", "entries": []}), 3),
             (json.dumps({"format": "lares.lorebook.v1",
                          "entries": [{"content": "   "}]}), 3),
@@ -535,6 +576,83 @@ class LoreImportCliTests(unittest.TestCase):
                         [item["content"] for item in repo.entries["chr_dst"]],
                         ["Old lore"],
                     )
+
+    def test_non_utf8_file_input_fails_one_line_without_a_write(self):
+        old = [entry("chr_dst:old", ["old"], "Old lore")]
+        repo = FakeRepository(
+            {"chr_dst": {"id": "chr_dst"}}, {"chr_dst": list(old)}
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "bad-utf8.json")
+            with open(path, "wb") as handle:
+                handle.write(b'{"format": "lares.lorebook.v1", "entries": '
+                             b'[{"content": "\xff\xfe"}]}')
+            code, out, err = run_cli(
+                repo, "import", "--character", "chr_dst", "--file", path
+            )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertTrue(err.startswith("error: cannot read " + path))
+        self.assertEqual(repo.saved, [])
+        self.assertEqual([item["content"] for item in repo.entries["chr_dst"]],
+                         ["Old lore"])
+
+    def test_non_utf8_stdin_fails_one_line_without_a_write(self):
+        old = [entry("chr_dst:old", ["old"], "Old lore")]
+        repo = FakeRepository(
+            {"chr_dst": {"id": "chr_dst"}}, {"chr_dst": list(old)}
+        )
+        raw = io.TextIOWrapper(io.BytesIO(b'{"format": "lares.lorebook.v1", '
+                                          b'"entries": [{"content": "\xff"}]}'),
+                               encoding="utf-8")
+        code, out, err = run_cli(
+            repo, "import", "--character", "chr_dst", "--file", "-", stdin=raw
+        )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertTrue(err.startswith("error: cannot read -"))
+        self.assertEqual(repo.saved, [])
+        self.assertEqual([item["content"] for item in repo.entries["chr_dst"]],
+                         ["Old lore"])
+
+    def test_file_import_unknown_target_exits_two_without_a_write(self):
+        payload = json.dumps({
+            "format": "lares.lorebook.v1",
+            "entries": [{"keys": ["rain"], "content": "Rain."}],
+        })
+        repo = FakeRepository({"chr_dst": {"id": "chr_dst"}})
+        with tempfile.TemporaryDirectory() as folder:
+            path = write_text(folder, "book.json", payload)
+            code, out, err = run_cli(
+                repo, "import", "--character", "ghost", "--file", path
+            )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(err.strip(), "error: character not found")
+        self.assertEqual(repo.saved, [])
+        self.assertNotIn("ghost", repo.entries)
+        self.assertTrue(repo.closed)
+
+    def test_from_character_unknown_target_exits_two_without_a_write(self):
+        repo = FakeRepository(
+            {"chr_src": {"id": "chr_src"}},
+            {"chr_src": [entry("chr_src:0", ["rain"], "Rain.")]},
+        )
+        code, out, err = run_cli(
+            repo, "import", "--character", "ghost", "--from-character", "chr_src"
+        )
+
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(err.strip(), "error: character not found")
+        self.assertEqual(repo.saved, [])
+        self.assertNotIn("ghost", repo.entries)
+        self.assertTrue(repo.closed)
 
     def test_import_requires_exactly_one_source(self):
         repo = FakeRepository({"chr_dst": {"id": "chr_dst"}})
