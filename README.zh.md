@@ -30,7 +30,7 @@
 
 ---
 
-> **状态：** `v0.2.0`（2026-12-21）。引擎、HTTP 服务、运维 CLI 与参考适配器均已实现并通过测试：**5,001 个测试**、**91% 分支覆盖率**，CompanionBench v0 + v1 及 memory、drift、media、controls、multilingual、adversarial、long-horizon 套件全部通过，`ruff` 干净。下一步是移动客户端、托管产品和分类器级联的安全审核。这是生产形态的参考实现，不是完成态的消费级 App。
+> **状态：** `v0.2.0`（2026-12-21）。引擎、HTTP 服务、运维 CLI 与参考适配器均已实现并通过测试：**5,001 个测试**、**91% 分支覆盖率**，CompanionBench v0 + v1 及 memory、drift、media、controls、multilingual、adversarial、long-horizon 套件全部通过，`ruff` 干净。下一步是移动客户端、托管产品和基于分类器的安全级联。这是生产形态的参考实现，不是完成态的消费级 App。
 
 Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住三件大多数聊天产品保不住的事：
 
