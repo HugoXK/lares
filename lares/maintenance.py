@@ -382,33 +382,35 @@ def run_embedding_index_build(
     beat = threading.Thread(target=heartbeat, daemon=True, name=f"lease-{job_id}")
     beat.start()
     try:
-        result = ensure_embedding_index(
-            app, int(payload["dimension"]), tenant_id=payload.get("tenant_id"),
-            kind=payload.get("kind", "hnsw"), lists=payload.get("lists", 100),
-            concurrent=payload.get("concurrent", True), m=payload.get("m", 16),
-            ef_construction=payload.get("ef_construction", 64), ef_search=payload.get("ef_search", 40),
-        )
-    except Exception as error:
-        stop.set()
-        repo.patch_job_payload(job_id, {"stage": "failed", "error": str(error)})
-        raise
+        try:
+            result = ensure_embedding_index(
+                app, int(payload["dimension"]), tenant_id=payload.get("tenant_id"),
+                kind=payload.get("kind", "hnsw"), lists=payload.get("lists", 100),
+                concurrent=payload.get("concurrent", True), m=payload.get("m", 16),
+                ef_construction=payload.get("ef_construction", 64), ef_search=payload.get("ef_search", 40),
+            )
+        except Exception as error:
+            repo.patch_job_payload(job_id, {"stage": "failed", "error": str(error)})
+            raise
+        current = dict((repo.get_job(job_id) or fresh).get("payload") or payload)
+        if current.get("abort_requested") and result.get("created"):
+            # The heartbeat must outlive the drop: DROP INDEX CONCURRENTLY can
+            # outlast the lease, and a recovered job would be double-claimed.
+            dropped = bool(repo.drop_embedding_index(
+                result.get("index") or payload.get("index"),
+                concurrent=bool(payload.get("concurrent", True)),
+            ))
+            updated = repo.patch_job_payload(job_id, {
+                "stage": "aborted", "progress": 100, "dropped": dropped,
+                "finished_at": time.time()})
+            return (updated or {}).get("payload") or current
+        repo.patch_job_payload(job_id, {
+            "stage": "done", "progress": 100, "finished_at": time.time(),
+            "index_report": result})
+        return result
     finally:
         stop.set()
         beat.join(timeout=1.0)
-    current = dict((repo.get_job(job_id) or fresh).get("payload") or payload)
-    if current.get("abort_requested") and result.get("created"):
-        dropped = bool(repo.drop_embedding_index(
-            result.get("index") or payload.get("index"),
-            concurrent=bool(payload.get("concurrent", True)),
-        ))
-        updated = repo.patch_job_payload(job_id, {
-            "stage": "aborted", "progress": 100, "dropped": dropped,
-            "finished_at": time.time()})
-        return (updated or {}).get("payload") or current
-    repo.patch_job_payload(job_id, {
-        "stage": "done", "progress": 100, "finished_at": time.time(),
-        "index_report": result})
-    return result
 
 
 def _prune(

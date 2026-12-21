@@ -448,6 +448,24 @@ class EmbeddingIndexBuildJobTests(unittest.TestCase):
         self.assertGreater(repo.get_job(job["id"])["locked_at"], started)
         self.assertEqual(repo.recover_stale_jobs(time.time(), lease=0.3), 0)
 
+    def test_build_renews_lease_during_long_abort_drop(self):
+        class SlowDropRepository(SpyIndexRepository):
+            def drop_embedding_index(self, index_name, *, concurrent=True):
+                time.sleep(0.45)
+                return super().drop_embedding_index(index_name, concurrent=concurrent)
+
+        repo = SlowDropRepository(created=True, abort_during=True)
+        app = App(repository=repo)
+        job = enqueue_embedding_index_build(app, 256)
+        repo.job_id = job["id"]
+        claimed = repo.claim_job(time.time(), 0.3)
+        started = time.time()
+        run_embedding_index_build(app, claimed, lease=0.3)
+        payload = repo.get_job(job["id"])["payload"]
+        self.assertEqual((payload["stage"], len(repo.drop_calls)), ("aborted", 1))
+        self.assertGreater(repo.get_job(job["id"])["locked_at"], started)
+        self.assertEqual(repo.recover_stale_jobs(time.time(), lease=0.3), 0)
+
 
 class IndexJobRepositoryTests(unittest.TestCase):
     def test_update_payload_drop_and_postgres_ddl(self):
