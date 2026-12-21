@@ -10,8 +10,10 @@ entry with empty content is skipped.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
+from collections.abc import Mapping, Sequence
 from typing import Any, Dict, List, Tuple
 
 from .multilingual import normalize
@@ -20,6 +22,21 @@ LORE_BUDGET_TOKENS = 200
 #: Why an entry did or did not reach the prompt. Closed on purpose: a UI can
 #: group by these strings, and a new reason must be an explicit code change.
 LORE_REASONS = ("matched", "disabled", "no_match", "secondary_missing", "budget")
+#: Versioned portable lorebook document (#884); ids are always minted by the
+#: target repository, never carried across characters.
+LOREBOOK_FORMAT = "lares.lorebook.v1"
+_LOREBOOK_FIELDS = (
+    "keys",
+    "secondary_keys",
+    "content",
+    "priority",
+    "position",
+    "recursive",
+    "enabled",
+    "embedding",
+    "ordinal",
+    "created_at",
+)
 _CJK_TEXT = re.compile(
     "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]"
 )
@@ -105,6 +122,163 @@ def _as_position(value: Any) -> str:
     if isinstance(value, bool):
         return "after" if value else "before"
     return "before" if value == 0 else "after"
+
+
+def _as_created_at(value: Any) -> Any:
+    """``float`` when finite and positive, otherwise ``None`` (#884)."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(stamp) or stamp <= 0:
+        return None
+    return stamp
+
+
+def _tavern_book(document: Mapping[str, Any]) -> Tuple[bool, Any]:
+    """Find a card's ``character_book`` exactly as ``entries_from_card`` does."""
+
+    spec = document.get("spec") if isinstance(document.get("spec"), dict) else document
+    data = spec.get("data") if isinstance(spec.get("data"), dict) else spec
+    if "character_book" in data:
+        return True, data.get("character_book")
+    return False, None
+
+
+def lorebook_document(
+    character_id: str, entries: Sequence[Mapping[str, Any]]
+) -> Dict[str, Any]:
+    """Build a deterministic, id-free ``lares.lorebook.v1`` document (#884).
+
+    Entries carry exactly the portable fields (never ``id`` or
+    ``character_id``) and sort by ``(ordinal, -priority, content)`` so repeated
+    exports of the same rows are byte-identical. The ``character_id`` at the
+    top level is provenance only; an import ignores it.
+    """
+
+    rows: List[Dict[str, Any]] = []
+    for raw in entries or []:
+        if not isinstance(raw, Mapping):
+            raise TypeError("lore entry must be a mapping")
+        embedding = raw.get("embedding")
+        rows.append(
+            {
+                "keys": _as_keys(raw.get("keys")),
+                "secondary_keys": _as_keys(raw.get("secondary_keys")),
+                "content": str(raw.get("content") or ""),
+                "priority": _as_int(raw.get("priority")),
+                "position": _as_position(raw.get("position")),
+                "recursive": 1 if _flag(raw.get("recursive")) else 0,
+                "enabled": _as_enabled(raw),
+                "embedding": None if embedding is None else [float(v) for v in embedding],
+                "ordinal": _as_int(raw.get("ordinal")),
+                "created_at": _as_created_at(raw.get("created_at")) or 0.0,
+            }
+        )
+    rows.sort(key=lambda row: (row["ordinal"], -row["priority"], row["content"]))
+    return {
+        "format": LOREBOOK_FORMAT,
+        "character_id": character_id,
+        "entries": rows,
+    }
+
+
+def _as_embedding(value: Any, index: int) -> Any:
+    """Finite ``float`` list or ``None``; NaN/Infinity are rejected (#884)."""
+
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("lorebook entry {} embedding must be a list".format(index))
+    try:
+        vector = [float(item) for item in value]
+    except (TypeError, ValueError):
+        raise ValueError(
+            "lorebook entry {} embedding must contain numbers".format(index)
+        ) from None
+    if any(not math.isfinite(item) for item in vector):
+        raise ValueError(
+            "lorebook entry {} embedding must contain finite numbers".format(index)
+        )
+    return vector
+
+
+def entries_from_lorebook(document: Any) -> List[Dict[str, Any]]:
+    """Map an untrusted lorebook document to repository-ready rows (#884).
+
+    Accepts a Tavern card carrying a ``character_book`` (plain, ``spec`` or
+    ``spec.data`` wrapped, delegated to ``entries_from_card``) or a native
+    ``lares.lorebook.v1`` document. Anything else raises ``ValueError`` with a
+    one-line reason. Returned rows never carry ``id`` or ``character_id``; the
+    target repository mints them. Empty content is skipped, and an invalid
+    ``created_at`` is omitted so the repository supplies the clock.
+    """
+
+    if not isinstance(document, Mapping):
+        raise ValueError("lorebook document must be a JSON object")
+    has_book, book = _tavern_book(document)
+    if has_book:
+        if not isinstance(book, dict):
+            raise ValueError("character_book must be an object")
+        try:
+            rows = entries_from_card(dict(document))
+        except (TypeError, ValueError) as error:
+            raise ValueError(str(error) or "invalid character_book") from None
+        for index, row in enumerate(rows):
+            vector = row.get("embedding")
+            if vector is not None and any(
+                not math.isfinite(item) for item in vector
+            ):
+                raise ValueError(
+                    "lorebook entry {} embedding must contain finite numbers".format(
+                        index
+                    )
+                )
+        return rows
+    if document.get("format") != LOREBOOK_FORMAT:
+        raise ValueError(
+            "unsupported lorebook format; expected {} or a character_book".format(
+                LOREBOOK_FORMAT
+            )
+        )
+    raw_entries = document.get("entries")
+    if not isinstance(raw_entries, (list, tuple)):
+        raise ValueError("lorebook entries must be a list")
+    entries: List[Dict[str, Any]] = []
+    for index, raw in enumerate(raw_entries):
+        if not isinstance(raw, Mapping):
+            raise ValueError("lorebook entry {} must be an object".format(index))
+        content = raw.get("content")
+        if content is None:
+            content = ""
+        if not isinstance(content, str):
+            raise ValueError(
+                "lorebook entry {} content must be a string".format(index)
+            )
+        content = content.strip()
+        if not content:
+            continue
+        embedding = raw.get("embedding")
+        vector = _as_embedding(embedding, index)
+        entry: Dict[str, Any] = {
+            "keys": _as_keys(raw.get("keys")),
+            "secondary_keys": _as_keys(raw.get("secondary_keys")),
+            "content": content,
+            "priority": _as_int(raw.get("priority")),
+            "position": _as_position(raw.get("position")),
+            "recursive": 1 if _flag(raw.get("recursive")) else 0,
+            "enabled": _as_enabled(raw),
+            "embedding": vector,
+            "ordinal": _as_int(raw.get("ordinal")),
+        }
+        created_at = _as_created_at(raw.get("created_at"))
+        if created_at is not None:
+            entry["created_at"] = created_at
+        entries.append(entry)
+    return entries
 
 
 def entries_from_card(card: Dict[str, Any]) -> List[Dict[str, Any]]:

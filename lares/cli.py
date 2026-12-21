@@ -14,7 +14,9 @@ import os
 import pathlib
 import random
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
@@ -4115,6 +4117,150 @@ def _world(args: argparse.Namespace) -> int:
         repository.close()
 
 
+def _export_mode(target: str) -> int:
+    """An export keeps an existing target's mode, else applies the umask (#884)."""
+
+    try:
+        return stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        current = os.umask(0)
+        os.umask(current)
+        return 0o666 & ~current
+
+
+def _lore_export(args: argparse.Namespace) -> int:
+    """Export one character's lorebook as portable JSON; never builds an app (#884)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .lore import lorebook_document
+
+    repository = build_repository(Config.from_env())
+    try:
+        if repository.get_character(args.character) is None:
+            print("error: character not found", file=sys.stderr)
+            return 2
+        entries = repository.list_lore_entries(args.character)
+    finally:
+        repository.close()
+    if not entries:
+        print("lore: no character_book", file=sys.stderr)
+        return 3
+    document = lorebook_document(args.character, entries)
+    text = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    if not args.output:
+        sys.stdout.write(text)
+        return 0
+    target = os.path.abspath(args.output)
+    directory = os.path.dirname(target) or "."
+    temporary = None
+    try:
+        mode = _export_mode(target)
+        handle, temporary = tempfile.mkstemp(
+            dir=directory, prefix=".lorebook-", suffix=".tmp"
+        )
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+        temporary = None
+    except OSError as error:
+        message = " ".join(str(error).split())
+        print(
+            "error: cannot write {}: {}".format(args.output, message),
+            file=sys.stderr,
+        )
+        return 2
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    print("exported {} entries to {}".format(len(document["entries"]), args.output))
+    return 0
+
+
+def _lore_import(args: argparse.Namespace) -> int:
+    """Replace one character's lore from a document or another character (#884)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .lore import entries_from_lorebook, lorebook_document
+
+    if bool(args.file) == bool(args.from_character):
+        print(
+            "usage: lares lore import --character <id> "
+            "(--file <path> | --from-character <other>)",
+            file=sys.stderr,
+        )
+        return 2
+    entries = None
+    if args.file is not None:
+        try:
+            if args.file == "-":
+                text = sys.stdin.read()
+            else:
+                with open(args.file, "r", encoding="utf-8") as handle:
+                    text = handle.read()
+        except (OSError, ValueError) as error:
+            # A non-UTF-8 file or stdin fails with UnicodeDecodeError (a
+            # ValueError) before json.loads; untrusted bytes are unreadable
+            # input, not a traceback (#884 review F1).
+            message = " ".join(str(error).split())
+            print("error: cannot read {}: {}".format(args.file, message), file=sys.stderr)
+            return 2
+        try:
+            document = json.loads(text)
+        except (TypeError, ValueError) as error:
+            message = " ".join(str(error).split())
+            print("error: invalid JSON: {}".format(message), file=sys.stderr)
+            return 2
+        try:
+            entries = entries_from_lorebook(document)
+        except (TypeError, ValueError) as error:
+            message = " ".join(str(error).split())
+            print("error: {}".format(message), file=sys.stderr)
+            return 2
+        if not entries:
+            print("lore: no entries in input", file=sys.stderr)
+            return 3
+    repository = build_repository(Config.from_env())
+    try:
+        if repository.get_character(args.character) is None:
+            print("error: character not found", file=sys.stderr)
+            return 2
+        if args.from_character is not None:
+            if args.from_character == args.character:
+                print(
+                    "error: source and target characters are equal",
+                    file=sys.stderr,
+                )
+                return 2
+            if repository.get_character(args.from_character) is None:
+                print("error: character not found", file=sys.stderr)
+                return 2
+            source = repository.list_lore_entries(args.from_character)
+            try:
+                entries = entries_from_lorebook(
+                    lorebook_document(args.from_character, source)
+                )
+            except (TypeError, ValueError) as error:
+                message = " ".join(str(error).split())
+                print("error: {}".format(message), file=sys.stderr)
+                return 2
+            if not entries:
+                print("lore: no entries in input", file=sys.stderr)
+                return 3
+        repository.save_lore_entries(args.character, entries)
+    finally:
+        repository.close()
+    print("imported {} entries into {}".format(len(entries), args.character))
+    return 0
+
+
 def _lore_test(args: argparse.Namespace) -> int:
     """Print stored lore activation for one text; never builds a prompt (#31)."""
 
@@ -6443,6 +6589,21 @@ def build_parser() -> argparse.ArgumentParser:
     lore_test_parser.add_argument("--character", required=True)
     lore_test_parser.add_argument("--text", required=True)
     lore_test_parser.add_argument("--json", action="store_true")
+    lore_export_parser = lore_sub.add_parser(
+        "export", help="print one character's lorebook as portable JSON"
+    )
+    lore_export_parser.add_argument("--character", required=True)
+    lore_export_parser.add_argument(
+        "--output", default=None, help="write atomically to this path instead"
+    )
+    lore_import_parser = lore_sub.add_parser(
+        "import", help="replace one character's lore from a file or another character"
+    )
+    lore_import_parser.add_argument("--character", required=True)
+    lore_import_parser.add_argument(
+        "--file", default=None, help="lorebook JSON path, or - for stdin"
+    )
+    lore_import_parser.add_argument("--from-character", dest="from_character", default=None)
 
     keys_parser = subparsers.add_parser(
         "keys",
@@ -7099,6 +7260,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "lore":
         if args.action == "test":
             return _lore_test(args)
+        if args.action == "export":
+            return _lore_export(args)
+        if args.action == "import":
+            return _lore_import(args)
         _subparser(parser, "lore").print_help()
         return 2
 

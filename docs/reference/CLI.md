@@ -854,6 +854,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--text`
 - `--json`
 
+## lares lore export
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--output`: write atomically to this path instead
+
+## lares lore import
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--file`: lorebook JSON path, or - for stdin
+- `--from-character`
+
 ## lares keys
 
 - `-h, --help`: show this help message and exit
