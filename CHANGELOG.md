@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **ANN index builds run as background jobs with progress and safe abort (#16,
+  #871)**: `lares db reindex --index --background` enqueues
+  `embedding.index_build` and prints its id (JSON adds `index_job: {id, stage,
+  index}`); without `--index` it exits 2. Pending/running builds deduplicate on
+  `(dimension, tenant_id, kind)`; payload tracks `stage`/`progress`/
+  `abort_requested`. `jobs show`/`jobs abort` inspect and cooperatively abort
+  (exit 2 for other job types; only `created: true` is dropped); failures mark
+  stage failed and dead-letter after one attempt.
 - **Adaptive pgvector `ef_search` escalation (#869, #873, #16)**:
   `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` (default 200) is the ceiling for
   `lares embeddings verify --adaptive`. Each sampled pgvector query starts at

@@ -3894,6 +3894,22 @@ class Repository(Protocol):
         """
         ...
 
+    def update_job_payload(
+        self, job_id: str, payload: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]: ...
+
+    def patch_job_payload(
+        self, job_id: str, patch: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge ``patch`` into the stored payload atomically (#871)."""
+        ...
+
+    def renew_job_lease(
+        self, job_id: str, now: Optional[float] = None
+    ) -> bool:
+        """Refresh ``locked_at`` on a running job so recovery skips it (#871)."""
+        ...
+
     def retire_dead_job(
         self,
         job_id: str,
@@ -4024,6 +4040,9 @@ class Repository(Protocol):
         ef_construction: int = 64,
         ef_search: int = 40,
     ) -> Dict[str, Any]: ...
+    def drop_embedding_index(
+        self, index_name: str, *, concurrent: bool = True
+    ) -> bool: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
     def save_lore_entries(
@@ -6698,6 +6717,33 @@ class InMemoryRepository(
                 return None
             return copy.deepcopy(job)
 
+    def update_job_payload(self, job_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None:
+                return None
+            job["payload"], job["updated_at"] = copy.deepcopy(payload), time.time()
+            return copy.deepcopy(job)
+
+    def patch_job_payload(self, job_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None:
+                return None
+            merged = dict(job.get("payload") or {})
+            merged.update(copy.deepcopy(patch))
+            job["payload"], job["updated_at"] = merged, time.time()
+            return copy.deepcopy(job)
+
+    def renew_job_lease(self, job_id: str, now: Optional[float] = None) -> bool:
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None or job.get("status") != "running":
+                return False
+            stamp = time.time() if now is None else float(now)
+            job["locked_at"] = job["updated_at"] = stamp
+            return True
+
     def retire_dead_job(
         self,
         job_id: str,
@@ -7588,6 +7634,9 @@ class InMemoryRepository(
             "rebuilt": False,
             "reason": "exact scan; no ANN index",
         }
+
+    def drop_embedding_index(self, index_name: str, *, concurrent: bool = True) -> bool:
+        return False
 
     # ------------------------------------------------------------------- lore
     def save_lore_entries(
@@ -12480,6 +12529,47 @@ class SqliteRepository(
             return None
         return job
 
+    def update_job_payload(self, job_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self._fetchone(
+                "SELECT id FROM jobs WHERE id = ?", (str(job_id),)
+            ) is None:
+                return None
+            self._execute(
+                "UPDATE jobs SET payload = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(payload, ensure_ascii=False), time.time(), str(job_id)),
+            )
+            return self.get_job(str(job_id))
+
+    def patch_job_payload(self, job_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not patch:
+            return self.get_job(str(job_id))
+        # One json_set statement per write: a concurrent abort and a stage
+        # transition both merge into the stored object, so neither clobbers
+        # the other's key (#871).
+        pairs = []
+        params: List[Any] = []
+        for key, value in patch.items():
+            pairs.append("?, json(?)")
+            params.extend((f'$."{str(key).replace(chr(34), "")}"',
+                           json.dumps(value, ensure_ascii=False)))
+        with self._lock:
+            changed = self._execute_count(
+                "UPDATE jobs SET payload = json_set(payload, "
+                + ", ".join(pairs) + "), updated_at = ? WHERE id = ?",
+                (*params, time.time(), str(job_id)),
+            )
+        return self.get_job(str(job_id)) if changed else None
+
+    def renew_job_lease(self, job_id: str, now: Optional[float] = None) -> bool:
+        stamp = time.time() if now is None else float(now)
+        with self._lock:
+            return self._execute_count(
+                "UPDATE jobs SET locked_at = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'running'",
+                (stamp, stamp, str(job_id)),
+            ) > 0
+
     def retire_dead_job(
         self,
         job_id: str,
@@ -13422,6 +13512,11 @@ class SqliteRepository(
             "rebuilt": False,
             "reason": "exact scan; no ANN index",
         }
+
+    def drop_embedding_index(
+        self, index_name: str, *, concurrent: bool = True
+    ) -> bool:
+        return False
 
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         ids = list(dict.fromkeys(memory_ids))
