@@ -845,7 +845,7 @@ kubectl create secret generic lares-secrets \
   --from-literal=database-url='postgresql://lares:...' \
   --from-literal=auth-secret="$(openssl rand -hex 32)"
 helm upgrade --install lares deploy/helm/lares \
-  --set image.tag=0.1.0 \
+  --set image.tag=v0.2.0 \
   --set existingSecret=lares-secrets
 ```
 
