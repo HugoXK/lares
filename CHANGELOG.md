@@ -1,11 +1,19 @@
 # Changelog
 
-## 0.1.0 — in development
+## 0.2.0 — 2026-12-21
 
-The first public release will be `0.1.0`. Until then this section is the working
-record.
+The second public release: everything that landed on `main` after `v0.1.0`
+(2026-12-04). The record runs newest first.
 
-- **Adaptive pgvector `ef_search` escalation (#869, #16)**:
+- **ANN index builds run as background jobs with progress and safe abort (#16,
+  #871)**: `lares db reindex --index --background` enqueues
+  `embedding.index_build` and prints its id (JSON adds `index_job: {id, stage,
+  index}`); without `--index` it exits 2. Pending/running builds deduplicate on
+  `(dimension, tenant_id, kind)`; payload tracks `stage`/`progress`/
+  `abort_requested`. `jobs show`/`jobs abort` inspect and cooperatively abort
+  (exit 2 for other job types; only `created: true` is dropped); failures mark
+  stage failed and dead-letter after one attempt.
+- **Adaptive pgvector `ef_search` escalation (#869, #873, #16)**:
   `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` (default 200) is the ceiling for
   `lares embeddings verify --adaptive`. Each sampled pgvector query starts at
   `--ef-search` (default the configured `LARES_EMBEDDING_HNSW_EF_SEARCH`) and
@@ -15,7 +23,9 @@ record.
   keeps its existing values, and SQLite/in-memory never retry. The repository
   port's `exact_embedding_scan(..., ef_search=...)` applies an explicit
   transaction-local `SET LOCAL hnsw.ef_search` on pgvector, while `None` keeps
-  the configured value; `audit embeddings` is unchanged.
+  the configured value; `audit embeddings` is unchanged. The two CLI width
+  overrides require `--adaptive`; without it, `embeddings verify` exits `2`
+  naming the flag.
 
 - **A large tenant can build its own partial ANN index (#860)**: `lares db reindex --tenant t1 --index` creates `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>`, filtered `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`, so that tenant's vectors do not share the global index; `--index` without `--tenant` still builds the global per-dimension index. The tenant id is escaped and an empty one is refused; the adapter's validity check and invalid-index drop use the tenant-named index only, so the global and other tenants' indexes are untouched. SQLite and the in-memory store still report `mode: json` with `created: false` and never claim an ANN. The choice is the operator's: no row-count threshold and no automatic planner heuristic; OPERATIONS shows the `EXPLAIN` check.
 - **The embedding index has an audit view (#861, #16)**: `lares audit
@@ -1270,16 +1280,6 @@ record.
   redacting repr, and parses SSE with `[DONE]`, multi-line data, and
   `Last-Event-ID` resume. The TypeScript SDK, publishing, and
   `Idempotency-Key` passthrough stay deferred.
-- **Core**: dependency-free persona compiler, causal memory, branch
-  fork/rollback, proactive utility, safety gates, and persistent Lar state.
-- **Ledger repair (#8, P06f)**: `lares db repair` is a dry run by default and
-  exits `3` when drift exists. It opens the database read-only and refuses an
-  absent path rather than creating one, so the report never migrates what it
-  reports on (#339). `--apply` writes only a missing row below the highest
-  recorded version or a checksum this code previously shipped. A step above
-  the recorded head is reported as pending for `db migrate`, never fabricated.
-  Unknown versions and never-shipped digests are unrepairable and exit `1`
-  naming the owning line in `lares/migrations.py`.
 
 - **Webhooks v2 (#53)**: schema v14 adds `webhook_endpoints` and
   `webhook_deliveries` on every adapter. Events fan out through the durable
@@ -1305,52 +1305,6 @@ record.
   oversized lines return typed JSON-RPC errors without killing the process.
   Streamable HTTP and prompts/completions are deferred.
 
-- **dsh plugin (#50)**: `plugins/dsh-plugin-lares` is wired against a real
-  `lares serve`: `relic_search` reads scored relics from `POST /v1/retrieve`,
-  `relic_write` uses the provenance-checked `POST /v1/characters/:id/memories`
-  (a missing `source_turn_id` is a `400`), and `persona_render` returns the
-  exact prompt plus its SHA-256. `ctx.systemPrompt` gains a stable
-  `lares.persona` section with a budgeted `## Relics` block truncated on relic
-  boundaries, and `agent/pre-step` screens each turn through
-  `POST /v1/safety/screen`, refusing blocked input and refreshing relics on
-  allow. Every call sends a deterministic `X-Lares-Trace-Id` derived from the
-  session and turn; the service now accepts that header (a valid 32-hex value
-  becomes the request trace id with a fresh span, invalid values are ignored,
-  and `LARES_TRACE_ENABLED=0` neither reads nor emits it). The bridge maps
-  401/429/5xx to typed tool errors carrying only the key prefix, and
-  `test/e2e.test.mjs` starts the real service and commits its transcript.
-  `canon_check`, `ctx.jobs`, `llm/stream`, and session replay stay deferred.
-
-- **Generated Python SDK (#54)**: `scripts/gen_sdk.py` renders a stdlib-only
-  client and models package into `sdks/python` from the checked-in
-  `lares/openapi.json`, with a generated `OPERATIONS.md` name map and a
-  spec-version/SHA-256 header on every file. `python3 scripts/gen_sdk.py
-  --check` fails on a missing, stale, or hand-edited file; a new `sdk` CI job
-  and `make sdk-check` run it. The client covers every generated operation,
-  follows `next_cursor` with a hard page cap, retries only idempotent methods
-  with `Retry-After` and jittered backoff, carries typed errors with a
-  redacting repr, and parses SSE with `[DONE]`, multi-line data, and
-  `Last-Event-ID` resume. The TypeScript SDK, publishing, and
-  `Idempotency-Key` passthrough stay deferred.
-- **Age assurance (#45)**: `lares.age` adds the `AgeAssurance` port (offline
-  `NullProvider` answers `unknown`) and a fail-closed gate: only an unexpired
-  `verified_adult` at the region's `required_level` opens adult features; every
-  other outcome enforces the teen pack and never deletes the account. The
-  versioned `lares/policies/age_matrix.json` maps an unknown region to the
-  composed strictest pair. A verification is one `age_verification` event
-  holding `{user_id, result, method, evidence_sha256, verified_at, expires_at,
-  min_age, matrix_version}` - no evidence, birth date, or name. `Policy(teen)` forces the sexual screen on,
-  labels `teen`, and widens proactive quiet to 21:00-08:00; `teen=False` is
-  byte-identical to today.
-- **Release boundary (#331)**: `release` no longer needs `publish-pypi` — a refused upload could skip `gh release create` and freeze the release
-  planner on an `unreleased-tag` that never resolves. The workflow now
-  builds the Release from `build`/`attest`/`sign` alone and reports the PyPI
-  outcome in a `report-pypi` job's run summary, so a failure is visible and
-  not fatal. Stability is decided by the ref class (`GITHUB_REF_TYPE == tag`
-  and `GITHUB_REF` on `refs/tags/vX.Y.Z`) and never by `github.ref_name` or a
-  dispatch `version`; a dispatch may retry a tag only when `inputs.version`
-  equals that ref, and `gh release create` uses `--verify-tag` on the ref name.
-  `scripts/check_release_workflow.py` pins the boundary.
 - **Evidence gate gets its key (#349 follow-up)**: the `evidence` job now
   passes `LARES_EVIDENCE_KEY` from repository secrets; without it every PR
   closing an `audit:required` issue failed on `key` before reaching a bundle.
@@ -1370,6 +1324,71 @@ record.
   `scripts/check_evidence_bundle.py` is the CI shell. It no-ops for PRs that
   close no audited issue, and fails naming `bundle`/`commit`/`labels` when it
   cannot pass them.
+
+- **MCP tool provenance (P03 slice 3, #5)**: an MCP `tools/call` is now its own
+  trace row. `mcp.request` is the root, `tool.call` is its child, and the
+  retrieval or write the tool performs through the service layer is a child of
+  the tool span. A caller may send a W3C `traceparent` beside `arguments` or in
+  `_meta` to join its own trace; the result returns `_meta.trace_id`,
+  `_meta.span_id`, `_meta.turn_id`, and `_meta.traceparent`. The `tool.call`
+  span carries the tool name, sorted argument keys, a SHA-256 argument digest,
+  and a bounded `key=value` preview passed through the same redactor as
+  prompts; raw arguments are never stored, and `tool.argument_preview` stays
+  local because it is not in the default OTLP allowlist. `lares audit traces`
+  counts tool rows under `tool_calls` so they no longer read as orphaned chat
+  turns. A tracing or exporter failure leaves the tool result and local trace
+  intact; an exporter factory that cannot start is disabled, not fatal.
+
+- **Memory controls (P17, #20)**: bulk patch/delete previews the matched set and
+  a signed, content-pinned confirmation token (`300s`); execute never re-runs
+  the filter and reports applied/conflict/not_found/failed per id. Soft deletes
+  write a 24-hour tombstone with one undo token per batch; `POST
+  /v1/memories/undo` restores the exact prior state, and maintenance hard-deletes
+  expired tombstones. `POST /v1/memories/forget-topic` previews a scored topic
+  cluster (token overlap plus stored embeddings, threshold `0.34`) and deletes
+  only the confirmed ids. Do-not-remember patterns are normalized, bounded, and
+  checked at write admission so a blocked candidate is never written or allowed
+  to supersede a preference; the audit event carries rule ids and text hashes,
+  never the text. `memory_patterns` is an additive tenant/user table on
+  InMemory, SQLite, and Postgres, covered by DSAR erase/export, and
+  `lares audit memory --user ...` plus `lares bench --suite controls` expose the
+  control history and the precision/undo gate.
+
+## 0.1.0 — 2026-12-04
+
+The first public release.
+
+- **Core**: dependency-free persona compiler, causal memory, branch
+  fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Ledger repair (#8, P06f)**: `lares db repair` is a dry run by default and
+  exits `3` when drift exists. It opens the database read-only and refuses an
+  absent path rather than creating one, so the report never migrates what it
+  reports on (#339). `--apply` writes only a missing row below the highest
+  recorded version or a checksum this code previously shipped. A step above
+  the recorded head is reported as pending for `db migrate`, never fabricated.
+  Unknown versions and never-shipped digests are unrepairable and exit `1`
+  naming the owning line in `lares/migrations.py`.
+
+- **Age assurance (#45)**: `lares.age` adds the `AgeAssurance` port (offline
+  `NullProvider` answers `unknown`) and a fail-closed gate: only an unexpired
+  `verified_adult` at the region's `required_level` opens adult features; every
+  other outcome enforces the teen pack and never deletes the account. The
+  versioned `lares/policies/age_matrix.json` maps an unknown region to the
+  composed strictest pair. A verification is one `age_verification` event
+  holding `{user_id, result, method, evidence_sha256, verified_at, expires_at,
+  min_age, matrix_version}` - no evidence, birth date, or name. `Policy(teen)` forces the sexual screen on,
+  labels `teen`, and widens proactive quiet to 21:00-08:00; `teen=False` is
+  byte-identical to today.
+- **Release boundary (#331)**: `release` no longer needs `publish-pypi` — a refused upload could skip `gh release create` and freeze the release
+  planner on an `unreleased-tag` that never resolves. The workflow now
+  builds the Release from `build`/`attest`/`sign` alone and reports the PyPI
+  outcome in a `report-pypi` job's run summary, so a failure is visible and
+  not fatal. Stability is decided by the ref class (`GITHUB_REF_TYPE == tag`
+  and `GITHUB_REF` on `refs/tags/vX.Y.Z`) and never by `github.ref_name` or a
+  dispatch `version`; a dispatch may retry a tag only when `inputs.version`
+  equals that ref, and `gh release create` uses `--verify-tag` on the ref name.
+  `scripts/check_release_workflow.py` pins the boundary.
+
 - **Signed evidence bundles (#328)**: `lares evidence create` writes
   `bundle.json`/`bundle.sig` pinning a feature, a commit, a config hash,
   before/after metrics, the replay command and the known limitations;
@@ -1536,19 +1555,7 @@ record.
   `LARES_TRACE_ENABLED=0` also stops `http.request` collection and the response
   `Traceparent`, not only chat turns. Durable extraction jobs carry `traceparent` so a worker joins
   the originating trace without a live context.
-- **MCP tool provenance (P03 slice 3, #5)**: an MCP `tools/call` is now its own
-  trace row. `mcp.request` is the root, `tool.call` is its child, and the
-  retrieval or write the tool performs through the service layer is a child of
-  the tool span. A caller may send a W3C `traceparent` beside `arguments` or in
-  `_meta` to join its own trace; the result returns `_meta.trace_id`,
-  `_meta.span_id`, `_meta.turn_id`, and `_meta.traceparent`. The `tool.call`
-  span carries the tool name, sorted argument keys, a SHA-256 argument digest,
-  and a bounded `key=value` preview passed through the same redactor as
-  prompts; raw arguments are never stored, and `tool.argument_preview` stays
-  local because it is not in the default OTLP allowlist. `lares audit traces`
-  counts tool rows under `tool_calls` so they no longer read as orphaned chat
-  turns. A tracing or exporter failure leaves the tool result and local trace
-  intact; an exporter factory that cannot start is disabled, not fatal.
+
 - **Retrieval inspection (P16, #18)**: every chat turn writes one bounded
   `turn_retrievals` snapshot with every ranked candidate, the score breakdown
   (`jaccard`, `dense`, `graph`, `importance`, `recency`, `trust`, weights,
@@ -1561,20 +1568,7 @@ record.
   by the normal retention pass, and covered by DSAR erase/export and the shared
   InMemory/SQLite/Postgres repository contract. A snapshot write failure emits
   `lares_retrieval_dropped_total` and never fails a chat turn.
-- **Memory controls (P17, #20)**: bulk patch/delete previews the matched set and
-  a signed, content-pinned confirmation token (`300s`); execute never re-runs
-  the filter and reports applied/conflict/not_found/failed per id. Soft deletes
-  write a 24-hour tombstone with one undo token per batch; `POST
-  /v1/memories/undo` restores the exact prior state, and maintenance hard-deletes
-  expired tombstones. `POST /v1/memories/forget-topic` previews a scored topic
-  cluster (token overlap plus stored embeddings, threshold `0.34`) and deletes
-  only the confirmed ids. Do-not-remember patterns are normalized, bounded, and
-  checked at write admission so a blocked candidate is never written or allowed
-  to supersede a preference; the audit event carries rule ids and text hashes,
-  never the text. `memory_patterns` is an additive tenant/user table on
-  InMemory, SQLite, and Postgres, covered by DSAR erase/export, and
-  `lares audit memory --user ...` plus `lares bench --suite controls` expose the
-  control history and the precision/undo gate.
+
 - **Auth**: static bearer token and HMAC-signed session tokens; issuance
   requires an authenticated principal and cannot widen tenant, subject, or role
   authority.
