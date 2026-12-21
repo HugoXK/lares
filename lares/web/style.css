@@ -913,7 +913,8 @@ body:has(#room-active:not([hidden])) { --edge: 28px; }
   .mobile-nav { display: flex; }
   .relics.expanded { display: block; position: fixed; inset: 0; z-index: 20; overflow-y: auto; }
   .back { display: block; margin: 0 0 18px; font-size: 15px; }
-  #panel-status:not(:empty) { display: block; position: sticky; bottom: 0; background: var(--plaster); padding: 14px; }
+  #panel-status:not(:empty) { display: block; margin-top: 16px; background: var(--plaster); padding: 14px; }
+  #inspector:has(#profile:not([hidden])) #panel-status { display: none; }
   body:has(.expanded) { overflow: hidden; }
 }
 @media(max-width:760px) {
