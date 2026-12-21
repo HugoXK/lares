@@ -4025,7 +4025,8 @@ class Repository(Protocol):
         self, memory_ids: Sequence[str], model: Optional[str] = None
     ) -> Dict[str, List[float]]: ...
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str,
+        ef_search: Optional[int] = None,
     ) -> List[Dict[str, Any]]: ...
     def ensure_embedding_index(
         self,
@@ -7598,7 +7599,8 @@ class InMemoryRepository(
             self.embeddings.pop(memory_id, None)
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str,
+        ef_search: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         rows = [
             (memory_id, stored["vector"])
@@ -13462,7 +13464,8 @@ class SqliteRepository(
         return result
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str,
+        ef_search: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         rows = self._fetchall(
             "SELECT e.memory_id AS memory_id, e.vector AS vector "

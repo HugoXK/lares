@@ -187,6 +187,9 @@ Lares — agent-native companions that remember.
 - `--sample`
 - `--k`
 - `--min-recall`
+- `--adaptive`: raise ef_search for a sampled query until it meets --min-recall
+- `--ef-search`
+- `--ef-search-max`
 - `--json`
 
 ## lares doctor
@@ -866,6 +869,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--character`
 - `--text`
 - `--json`
+
+## lares lore export
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--output`: write atomically to this path instead
+
+## lares lore import
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--file`: lorebook JSON path, or - for stdin
+- `--from-character`
 
 ## lares keys
 

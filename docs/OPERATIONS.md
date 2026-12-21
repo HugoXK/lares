@@ -93,6 +93,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_EMBEDDING_HNSW_M` | `16` | pgvector HNSW build `m`; integer, used by `db reindex --index` (2..100) |
 | `LARES_EMBEDDING_HNSW_EF_CONSTRUCTION` | `64` | pgvector HNSW build `ef_construction`; integer (4..1000) |
 | `LARES_EMBEDDING_HNSW_EF_SEARCH` | `40` | pgvector query `ef_search`; applied per scan in the query transaction |
+| `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` | `200` | ceiling for adaptive escalation in `embeddings verify --adaptive`; must be >= `EF_SEARCH` |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
@@ -1157,7 +1158,9 @@ The DDL above uses the default build knobs. `LARES_EMBEDDING_HNSW_M` and
 next `--index` run; IVFFlat ignores both. `LARES_EMBEDDING_HNSW_EF_SEARCH` is
 applied as `SET LOCAL hnsw.ef_search = <n>` in the same transaction as each
 pgvector `<=>` scan, so it is transaction-scoped and cannot leak to the next
-query on a pooled connection. All three must be positive integers;
+query on a pooled connection. `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` is the
+adaptive ceiling used by `embeddings verify --adaptive` below; it must be at
+least `LARES_EMBEDDING_HNSW_EF_SEARCH`. All four must be positive integers;
 `Config.from_env()` fails startup naming the variable otherwise. The HNSW
 builder also refuses `m` outside 2..100 and `ef_construction` outside 4..1000.
 
@@ -1260,7 +1263,21 @@ lares embeddings verify                       # every tenant, sample 100, k 10
 lares embeddings verify --tenant t1 --sample 500 --k 20
 lares embeddings verify --json                # machine-readable report
 lares embeddings verify --min-recall 0.98     # exit 1 below the gate
+lares embeddings verify --adaptive            # raise ef_search until recall meets the target
+lares embeddings verify --adaptive --ef-search 20 --ef-search-max 160
 ```
+
+`--adaptive` changes the measurement into a search for the smallest query
+width that reaches `--min-recall`: each sampled query starts at `--ef-search`
+(default `LARES_EMBEDDING_HNSW_EF_SEARCH`) and doubles, capped at
+`--ef-search-max` (default `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX`), retrying until
+the target is met or the ceiling is reached and keeping the best attempt. A
+report adds per-tenant `ef_search_base`, `ef_search_used` (the highest value
+any sampled query needed) and `escalations` (sampled queries retried at least
+once), plus a top-level `adaptive` flag. Non-pgvector adapters never retry, and
+the default non-adaptive mode leaves the existing metrics unchanged. Passing
+`--ef-search-max` at or below `--ef-search` exits `2`. The audit view keeps its
+current fixed-query behavior.
 
 On SQLite and the in-memory store both paths are the same scan by
 construction, and the report still runs and returns `recall: 1.0`, so parity is

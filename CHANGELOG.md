@@ -13,6 +13,18 @@ record.
   `abort_requested`. `jobs show`/`jobs abort` inspect and cooperatively abort
   (exit 2 for other job types; only `created: true` is dropped); failures mark
   stage failed and dead-letter after one attempt.
+- **Adaptive pgvector `ef_search` escalation (#869, #16)**:
+  `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` (default 200) is the ceiling for
+  `lares embeddings verify --adaptive`. Each sampled pgvector query starts at
+  `--ef-search` (default the configured `LARES_EMBEDDING_HNSW_EF_SEARCH`) and
+  doubles, capped at the ceiling, until recall meets `--min-recall`, keeping the
+  best attempt. The report adds per-tenant `ef_search_base`, `ef_search_used`
+  and `escalations` plus a top-level `adaptive`; the default non-adaptive output
+  keeps its existing values, and SQLite/in-memory never retry. The repository
+  port's `exact_embedding_scan(..., ef_search=...)` applies an explicit
+  transaction-local `SET LOCAL hnsw.ef_search` on pgvector, while `None` keeps
+  the configured value; `audit embeddings` is unchanged.
+
 - **A large tenant can build its own partial ANN index (#860)**: `lares db reindex --tenant t1 --index` creates `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>`, filtered `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`, so that tenant's vectors do not share the global index; `--index` without `--tenant` still builds the global per-dimension index. The tenant id is escaped and an empty one is refused; the adapter's validity check and invalid-index drop use the tenant-named index only, so the global and other tenants' indexes are untouched. SQLite and the in-memory store still report `mode: json` with `created: false` and never claim an ANN. The choice is the operator's: no row-count threshold and no automatic planner heuristic; OPERATIONS shows the `EXPLAIN` check.
 - **The embedding index has an audit view (#861, #16)**: `lares audit
   embeddings` reports the model, index mode, vector dimension and coverage of

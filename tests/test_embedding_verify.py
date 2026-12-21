@@ -68,6 +68,127 @@ class DropBestResult:
         return rows[:1] + rows[2:]
 
 
+class AdaptiveRepo:
+    """A fake pgvector adapter whose ANN misses the neighbour below a threshold."""
+
+    rows = {"a": [1.0, 0.0, 0.0, 0.0], "b": [0.0, 1.0, 0.0, 0.0]}
+
+    def __init__(self, mode="pgvector", threshold=4, configured=None):
+        self.mode = mode
+        self.threshold = threshold
+        self.ef_searches = []
+        if configured is not None:
+            self._embedding_hnsw_ef_search = configured
+
+    def embedding_index_mode(self):
+        return self.mode
+
+    def list_data_tenants(self):
+        return ["t1"]
+
+    def list_memories(self, include_all=False, tenant_id=None):
+        return [type("Row", (), {"id": ident})() for ident in self.rows]
+
+    def get_embeddings(self, ids, model=None):
+        return {ident: self.rows[ident] for ident in ids}
+
+    def exact_embedding_scan(self, tenant_id, vector, k, *, model, ef_search=None):
+        self.ef_searches.append(ef_search)
+        ranked = sorted(
+            self.rows,
+            key=lambda ident: -sum(
+                left * right for left, right in zip(self.rows[ident], vector)
+            ),
+        )
+        if self.mode == "pgvector" and ef_search is not None and ef_search < self.threshold:
+            ranked = ranked[:1]
+        return [{"memory_id": ident, "score": 0.0} for ident in ranked[:k]]
+
+
+class AdaptiveApp:
+    def __init__(self, repo):
+        self.embedding_provider = FixedProvider()
+        self.repo = repo
+
+
+class AdaptiveEfSearchTests(unittest.TestCase):
+    def test_escalates_to_the_first_attempt_that_meets_the_target(self):
+        repo = AdaptiveRepo()
+        report = verify_embeddings(
+            AdaptiveApp(repo), sample=2, k=1, adaptive=True,
+            ef_search=1, ef_search_max=8, min_recall=0.95,
+        )
+        row = report["tenants"][0]
+        self.assertEqual(
+            (
+                report["adaptive"],
+                report["recall"],
+                row["ef_search_base"],
+                row["ef_search_used"],
+                row["escalations"],
+            ),
+            (True, 1.0, 1, 4, 2),
+        )
+        self.assertEqual(
+            [repo.ef_searches.count(value) for value in (1, 2, 4)], [2, 2, 2]
+        )
+
+    def test_stops_at_the_ceiling_when_recall_stays_low(self):
+        repo = AdaptiveRepo()
+        report = verify_embeddings(
+            AdaptiveApp(repo), sample=2, k=1, adaptive=True,
+            ef_search=1, ef_search_max=2, min_recall=0.95,
+        )
+        row = report["tenants"][0]
+        self.assertEqual(
+            (row["escalations"], row["ef_search_used"], report["recall"]),
+            (2, 2, 0.0),
+        )
+        self.assertNotIn(4, repo.ef_searches)
+
+    def test_a_non_pgvector_verify_never_retries(self):
+        repo = AdaptiveRepo(mode="json")
+        report = verify_embeddings(
+            AdaptiveApp(repo), sample=2, k=1, adaptive=True,
+            ef_search=1, ef_search_max=8,
+        )
+        row = report["tenants"][0]
+        self.assertEqual(
+            (len(repo.ef_searches), set(repo.ef_searches)), (2, {None})
+        )
+        self.assertEqual(
+            (
+                row["escalations"],
+                row["ef_search_base"],
+                row["ef_search_used"],
+                report["recall"],
+            ),
+            (0, 1, 1, 1.0),
+        )
+
+    def test_the_adapter_configured_ef_search_is_the_default_base(self):
+        repo = AdaptiveRepo(configured=7)
+        report = verify_embeddings(
+            AdaptiveApp(repo), sample=2, k=1, adaptive=True, ef_search_max=8
+        )
+        row = report["tenants"][0]
+        self.assertEqual(
+            (row["ef_search_base"], row["ef_search_used"], row["escalations"]),
+            (7, 7, 0),
+        )
+
+    def test_default_verify_still_reports_unchanged_metrics(self):
+        repo = AdaptiveRepo(mode="json")
+        report = verify_embeddings(AdaptiveApp(repo), sample=2, k=1)
+        row = report["tenants"][0]
+        self.assertFalse(report["adaptive"])
+        self.assertEqual(
+            (row["escalations"], row["ef_search_used"], report["recall"]),
+            (0, row["ef_search_base"], 1.0),
+        )
+        self.assertEqual(set(repo.ef_searches), {None})
+
+
 class VerifyReportTests(unittest.TestCase):
     def test_exact_mode_reports_full_recall_and_latency(self):
         app = seeded()
@@ -183,6 +304,16 @@ class SoftDeletedRowTests(unittest.TestCase):
         self.addCleanup(repository.close)
         self._check(repository)
 
+    def test_the_local_adapters_ignore_an_ef_search_override(self):
+        app = seeded(3)
+        vector = app.embedding_provider.embed(["probe"])[0]
+        self.assertEqual(
+            app.repo.exact_embedding_scan(
+                "default", vector, 3, model="model-a", ef_search=99
+            ),
+            app.repo.exact_embedding_scan("default", vector, 3, model="model-a"),
+        )
+
     def test_a_lone_vector_is_not_counted_as_a_recall_hit(self):
         app = App(
             embedding_provider=FixedProvider(),
@@ -227,6 +358,55 @@ class VerifyCliTests(unittest.TestCase):
     def test_invalid_arguments_exit_two(self):
         self.assertEqual(self._run(["--k", "0"])[0], 2)
         self.assertEqual(self._run(["--sample", "-1"])[0], 2)
+
+    def test_adaptive_flag_is_reported_on_no_data(self):
+        code, output = self._run(["--adaptive", "--json"])
+        self.assertEqual((code, json.loads(output)["adaptive"]), (0, True))
+
+    def test_invalid_adaptive_bounds_exit_two(self):
+        self.assertEqual(
+            self._run(["--ef-search", "8", "--ef-search-max", "8"])[0], 2
+        )
+        self.assertEqual(
+            self._run(["--adaptive", "--ef-search", "8", "--ef-search-max", "7"])[0],
+            2,
+        )
+
+    def test_adaptive_forwards_the_configured_base_and_max(self):
+        repo = type("Repo", (), {"close": lambda self: None})()
+        app = type("App", (), {"repo": repo})()
+        report = {
+            "model": "m",
+            "index_mode": "json",
+            "k": 1,
+            "tenants": [],
+            "status": "no_data",
+            "recall": None,
+            "adaptive": True,
+        }
+        out = io.StringIO()
+        env = {
+            "LARES_EMBEDDING_HNSW_EF_SEARCH": "7",
+            "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX": "70",
+        }
+        with patch.dict(os.environ, env, clear=False), \
+                patch("lares.factory.build_app", return_value=app), \
+                patch(
+                    "lares.embedding_verify.verify_embeddings", return_value=report
+                ) as verify, \
+                contextlib.redirect_stdout(out):
+            code = cli.main(["embeddings", "verify", "--adaptive", "--json"])
+        kwargs = verify.call_args.kwargs
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            (
+                kwargs["ef_search"],
+                kwargs["ef_search_max"],
+                kwargs["adaptive"],
+                kwargs["min_recall"],
+            ),
+            (7, 70, True, 0.95),
+        )
 
 
 class AuditEmbeddingsTests(unittest.TestCase):
