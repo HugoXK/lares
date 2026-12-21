@@ -639,18 +639,6 @@ The second public release: everything that landed on `main` after `v0.1.0`
   custody only: data encryption still needs the AEAD adapter proposed in ADR
   0012, and `DevCipher` remains framing-only.
 
-- **The audit ledger is a schema table with a per-tenant chain in every adapter
-  (#47)**: schema v24 adds `audit_ledger`. `append_audit` validates the
-  caller's half, then allocates the global `seq` and the hash in one serialised
-  step - `BEGIN IMMEDIATE` under SQLite, a per-tenant
-  `pg_advisory_xact_lock` under Postgres, an `RLock` in memory - so two appends
-  cannot fork a tenant's chain, including the first two rows of a tenant with
-  no tail to lock. `iter_audit` filters by sequence range, tenant and limit.
-  `prune_events` never touches the table, pinned by the shared contract test.
-  The events are not wired to it yet; that is the next slice. `lares audit
-  verify` and `lares audit export` provide the read-only CLI over the ledger
-  range.
-
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
   a `DevCipher` that refuses construction without `LARES_INSECURE_KEYS=1`.
@@ -1347,10 +1335,13 @@ The second public release: everything that landed on `main` after `v0.1.0`
 ### Per-change notes
 
 These entries were recorded per change under `changelog.d/` and are folded
-into this section by the release, which empties the ledger. They are listed
-by issue number, not by merge date.
+into this section by the release, which empties the ledger. They are in
+ledger issue order — the fragment files' own numbers — not by merge date.
 
 Already recorded above and therefore not repeated: `738.trace-spans-at-rest.changed.md`.
+`585.ledger-store.changed.md` superseded an older summary of the same slice in
+the running list; that bullet was removed there, and this note's closing
+sentence was corrected to the facts that landed later in the release.
 
 - **The outbox relay honours tenant, type and time filters (#3)**: `claim_outbox_events`, `list_outbox_events`, `replay_outbox_event` and the new `replay_outbox_events` accept a `tenant_id` (blank is rejected) and the readers accept `event_type` / `since`, so one tenant's consumer can never claim or replay another tenant's payload. Storage and queries share one `default` sentinel for an omitted tenant, and `list_outbox_events(all_tenants=True)` is the explicit all-tenant read. `lares events list|dlq|replay` gain `--tenant`, `--type` and `--since`; filtered replay selects pending rows in `(available_at, id)` order, resets only the rows it returns, and still relies on the `(consumer, event_id)` offset for idempotence. `Dispatcher(tenant_id=...)` is now a required constructor argument and forwards the scope to the claim; `lares events dispatch` requires `--tenant` and refuses an unscoped run with `tenant_required`. `Dispatcher(atomic=True)` runs the handler, its offset and row completion in one repository transaction, so a crash mid-handler leaves neither effect nor offset and the redelivery stays exactly-once; an adapter without `durable_transactions` is refused instead of silently downgraded. Migration v21 adds `(tenant_id, type, occurred_at)` and `(tenant_id, available_at)` indexes for the new predicates.
 
@@ -1561,8 +1552,10 @@ Already recorded above and therefore not repeated: `738.trace-spans-at-rest.chan
   tenant-filtered export, whose global sequence has holes by construction,
   while a global range still reports a hole as a deleted row. `iter_audit`
   filters by sequence range, tenant and limit. `prune_events` never touches the
-  table, pinned by the shared contract test. The events are not wired to it yet
-  and no CLI exists; those are the next slices.
+  table, pinned by the shared contract test. The event wiring and the
+  read-only CLI landed later in this release, and the running list above
+  records both; the superseded earlier summary of this slice — which said the
+  ledger was schema v24 — was removed there when this note was folded in.
 
 - **The retention sweep runs on the Postgres adapter too (#47)**:
   `prune_events` and `prune_jobs` were inherited from the SQLite adapter, whose
