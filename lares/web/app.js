@@ -879,6 +879,10 @@ async function loadMemories(branch) {
     if (selection !== state.selection || branch !== state.branch) return;
     state.memories = items;
     renderMemories();
+    /* The hearth count and the home summary are derived from state.memories.
+       Every reload path (initial character load, delete, undo, citation
+       forget) goes through here, so refresh them together. */
+    renderHearth();
   } catch (error) {
     say(roomNote, error.message, { error: true });
   }
@@ -1214,10 +1218,11 @@ async function forgetCitation(citation, button, confirm) {
   } finally {
     state.receiptBusy = false;
   }
-  /* Exactly one refetch per action: the chip, the relic list and the ground
-     coverage all come back from that single read, so a wrong write cannot be
-     papered over by a locally patched chip. */
-  await refreshReceipts();
+  /* The chip, the relic list and the ground coverage are refreshed from the
+     next reads, so a wrong write cannot be papered over by a locally patched
+     chip. Reload the memories too: a forgotten citation changes the active
+     count the hearth and home summary show. */
+  await Promise.all([refreshReceipts(), loadMemories(state.branch)]);
 }
 
 /* A receipt write must not disturb the turn it is read in. A full
@@ -2087,4 +2092,15 @@ document.addEventListener("visibilitychange", async () => {
     resetWorkspace();
   }
 });
+/* Test seam: the console fixture needs the module's real state and handlers to
+   exercise the home summary refresh paths (#889 review). */
+export {
+  state as __testState,
+  selectCharacter as __testSelectCharacter,
+  returnHome as __testReturnHome,
+  loadMemories as __testLoadMemories,
+  deleteMemory as __testDeleteMemory,
+  undoMemory as __testUndoMemory,
+  forgetCitation as __testForgetCitation,
+};
 enter();
