@@ -5,6 +5,12 @@
 The second public release: everything that landed on `main` after `v0.1.0`
 (2026-12-04). The record runs newest first.
 
+- **The published contract carries the release version**: `lares/openapi.json`
+  says `0.2.0`, so the served `/openapi.json`, the generated
+  `docs/reference/API.md`, and the generated Python SDK stamp the version this
+  release actually serves. The Helm chart's `appVersion` becomes `v0.2.0` —
+  the tag format the release workflow publishes — so an install that relies on
+  the default `image.tag` pulls an image that exists.
 - **Adaptive pgvector `ef_search` escalation (#869, #16)**:
   `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` (default 200) is the ceiling for
   `lares embeddings verify --adaptive`. Each sampled pgvector query starts at
