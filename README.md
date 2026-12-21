@@ -632,8 +632,9 @@ the parser into [`docs/reference/CLI.md`](docs/reference/CLI.md).
 All settings are environment variables with safe defaults. The service is
 loopback-first and only reaches a model provider when `LARES_MODEL_BASE_URL` is
 set. A commented template for the common settings lives in
-[`.env.example`](.env.example); every variable the service reads, with its
-default and its failure mode, is tabulated in
+[`.env.example`](.env.example); the main deployment settings — auth, model,
+embeddings, memory and maintenance, worlds, media, sealing, and spend — are
+tabulated with their defaults and failure modes in
 [`docs/OPERATIONS.md`](docs/OPERATIONS.md#configuration).
 
 ### Core
