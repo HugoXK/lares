@@ -20,7 +20,10 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TOKEN` | unset | static bearer token (also the MCP bearer token) |
 | `LARES_REQUIRE_API_KEYS` | unset | `1` refuses every authenticated route while `api_keys` is empty (401); any unrecognised value is treated as `1` so a typo fails closed |
 | `LARES_TENANT_ID` | unset | required tenant binding for `lares mcp serve`; never a tool argument |
-| `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
+| `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens. GitHub login requires at least 32 random characters. |
+| `LARES_GITHUB_ORIGIN` | unset | Public HTTPS origin without path. HTTP allowed on loopback for development. |
+| `LARES_GITHUB_CLIENT_ID` | unset | GitHub OAuth App client ID |
+| `LARES_GITHUB_CLIENT_SECRET` | unset | GitHub OAuth App secret, server only |
 | `LARES_SCOPE_WEIGHTS` | unset | JSON object of retrieval scope -> weight, merged over `conversation 1.0, character 1.0, user_profile 0.8, world 0.6`. Every key must be a scope and every weight must satisfy `0 < w <= 1`; anything else raises at startup, so a typo cannot silently rank with the defaults. The ceiling is deliberate: a weight is relative emphasis between scopes, not an absolute score, so raising one scope above 1.0 would mean nothing while making the other three look de-emphasised; lower the scopes you want to demote instead. `App(scope_weights=...)` wins over the variable for that app and is fixed for its lifetime; without it the variable is re-read on each retrieval, so an operator can change the knob without a restart (an invalid value then raises on the read rather than at startup). Ties at equal fused rank, score and creation time fall back to the fixed order conversation > character > user_profile > world, and only then to the memory id. |
 | `LARES_RERANK` | `off` | `off` or `lexical`; reranks only the fused top 20 with a 0.25s budget and falls back to fusion order on any failure |
 | `LARES_MMR_LAMBDA` | unset | `off` or a number in `[0, 1]`; greedy MMR over the fused top 32, where `1` is pure relevance and `0` pure diversity |
@@ -348,6 +351,14 @@ addresses are normalised to their IPv4 form before the bind.
 
 - Static token: set `LARES_TOKEN`, send `Authorization: Bearer <token>`. It is
   an admin principal.
+- GitHub console login is opt-in. Configure all three GitHub settings and the
+  signing secret above. Register `<origin>/auth/github/callback` with GitHub.
+  Exclude OAuth query strings from logs. Preserve Origin, Cookie and
+  X-Lares-Session, disable proxy caching and avoid injected bearer credentials.
+  Reserve `gh_<numeric GitHub ID>` tenants for private member accounts.
+  Use one process. Login flows and sessions live in memory and expire on
+  restart, after ten minutes for pending flows or eight hours for sessions.
+  A shared session store is required before scaling to multiple processes.
 - Sessions: set `LARES_AUTH_SECRET`, then call `POST /v1/auth/session` with an
   already authenticated principal (the static operator token, a valid session,
   or an OIDC token) after your real identity check. The returned token is sent
