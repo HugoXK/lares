@@ -1344,6 +1344,402 @@ The second public release: everything that landed on `main` after `v0.1.0`
   `lares audit memory --user ...` plus `lares bench --suite controls` expose the
   control history and the precision/undo gate.
 
+### Per-change notes
+
+These entries were recorded per change under `changelog.d/` and are folded
+into this section by the release, which empties the ledger. They are listed
+by issue number, not by merge date.
+
+Already recorded above and therefore not repeated: `738.trace-spans-at-rest.changed.md`.
+
+- **The outbox relay honours tenant, type and time filters (#3)**: `claim_outbox_events`, `list_outbox_events`, `replay_outbox_event` and the new `replay_outbox_events` accept a `tenant_id` (blank is rejected) and the readers accept `event_type` / `since`, so one tenant's consumer can never claim or replay another tenant's payload. Storage and queries share one `default` sentinel for an omitted tenant, and `list_outbox_events(all_tenants=True)` is the explicit all-tenant read. `lares events list|dlq|replay` gain `--tenant`, `--type` and `--since`; filtered replay selects pending rows in `(available_at, id)` order, resets only the rows it returns, and still relies on the `(consumer, event_id)` offset for idempotence. `Dispatcher(tenant_id=...)` is now a required constructor argument and forwards the scope to the claim; `lares events dispatch` requires `--tenant` and refuses an unscoped run with `tenant_required`. `Dispatcher(atomic=True)` runs the handler, its offset and row completion in one repository transaction, so a crash mid-handler leaves neither effect nor offset and the redelivery stays exactly-once; an adapter without `durable_transactions` is refused instead of silently downgraded. Migration v21 adds `(tenant_id, type, occurred_at)` and `(tenant_id, available_at)` indexes for the new predicates.
+
+- **A traced turn now produces outbox events and the worker delivers them (#3)**: every audit event written inside a turn trace — starting with `message.user` and `message.assistant` — also writes one pointer-only `webhook.deliver` outbox row in the same repository transaction. The row carries the event id and the subject `user_id`, never the event payload, so no message text reaches the outbox. `App.outbox_handlers()` now registers the fan-out handler, `Worker.tick()` runs one tenant-bound `Dispatcher` per tenant with pending rows and reports an `outbox` count, and `lares events dispatch` works without `--handlers`. The handler re-reads the event and enqueues deliveries with `only_new=True`, so an at-least-once redelivery of one pointer cannot enqueue a second `webhook_delivery` job; a pointer whose event was erased is consumed without delivery. The user message and its event moved into each path's traced block (post, native stream, OpenAI-compatible stream), so `message.user` is emitted exactly once per turn and a refused turn — policy 403 or budget 402 — still writes no message and no event. In-memory `transaction()` now rolls back appended events too, keeping the audit row and its pointer atomic.
+
+- **Memory bench CLI (#24)**: `lares bench memory` (the card's command form) plus `--report PATH`, which archives the JSON report even on a red run, and `LARES_BENCH_MIN`, which sets the single-hop `recall@5` floor from the environment when `--min-recall` is absent.
+
+- **Memory suite intervals (#24)**: every memory-suite category now publishes a Wilson 95% interval beside its point estimate, in `--json` (`categories.<name>.ci`) and in the human report, so a 58-case suite stops reading `1.000` as certainty. Closed-form and seeded, so a report still reproduces byte for byte; the gate is unchanged.
+
+- **Memory suite supersession categories (#24)**: `lares bench --suite memory` now also scores `preference_flip` (a person changes their mind later in the same session) and `contradiction` (a later session asserts a different value for the same key). Both score their own seeded corpus built through the store's real `close_window`, pass only when the current claim is retrieved and the stale one never becomes a candidate, and hold the suite's `passed` flag to `DEFAULT_MIN_SUPERSESSION = 0.75`. The pinned 58-case gate is unchanged.
+
+- **Contradictory canon can be resolved from the console (#25)**:
+  `PATCH /v1/characters/{id}` and the room editor name conflicting rules, remove one, and audit `character_updated`.
+
+- **Canon evaluation traces (#25)**: every canon repair candidate now records
+  a bounded `canon.evaluate` span with the evaluated rule ids, violations,
+  severities, outcome, and rules hash; streamed hard violations record the
+  same evaluation with `streamed=true`.
+
+- **Per-character canon severity (#25)**: cards can set `canon_policy` with
+  `mode: "shadow"` or type/rule-id `overrides`; the policy is validated with
+  the canon, changes `rules_hash` and persona-version `rules_hash`, and keeps
+  shadow violations report-only without repairs or blocks.
+
+- **Persona audit report (#25)**: `lares audit persona --turn <id>` renders
+  the canon rules, rules hash, per-candidate violations and severities,
+  repair attempts, and greeting fallback recorded on a turn trace without
+  reply text; `--tenant`/`LARES_TENANT_ID` scope the read and legacy traces
+  are marked as violations-only.
+
+- **Approved-reply centroid distance (#26)**: added validated, serializable embedding centroids over consented approved voice exemplars with drift threshold scoring and provider/dimension safety checks.
+
+- **Drift bench (#26)**: `lares bench --suite drift` injects out-of-character turns into a character's own voice and reports alarm latency, recall against the card's three-turn window, false alarms over quiet turns, and how long the alarm outlives the drift. Fixed fixtures, offline, model-free; the single-feature creep scenarios the alarm misses are reported as `creep_recall` and listed in `metrics.undetected` rather than hidden.
+
+- **Drift-label calibration (#26)**: added human-label correlation for persona drift with confusion metrics, per-class score distributions, threshold selection and strict validation.
+
+- **Per-character style-drift threshold in the console (#26)**: the room's
+  drift panel reads the persisted report and edits `drift_threshold` through
+  `PATCH /v1/characters/{id}` without resetting the baseline or EWMA.
+
+- **Model-judge trait rubric (#26)**: added multi-sample trait scoring with bounded prompts, validated score parsing and confidence reporting for persona drift evaluation.
+
+- **Voice A/B harness (#27)**: `lares.voice_ab.run_voice_ab(...)` compares a prompt-only arm with an exemplar-augmented arm and reports style, canon and cost deltas, with one auditable `voice_ab` decision per run.
+
+- **The voice state of a Lar is auditable in one command (#27)**: `lares voice
+  audit` prints the exemplar bank (consented and unconsented counts, scene
+  tags), the style profile it produces, and the `voice_exemplars` and
+  `voice_exemplar_promoted` decisions of that character in that tenant. The report scans only that character's newest
+  `DECISION_SCAN_LIMIT` voice decisions and sets `truncated` (plus a stderr
+  scan-cap note) when the window fills.
+
+- **Voice profile and exemplar inspection (#27)**:
+  `lares voice profile --character <id> [--reply TEXT]` prints the seven
+  features over consented exemplars (card fallback) and optionally the
+  `score_style` similarity and top mismatches; `lares voice exemplars
+  --character <id> --scene <tag>` lists consented picks with reason and cost.
+  Both are tenant-scoped, read-only, and escape terminal control characters.
+
+- **Voice exemplars reach an opted-in prompt (#27)**: a chat turn may name a scene;
+  at most three consented rows are injected as delimited untrusted assistant
+  messages within a rendered-token cap, and a tight budget drops them first.
+  Unlisted characters stay prompt-only; replay and audit use the recorded snapshot.
+
+- **An approved turn can be promoted into the voice bank (#27)**: `lares voice
+  promote` copies one stored reply into a character's exemplar bank as a
+  consented `approved` row dated by the turn, refusing another character's
+  turn, a tampered or canary-carrying reply, an empty reply, a colliding id,
+  and any call without a scene tag or `--consent`. Each promotion writes one
+  `voice_exemplar_promoted` decision.
+
+- **Exemplar selection can rank by scene similarity (#27)**: `select_exemplars`
+  takes an optional `embedder`, and `lares voice exemplars --embeddings` (or
+  `LARES_VOICE_SCENE_EMBEDDINGS=true`) ranks by exact scene tag, then by how
+  close each tag is to the scene, then by style and recency. A scene that no
+  tag names now retrieves its nearest scene instead of a style ranking; a
+  provider that fails or answers with the wrong shape exits `2`
+  `embedding_failed`.
+
+- **Persona experiment reports (#28)**: added exposure integrity verification and per-arm exposure/outcome aggregation with weighted-share deltas and strict outcome validation.
+
+- **Bulk persona upgrades (#28)**: `POST /v1/characters/:id/persona/upgrade`
+  previews a signed batch over mismatched pins and applies it atomically; a
+  stale pin returns 409 `preview_stale` with no partial writes, and the batch
+  audits one decision plus one `conversation.persona.upgraded` per switch.
+
+- **Persona versions can be diffed and rolled back from the CLI (#28)**:
+  `lares persona diff --from <v> --to <v>` reports field-level changes (or JSON),
+  and `lares persona rollback --character <id> --to <v>` appends a new version
+  from the old spec with `rollback:<id>` provenance and records a
+  `persona_rollback` decision visible through `lares audit decisions`.
+
+- **Persona experiment API (#28)**: expose admin-only `POST`/`GET`
+  `/v1/characters/{id}/experiments` with idempotent definitions and audited creation.
+
+- **Durable persona experiment ledger (#28)**: added `persona_experiments` and `persona_exposures` storage with DSAR coverage.
+
+- **Persona experiment assignment API (#28)**: conversation creation can select an experiment arm, pin its version, log the exposure and audit it.
+
+- **Deterministic persona A/B assignment (#28)**: added the experiment
+  definition validator, order-invariant `definition_hash`, weighted
+  `sha256` conversation assignment, exposure record helper and verification
+  helper.
+
+- **Persona exposure logging (#28)**: added deterministic, idempotent
+  exposure recording and read APIs across all repository adapters.
+
+- **Reviewed persona patches (#28)**: added preview/apply patch workflow with canon validation, semver preview, review-hash binding and stale-base conflict protection across all repository adapters.
+
+- **Persona semver policy (#28)**: automatic persona versions now bump major
+  when a spec removes a key or list entry or changes a container type, minor
+  when it adds a key or list entry, and patch for scalar edits; rollbacks use
+  the same structural policy.
+
+- **Pinned persona versions drive runtime chat and upgrade explicitly (#28)**:
+  chat, streaming and regenerate use the pinned version and trace its id and
+  hashes; `POST /v1/conversations/{id}/persona` switches with compare-and-set
+  and `decision.recorded` + `conversation.persona.upgraded` audit (no-op if unchanged).
+- Pinned chat/stream/OpenAI-compatible turns now write only their turn counter through `save_conversation_turn`, preserving a concurrent persona upgrade and auto-pinning only legacy rows whose pin is still NULL. The upgrade-vs-turn barrier regression asserts the final pin stays on the upgraded target with one audit pair.
+
+- **Persona spec upcasters (#28)**: added forward-only deep-copy spec schema migration with legacy card unwrapping, canon/JSON validation and typed migration errors for incompatible versions.
+
+- **Relationship audit (#715)**: `lares audit relationship --character` now
+  renders the relationship event log with decoded deltas, a clamped
+  cumulative state curve, and deterministic decay at an explicit clock;
+  `--limit`, `--tenant`/`LARES_TENANT_ID`, `--half-life`, and `--json` are
+  supported, and the audit is read-only.
+
+- **Dialogue-act relationship mapping (#29)**: add
+  `lares/relationship_acts.py` with conservative English/Chinese cues and
+  `App.apply_dialogue_act(...)` auditing classification and applying guarded
+  transitions.
+
+- **Proactivity reads relationship posture (#715)**: proactive utility now
+  includes decayed trust and tension for the named character/user pair, so
+  outreach is rewarded by earned trust and suppressed by unresolved tension;
+  request candidates cannot spoof either dimension and the decision, trace,
+  and utility rows expose the contribution. A non-privileged principal may
+  only name its own `user_id`; other subjects are refused with
+  `subject_mismatch`.
+
+- **Relationship state shapes the prompt and its trace (#29)**: each chat and
+  regenerate turn renders the decayed relationship posture as a short,
+  non-numeric instruction in a `relationship` prompt section and records
+  `relationship_mode` plus the rounded trust, intimacy and tension values on the
+  `chat.turn` trace. Replay records carry the rendered instruction so prompt
+  verification remains reproducible after live relationship state changes.
+
+- **Relationship read model (#29)**: `GET /v1/relationships/{characterId}` now
+  returns the stored trust, intimacy and tension dimensions, a deterministic
+  decayed view for the request clock (`as_of`), and decoded recent events capped
+  by `limit` (default 20, max 200) with `events_total`. OpenAPI, Python SDK,
+  API reference, README and operations docs updated.
+
+- **Audited relationship reset (#29)**: require explicit `RESET` confirmation
+  and a reason, reset relationship dimensions atomically across all adapters,
+  append a replayable `reset` event, and record a `relationship_reset` decision.
+
+- **Per-relationship proactive thresholds (#29)**: derive the effective
+  utility floor from the pair's decayed trust and tension with bounded
+  adjustments, return it as `threshold`, and cover the policy and service
+  wiring with tests.
+
+- **Deterministic relationship transitions (#29)**: `Repository.apply_transition` and `App.apply_relationship_event` plan and apply guarded, audited transitions inside the adapter lock/transaction; skips never write a row (the Postgres lock is a transaction-scoped advisory lock) and concurrent turns cannot bypass guards or duplicate audits.
+
+- **`lares relationships show` (#29)**: inspect one character/user pair as
+  stored state, deterministic decayed view, and decoded readable event history
+  with `--character`, `--user`, `--limit`, explicit `--now`, `--tenant`
+  ownership checks and `--json`. CLI reference and operations docs updated.
+
+- **World facts API (#30)**: `GET /v1/worlds/{worldId}/facts` returns one world's facts in timeline order with visibility and validity window. It is an operator read: a session needs the `admin` role, an API key needs the new `world:read` scope, and a world in another tenant answers `404`.
+
+- **Hidden world facts (#30)**: `Repository.world_facts_hidden_for(character_id, as_of)` returns the facts a character may *not* know — the exact complement of `world_facts_for` on the same rows, on every adapter. It is the read the output-side spoiler guard needs; nothing calls it yet.
+
+- **World knowledge guard (#30)**: a turn now renders only the world facts its character may know (`world_facts_for` plus a `can_know` re-check at the injection boundary), capped by `LARES_WORLD_FACT_MAX_TOKENS`, audited as a `world_knowledge` decision, and replayed from the turn's own snapshot.
+
+- **World inspection (#30)**: `lares world show --world <id>` prints a world's facts in timeline order with their visibility and validity window, and with `--character` / `--as-of` the `can_know` verdict plus the knowledge edge behind it.
+
+- **Spoiler detector (#30)**: `lares.worldguard.scan_reply` reports the world facts a reply states when the character may not know them — verbatim on whole words and complete clauses, paraphrase with matched negation, in English and CJK — with 12 of 13 fixture leaks caught and no false positive on vocabulary overlap, direct negation, or suffix compounds. Two limits stay pinned: a synonym paraphrase is unreachable, and a fact's words inside an unrelated idiom ("dead set against") still match by paraphrase. Nothing calls it yet: the hidden-fact read and the generation wiring are the next slices.
+
+- **Streaming spoiler guard (#30)**: a native SSE reply is scanned against the hidden world facts on every delta, so a leak stops the wire before the rest of the reply is written; the `done` payload only repeats the clean emitted prefix (or omits it) and never re-discloses the blocked text. The OpenAI-compatible stream buffers and refuses a blocked reply before its first delta. The finalisation scan stays authoritative and writes the single `world_spoiler` decision.
+
+- **Spoiler guard in generation (#30)**: every reply is scanned against the world facts its character may not know. `LARES_WORLD_SPOILER_GUARD` is `block` (default, `422 world_spoiler` with fact ids only), `audit` or `off`, and a `world_spoiler` decision is recorded for every scanned turn.
+
+- **Canaries are masked before PII rules (#44)**: a canary whose random hex
+  contains a phone-shaped digit run is now replaced whole in trace previews
+  instead of being spliced and partly exposed.
+
+- **A named single-writer lease is now a storage primitive (#508)**: `acquire_lease(name, owner, ttl_seconds, now=None)` and `release_lease(name, owner, now=None)` join the `Repository` protocol, `InMemoryRepository` and `SqliteRepository` (`PostgresRepository` inherits the SQLite pair), backed by migration v23's `leases` table. Acquire wins when the name is absent, expired, or already held by the same owner, which renews the deadline; a different live owner gets `False`, and a crashed holder frees the name by letting the deadline pass. Nothing takes a lease yet: wiring it into `lares schedule` and the worker is the next slice of #76.
+
+- **A message is appended only while its conversation exists, in one store operation (#582)**: `_append_message` used to read the conversation and then insert the row, so an erase that committed between those two calls still landed the assistant message and the client was told the turn settled (`done`) into a conversation that no longer existed. The existence predicate now travels with the write: `Repository.append_message_if_conversation_exists(message) -> bool` refuses the row when the conversation is gone and the settlement reports `not_found` instead of `done`. An erase that lands first leaves nothing to write into; one that lands second still sweeps the row it selects. No schema change, so no migration and no ADR.
+
+- **`regenerate` cannot outrun an erase (#583)**: the route read the conversation and its messages, called the model, then wrote the list back, so an erase that committed in that window was undone -- the messages reappeared and the turn emitted `message.regenerated` into a conversation the subject had just erased. The guard now lives at the write: `Repository.replace_messages(conversation_id, messages) -> bool` carries the conversation's existence with it (one critical section in the in-memory store, `BEGIN IMMEDIATE` in SQLite, the row lock in Postgres) and refuses when the row is gone, and `regenerate` then reports the same typed `not_found` (HTTP 404 / SSE `error` frame) the settlement route uses instead of resurrecting the messages. The fast path is unchanged: a live conversation still replaces the list and emits the event. No schema change, so no migration and no ADR; the Postgres orphan-row ordering residual is filed, not widened here.
+
+- **The audit ledger is a schema table with a per-tenant chain in every adapter
+  (#47)**: schema v35 adds `audit_ledger`. `append_audit` validates the
+  caller's half, then allocates the global `seq` and the hash in one serialised
+  step - `BEGIN IMMEDIATE` under SQLite, one global
+  `pg_advisory_xact_lock` constant under Postgres, an `RLock` in memory - so
+  two appends cannot fork a tenant's chain, including the first two rows of a
+  tenant with no tail to lock, and two replicas appending for two tenants
+  cannot claim the same `seq` (a per-tenant key would let them: the sequence is
+  global). The payload is checked before it is stored, because the row is
+  immutable and exempt from subject erase: non-finite numbers and
+  non-serialisable values are `BadRequest`, and caps on field length, payload
+  size and string length, plus an identifier/hash shape on every stored
+  string, keep a row a record of ids and hashes rather than a
+  second copy of user text. `verify_chain(rows, allow_gaps=True)` verifies a
+  tenant-filtered export, whose global sequence has holes by construction,
+  while a global range still reports a hole as a deleted row. `iter_audit`
+  filters by sequence range, tenant and limit. `prune_events` never touches the
+  table, pinned by the shared contract test. The events are not wired to it yet
+  and no CLI exists; those are the next slices.
+
+- **The retention sweep runs on the Postgres adapter too (#47)**:
+  `prune_events` and `prune_jobs` were inherited from the SQLite adapter, whose
+  body reads `self._connection`; on `PostgresRepository` the first
+  `run_maintenance` sweep therefore raised
+  `AttributeError: 'PostgresRepository' object has no attribute '_connection'`.
+  Both now execute the same statement on the pool, and a Postgres test pins
+  that the sweep deletes only expired events and finished jobs.
+
+- **`rollback` and `branch` cannot outlive an erase (#606)**: both call sites ignored `replace_messages`' `False` (#583), so an erase that committed in their write window was undone -- `rollback_conversation` re-inserted the conversation row with `save_conversation` and appended `conversation.rolled_back`, and `branch_conversation` continued a fork whose child row was already gone and answered `201` with a dead summary. A refused replace now ends both routes with the same typed `not_found` (HTTP 404 / SSE `error` frame) the settlement and `regenerate` routes use, and neither writes a row or an event afterwards. A rollback also takes back the tombstones it wrote when the guard refuses: it snapshots each row's `(status, meta)` before the write and restores them on `False`, and the tombstone write is conditional on the row still existing, so an erase that removed the subject's relic is not undone by the undo. Nothing outside the rollback's own write is deleted. The fast paths are unchanged: a live conversation still rolls back and still forks. No schema change, so no migration and no ADR.
+
+- **A receipt write cannot cancel the reply it is read in (#626)**: correcting or forgetting a cited relic from the receipt called `selectConversation`, which begins with `abortStream()`, so the write killed an in-flight turn. Both actions now refresh only the message receipts (`refreshReceipts`), and a stream in progress keeps its pending bubble until the stream's own render. Four smaller defects in the same path are fixed with it: `receiptActionUrl("")` refused to become the collection URL `/v1/memories/` and now throws; the receipt's forget is two clicks like the relic panel's, through one shared `confirmRow`; a click during a refetch says `citation.busy` instead of doing nothing; and a successful forget announces `note.citation_forgotten` while a `404`/`409` says `citation.terminal` instead of leaving a disabled button with no words. Console only: no endpoint, no schema, no OpenAPI change.
+
+- **Proactive copy is screened for dependency design (#628)**: `lares.dependency`
+  is a versioned rule set that blocks streak pressure, guilt about attention,
+  and monetisation of the relationship, and flags engagement bait for review.
+  `proactive.decide` drops a blocked candidate with reason `dependency`; the
+  decision payload's `guard` array names the rule, severity, and matched span.
+  Ordinary affection is allowed, and a client-supplied `copy` must be a string.
+  The guard is installed on the decide path and the shipped scheduler supplies
+  no copy, so no production proactive text is screened until a delivery
+  adapter passes its text through `review()`.
+
+- **Crisis escalations are recorded and handed to an operator (#628)**: one
+  `crisis.escalated` event holds severity, region, policy and matrix versions,
+  resource ids and a SHA-256 of the normalised text -- never the text itself.
+  `imminent` sets `handoff_required`; `lares crisis list` shows open rows and
+  `lares crisis acknowledge` appends the closure without editing the record.
+  Erase removes both events.
+
+- **An interrupted reply is kept as partial, not as a finished turn (#681)**:
+  a mid-stream provider failure, a cut reply, or a client disconnect now
+  persists the text it produced with `meta.partial = true`. The native `error`
+  frame is written after settlement and carries `partial`, `stored`, and
+  `turn`, so the console can refresh without racing the write and offer
+  regenerate. A settlement failure is counted as
+  `lares_stream_finalize_errors_total` and reported as an error frame instead
+  of escaping the generator and dropping the socket.
+
+- **A production deploy cannot silently serve the demo (#681)**:
+  `LARES_MODEL_REQUIRED=1` makes `lares serve` exit `2` with a sentence when
+  neither `LARES_MODEL_BASE_URL` nor `LARES_MODEL_API_KEY` is set; fixture
+  replay still counts as a provider. Independently, a half-configured primary
+  or fallback (only one of the pair) is refused at startup instead of falling
+  back to the deterministic gateway. `/ready` adds a `model` check and reports
+  `not_ready` when a required deployment is still on the demo gateway.
+
+- **A slow provider no longer looks like a dead stream (#681)**: while the
+  native SSE stream waits for a frame, the server writes a `: keepalive`
+  comment every 15 seconds. Comments carry no event or data, so EventSource
+  and the console ignore them, but a proxy no longer closes a socket that is
+  merely waiting on the model. The comment is not replayed and does not
+  replace `done`/`error`.
+
+- **A cut reply can be finished instead of shipped (#681)**:
+  `LARES_MODEL_CONTINUATIONS` (default `0`, max `8`) opts into bounded
+  continuation. On `finish_reason: "length"` the gateway re-asks with the
+  partial reply in history and a narrow continue instruction, appends the new
+  segment, and hands the service one assembled reply, so screening and storage
+  happen once. An empty segment is never continued. If the continuation is
+  also cut, the turn is `model_truncated` with the whole partial attached and
+  stored as `partial`. The replay record keeps the turn's own prompt and the
+  assembled reply, so `replay run` re-asks the question rather than the
+  continue instruction, while the wrapper forwards the leaf's model id and
+  metrics; retry skips a cut, and a configured fallback still answers from the
+  secondary, dropping the primary's partial segments. Under a context budget the
+  newest history turn is pinned, so the re-ask always carries the partial it is
+  finishing instead of restarting from nothing.
+
+- **Replayable turn records get their storage (#56)**: migration v34 adds
+  `turn_records`, one row per `(tenant, conversation, turn)` holding the exact
+  prompt and output, hashes over the stored (possibly redacted) text, the
+  retrieval snapshot, params, tool calls and usage. Saving is an upsert keyed
+  by the turn, so a retried finalisation replaces the reply instead of leaving
+  two; reads are tenant-scoped and the adapter refuses a malformed row. The
+  existing `LARES_RETENTION_DAYS` pass prunes old rows (`records_pruned` in the
+  maintenance report). DSAR erase removes the subject's rows; export omits them
+  on purpose, because they derive from the exported messages and the prompt can
+  quote a shared relic the subject does not own. Recording on finalisation and
+  the replay CLI land in the follow-up slices.
+
+- **A deterministic seven-feature style vector, with no caller yet (#27)**:
+  `compute_style_vector` returns exactly seven features — lexical diversity,
+  mean sentence length, fragment rate, emoji rate, punctuation habits,
+  formality and signature bigrams — from one string, with no clock, randomness
+  or set iteration, so a fresh interpreter prints the same JSON.
+  `style_similarity` ranks two vectors on the six scalars (sentence length is
+  scaled by 20) as `1/(1+distance)`, symmetric and 1.0 for identical text.
+  Sentences end at ASCII `.`/`!`/`?` only when whitespace follows, so `3.14`
+  and `Dr.` no longer split a sentence, while CJK enders split directly; the
+  typographic apostrophe is folded to the ASCII one before tokenising, so
+  `Don’t` and `Don't` score identically on `formality`. Two documented
+  consequences of the coarse tokeniser: a CJK run is one token, so
+  `fragment_rate` is 1.0 for CJK sentences, and bigrams treat the run as one
+  item. No persistence, migration, schema or caller in this slice: nothing
+  reads these numbers until the exemplar bank lands.
+
+- **Multi-window SLO burn alerts are checked in (#61)**:
+  `ops/prometheus/slo.rules.yml` pairs a 1h fast burn alert with a 6h slow one
+  over the same thirty-day budget arithmetic `lares slo report` uses, and
+  `docs/SLO.md` carries the PromQL. `ops/observability.py` now checks every
+  rules file against the metrics the service actually emits, so an alert that
+  names a renamed counter fails the asset gate.
+
+- **`lares probe` walks the served user path (#61)**: the command drives a
+  deployment over HTTP in order -- readiness, character, conversation, one chat
+  turn, a memory write with turn provenance, the read that proves it landed,
+  and a proactive decision -- sending a bearer token from `LARES_PROBE_TOKEN`
+  (or `--token`) that it never prints. Every request carries `--timeout`
+  (default 5s), so a dead host fails at the first step in bounded time instead
+  of hanging a release job. The report names the failing step and its detail,
+  times each step, and is available as text or `--json`; the command exits 1 on
+  any failed step.
+
+- **Retrieval can diversify its results (#624)**: `LARES_MMR_LAMBDA` applies
+  greedy maximal marginal relevance to the fused head, balancing relevance
+  against redundancy with what is already picked (cosine when vectors exist,
+  token Jaccard otherwise). `1` is pure relevance and a provable no-op; lower
+  values surface distinct facts instead of paraphrases. On the test fixture
+  `0.7` raises recall@3 `0.0 -> 1.0` and nDCG@3 `0.4307 -> 0.6309` while mean
+  top-3 similarity falls `0.7000 -> 0.4611`. Every candidate carries an
+  explainable `mmr` receipt, unset leaves the payload `null`, and an invalid
+  value refuses to start.
+
+- **ANN recall is measured, not assumed (#623)**: `lares embeddings verify`
+  samples stored vectors deterministically and compares the adapter's top-k
+  with the exact cosine scan, reporting `recall@k`, top-1 agreement and p50/p95
+  latency per tenant. Both halves read the same rows, so a superseded or
+  tombstoned relic that still holds a vector is counted on both sides instead
+  of looking like a recall loss; a sample is compared against its neighbours,
+  never against itself, so `top1` can fail; SQLite and the in-memory store
+  still run the check and report `1.0`; a tenant with no vectors is `no_data`;
+  `--min-recall` gates a cutover or a scheduled job with exit `1`. The command
+  never writes.
+
+- **A world fact is only visible to a character who may know it (#30)**:
+  `worlds`, `world_facts` (visibility `public|faction|private|secret`, a
+  `valid_from`/`valid_to` timeline) and `character_knowledge` land as schema
+  v32 on SQLite and Postgres through the forward-only registry.
+  `Repository.world_facts_for(character, as_of, tenant_id=..., world_id=...)`
+  filters tenant, world, visibility **and** time in the query: only `public`
+  needs no edge — `faction`, `private` and `secret` all need `knows=True`
+  until a membership table exists — a future fact is excluded, and `valid_to`
+  is exclusive. The tenant is required and joined through `worlds`, so a
+  foreign or missing world is invisible, and `save_world_fact`,
+  `list_world_facts` and `can_know` take the same `tenant_id` (a fact cannot
+  be attached to another tenant's world, and an inverted `valid_from`/
+  `valid_to` window is refused at write time). Writing a fact never grants
+  knowledge; only an explicit edge does, and a `knows=False` row revokes it
+  without deleting the history.
+
+- **Conversations are pinned to a persona version (#28)**: starting a
+  conversation records the character's current `persona_versions` row, and a
+  later character edit leaves that pin alone while a new conversation adopts the
+  newest version. A save whose card actually changed appends a version (an
+  unchanged card deduplicates on the canonical spec hash), and a supplied pin
+  must name a version of that same character; `diff_persona_versions` reports
+  the fields that changed between two rows and `rollback_persona_version`
+  brings an old spec back as a new append-only row whose notes carry
+  `rollback:<id>`, leaving history intact.
+
+- **Relationships remember how they move (#715)**: the relationship row carries
+  `trust`, `intimacy`, `tension`, `updated_at`, and an event log keyed by
+  `(character, user, conversation, source_turn)`. `apply_event` clamps each
+  dimension to `[0, 1]`, stamps `updated_at` on the same commit that writes the
+  event, and treats a replayed turn as a replay *inside its conversation* - two
+  conversations of one pair no longer collide at turn 3. The DSAR export hands
+  `delta` as an object instead of one JSON document nested in another.
+
+- **The alert gate reads block-scalar expressions (#720 audit)**:
+  `ops/observability.py` now keeps the continuation lines of `expr: |` and
+  `expr: >` fields, so a rule that names a counter nobody emits is reported
+  instead of silently passing. Both burn alerts in
+  `ops/prometheus/slo.rules.yml` are written that way, which is how the gap
+  went unnoticed until the post-merge audit; the new negative test mutates one
+  metric name inside the block and asserts the problem is named.
+
 ## 0.1.0 — 2026-12-04
 
 The first public release.
