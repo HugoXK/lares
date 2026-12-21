@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 from .usage import CURRENCY_PATTERN
@@ -183,6 +183,9 @@ class Config:
     at_rest_mode: str = "off"
     token: Optional[str] = None
     auth_secret: Optional[str] = None
+    github_client_id: str = ""
+    github_client_secret: str = field(default="", repr=False)
+    github_origin: str = ""
     log_level: str = "INFO"
     log_json: bool = True
     rate_limit_per_minute: int = 120
@@ -386,6 +389,9 @@ class Config:
             database_url=os.getenv("LARES_DATABASE_URL", "sqlite:///lares.db"),
             token=os.getenv("LARES_TOKEN") or None,
             auth_secret=os.getenv("LARES_AUTH_SECRET") or None,
+            github_client_id=os.getenv("LARES_GITHUB_CLIENT_ID", ""),
+            github_client_secret=os.getenv("LARES_GITHUB_CLIENT_SECRET", ""),
+            github_origin=os.getenv("LARES_GITHUB_ORIGIN", ""),
             log_level=os.getenv("LARES_LOG_LEVEL", "INFO"),
             log_json=_env_bool("LARES_LOG_JSON", True),
             rate_limit_per_minute=_env_int("LARES_RATE_LIMIT_PER_MINUTE", 120),

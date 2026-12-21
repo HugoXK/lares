@@ -35,6 +35,7 @@ from .auth import bearer_token, current_tenant, set_principal
 from .config import Config
 from .errors import LaresError
 from .factory import build_app
+from .github_login import Login
 from .jobs import emit_queue_metrics
 from .observability import (
     REQUEST_LATENCY_BUCKETS,
@@ -95,6 +96,7 @@ STATIC_FILES = {
     "theme.js": "text/javascript; charset=utf-8",
     "locale.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
+    "hearth.webp": "image/webp",
     "favicon.svg": "image/svg+xml",
 }
 # The only request paths that reach a file. Keeping the mapping explicit means a
@@ -110,11 +112,12 @@ STATIC_ROUTES = {
     "/assets/theme.js": "theme.js",
     "/assets/locale.js": "locale.js",
     "/assets/style.css": "style.css",
+    "/assets/hearth.webp": "hearth.webp",
     "/assets/favicon.svg": "favicon.svg",
 }
 WEB_CSP = (
     "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
-    "style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'"
+    "style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 
 DSAR_ENDPOINTS = "/v1/dsar/{user_id}/export and /v1/dsar/{user_id}/erase"
@@ -633,6 +636,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
 
     def _handle_bound(self) -> None:
+        self._private_response = False
         request_id = self.headers.get("X-Request-Id") or new_request_id()
         request_id_var.set(request_id)
         parsed = urlparse(self.path)
@@ -781,6 +785,9 @@ class _Handler(BaseHTTPRequestHandler):
             return 429
 
         raw = self.rfile.read(length) if length else b""
+        login_status = self.server.login.handle(self, parsed)
+        if login_status is not None:
+            return login_status
         if parsed.path.startswith("/v1/webhooks/"):
             parts = [part for part in parsed.path.split("/") if part]
             provider = parts[2] if len(parts) >= 3 else ""
@@ -1498,6 +1505,8 @@ class _Handler(BaseHTTPRequestHandler):
         origin: Optional[str],
         extra_headers: Optional[Dict[str, str]],
     ) -> None:
+        if getattr(self, "_private_response", False):
+            self.send_header("Cache-Control", "private, no-store")
         if request_id:
             self.send_header("X-Request-Id", request_id)
         # #60: the shed phase is on every response, not just on the ones that
@@ -1569,7 +1578,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        if getattr(self.server, "verbose", False):
+        if getattr(self.server, "verbose", False) and "/auth/" not in self.path:
             super().log_message(fmt, *args)
 
 
@@ -1660,6 +1669,7 @@ class LaresServer(ThreadingHTTPServer):
     ) -> None:
         self.app = app
         self.config = config or Config()
+        self.login = Login(self.config, getattr(app, "auth_secret", None))
         self.verbose = verbose
         # #519: the SSE replay window. Per-server, not module-global, so two
         # servers in one process (and two tests) never share frames. #625:
