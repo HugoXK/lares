@@ -199,8 +199,18 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(record["scores"]["max_score"], 1.0)
         self.assertEqual(record["policy_version"], "p27-worldguard-v1/block")
         self.assertEqual(record["model_version"], "deterministic-v1")
-        self.assertTrue(record["inputs_hash"])
-        document = json.dumps(record, ensure_ascii=False)
+        self.assertRegex(record["inputs_hash"], r"^[0-9a-f]{64}$")
+        # Ids are opaque hex and may legitimately contain a short word as a
+        # substring (e.g. "dead" inside a sha256 digest); raw text must never
+        # appear in any human-readable field or any other value.
+        document = json.dumps(
+            {
+                key: value
+                for key, value in record.items()
+                if key not in ("inputs_hash", "decision_id", "trace_id")
+            },
+            ensure_ascii=False,
+        )
         for word in ("duke", "dead", "ledger", "guild", "floorboards"):
             self.assertNotIn(word, document)
 
