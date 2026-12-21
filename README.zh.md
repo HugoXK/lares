@@ -461,7 +461,7 @@ SSE 流式返回回复，显示这条回复用了哪些 relic、critic 分数以
 
 ## 配置
 
-所有配置都是带安全默认值的环境变量。服务默认只监听 loopback，只有设置 `LARES_MODEL_BASE_URL` 后才会访问模型供应商。常用设置的注释模板见 [`.env.example`](.env.example)；服务读取的每一个变量、其默认值与失败方式，都列在 [`docs/OPERATIONS.md`](docs/OPERATIONS.md#configuration) 的配置表里。
+所有配置都是带安全默认值的环境变量。服务默认只监听 loopback，只有设置 `LARES_MODEL_BASE_URL` 后才会访问模型供应商。常用设置的注释模板见 [`.env.example`](.env.example)；主要部署设置——鉴权、模型、向量、记忆与维护、世界、媒体、封存与花费——连同其默认值与失败方式，都列在 [`docs/OPERATIONS.md`](docs/OPERATIONS.md#configuration) 的配置表里。
 
 ### 核心
 
