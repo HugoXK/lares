@@ -20,10 +20,10 @@
   <a href="https://github.com/HugoXK/lares/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HugoXK/lares/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.11-3776AB?logo=python&logoColor=white">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-289-brightgreen">
-  <img alt="Coverage" src="https://img.shields.io/badge/coverage-87%25-green">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-5001-brightgreen">
+  <img alt="Coverage" src="https://img.shields.io/badge/coverage-91%25-green">
   <a href="https://github.com/HugoXK/lares/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-green"></a>
-  <img alt="Status" src="https://img.shields.io/badge/status-v0.1%20in%20development-f59e0b">
+  <img alt="Status" src="https://img.shields.io/badge/status-v0.2.0-blue">
 </p>
 
 <p align="center">
@@ -34,11 +34,13 @@
 
 ---
 
-> **Status:** `v0.1.0` in development (2026-11). The engine, the HTTP service, and
-> the reference adapters are implemented and tested: **289 tests**, **87%
-> coverage**, CompanionBench v0 + v1 passing, `ruff` clean. The DeepSeek Harness
-> plugin, the mobile client, and the model-backed critic are next. This is a
-> production-shaped reference, not a finished consumer app.
+> **Status:** `v0.2.0` (2026-12-21). The engine, the HTTP service, the operator
+> CLI, and the reference adapters are implemented and tested: **5,001 tests**,
+> **91% branch coverage**, CompanionBench v0 + v1 plus the memory, drift, media,
+> controls, multilingual, adversarial and long-horizon suites passing, `ruff`
+> clean. The mobile client, the hosted product, and a classifier-based safety
+> cascade are next. This is a production-shaped reference, not a finished
+> consumer app.
 
 Lares is an **agent-native companion engine**. It gives a character the three
 things most chat products cannot keep at once:
@@ -163,6 +165,24 @@ The name also gives the product a vocabulary instead of a feature list:
   and examples. Prompt sections render under a character budget.
 - **A deterministic critic.** Replies are scored for OOC markers, blocked topics,
   length, and canon references; a model-backed judge plugs into the same port.
+- **Versions, not edits.** Every card save appends a `persona_versions` row under
+  a structural semver policy, and a conversation pins the version it started on.
+  `lares persona diff` reports what changed between two versions, `lares persona
+  rollback` appends the old spec back with `rollback:<id>` provenance, and a bulk
+  upgrade previews a signed batch over mismatched pins before applying it.
+- **A voice you can measure.** A deterministic seven-feature style vector scores
+  a reply against a character's consented exemplar bank. An approved turn is
+  promoted with an explicit consent flag, at most three exemplars are injected as
+  delimited few-shot data under a rendered-token cap, and `lares voice audit`
+  prints the bank, the profile, and the decisions behind them.
+- **Canon is executable.** Structured rules compile to typed checks with
+  `hard`/`soft` severity and a per-character policy, where `shadow` keeps a
+  violation report-only. Every repair candidate records a `canon.evaluate` span,
+  and `lares audit persona --turn` renders the rules, the violations, and the
+  repairs without the reply text.
+- **Persona experiments.** Weighted, order-invariant A/B assignment pins an arm's
+  version when a conversation starts, logs the exposure, and reports per-arm
+  outcomes with an integrity check over the exposure ledger.
 - **A runtime with a life.** `LarState` tracks mood, energy, and affinity across
   sessions, and advances between interactions (`tick`, `interact`).
 
@@ -191,6 +211,77 @@ The name also gives the product a vocabulary instead of a feature list:
 - **DSAR and retention.** Export and hard-delete per user across every table,
   including stored embeddings; the `dsar.erased` audit event survives by design.
   Events and finished jobs are pruned past a configurable retention window.
+
+### World knowledge with a spoiler guard
+
+- **Facts have an audience and a timeline.** `worlds`, `world_facts`
+  (`public|faction|private|secret`, `valid_from`/`valid_to`) and
+  `character_knowledge` are schema v32 on every adapter. A character sees a fact
+  only when the tenant, world, visibility, time, and an explicit `knows` edge
+  agree; writing a fact never grants knowledge, and a `knows=False` row revokes
+  it without deleting the history.
+- **The prompt carries only what the character may know.** Each turn renders the
+  allowed facts under `LARES_WORLD_FACT_MAX_TOKENS`, re-checks every candidate at
+  the injection boundary, and records one `world_knowledge` decision that
+  replays from the turn's own snapshot.
+- **Replies are scanned for what they should not know.** `lares.worldguard`
+  matches verbatim and paraphrased leaks in English and CJK.
+  `LARES_WORLD_SPOILER_GUARD` is `block` (the default: `422 world_spoiler` with
+  fact ids only), `audit`, or `off`. A streamed reply is rescanned on every
+  delta, so a leak stops the wire before the rest of the reply is written.
+- **Operators can read the world.** `lares world show --world <id> [--character]
+  [--as-of]` prints the facts with their visibility, validity window, and
+  `can_know` verdict; `GET /v1/worlds/{worldId}/facts` serves the same rows to an
+  admin session or a `world:read` API key.
+
+### Relationships that remember
+
+- **Three dimensions and an event log.** Trust, intimacy, and tension are clamped
+  to `[0, 1]`, stamped on the commit that writes the event, and decayed
+  deterministically at an explicit clock. A replayed turn is a replay inside its
+  own conversation, so two conversations of one pair cannot collide.
+- **The posture reaches the prompt and the policy.** Each turn renders the decayed
+  posture as a short non-numeric instruction and records `relationship_mode` on
+  the `chat.turn` trace. Proactive utility adds earned trust and subtracts
+  unresolved tension, and a pair's effective threshold follows from both.
+- **Audited and reversible.** `GET /v1/relationships/{id}` returns the stored
+  state, the decayed view for the request clock, and recent events. `lares
+  relationships show` and `lares audit relationship` render the same history,
+  and a reset requires an explicit `RESET` confirmation plus a reason.
+
+### Media, encryption at rest, and a verifiable audit trail
+
+- **Media is quarantined until a reviewer approves it.** Uploads land as
+  `quarantined`, a scanner port decides, and `GET /v1/media/{id}` refuses with
+  `409` until the state is `approved`. A provider failure or an `unknown` verdict
+  never approves, and every review appends one `media_reviews` row.
+- **Payloads can be sealed at rest.** The optional `crypto` extra seals stored
+  payloads and trace spans with a tenant-bound AEAD key. `lares crypto check`
+  reports coverage, `lares crypto backfill` seals legacy rows, and a tampered or
+  cross-tenant blob raises instead of parsing.
+- **The audit ledger is a hash chain.** Schema v35 stores one immutable row per
+  audit event with a global sequence and a per-tenant chain, allocated under a
+  lock so two appends cannot fork it. `lares audit verify` re-walks a range,
+  `lares audit export` writes a tenant-filtered export, and retention pruning
+  never touches the table.
+- **Evidence bundles attest to a commit.** `lares evidence create` writes a
+  signed bundle pinning a feature, a commit, a config hash, and before/after
+  metrics; `lares evidence verify` names the field that disagrees.
+
+### Operability
+
+- **SLOs with burn alerts.** `lares slo report` and `lares slo check` compute the
+  thirty-day budget, `ops/prometheus/slo.rules.yml` pairs a 1h fast burn with a
+  6h slow one, and the asset gate fails when a rule names a counter the service
+  does not emit.
+- **Probe, chaos, and backups.** `lares probe` walks the served user path over
+  HTTP with a token it never prints and exits non-zero on the failing step,
+  `lares chaos run` injects seeded failures, and `lares backup
+  snapshot|verify|drill` restores a snapshot into a scratch database.
+- **Keys, jobs, and the outbox.** `lares keys` mints, rotates, revokes, and
+  shreds scoped API keys, `lares jobs dead|replay` drains the dead-letter queue,
+  and `lares events` plus `lares webhooks` drive the tenant-scoped outbox and its
+  deliveries.
 
 ### A production-shaped service
 
@@ -223,11 +314,13 @@ The name also gives the product a vocabulary instead of a feature list:
 
 | Metric | Value |
 | --- | --- |
-| Runtime dependencies | 0 (stdlib only) |
-| Test suite | 289 tests, 14 optional integration tests skipped locally |
-| Coverage | 87% (gate: 80%) |
-| Schema | v8 on SQLite (`outbox`, `outbox_consumers`, `memory_embeddings`, tenancy, jobs, idempotency); Postgres keeps its own list at v7 |
-| CompanionBench | v0 + v1 PASS |
+| Runtime dependencies | 0 (stdlib only); `postgres`, `crypto`, `oidc`, and `dev` are optional extras |
+| Test suite | 5,001 tests, 298 skipped without a Postgres database or an optional extra |
+| Coverage | 91% branch coverage on `lares` (gate: 80%) |
+| Schema | v41 on SQLite and Postgres through one forward-only, checksummed registry |
+| HTTP API | 80 operations over 71 paths, generated into [`docs/reference/API.md`](reference/API.md) and the Python SDK |
+| Command line | 39 commands and groups (131 with subcommands), generated into [`docs/reference/CLI.md`](reference/CLI.md) |
+| CompanionBench | v0 + v1 PASS, plus memory, drift, media, controls, multilingual, adversarial, and long-horizon suites |
 | Lint | `ruff check .` clean |
 
 ## Core concepts
