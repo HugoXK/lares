@@ -1276,8 +1276,9 @@ report adds per-tenant `ef_search_base`, `ef_search_used` (the highest value
 any sampled query needed) and `escalations` (sampled queries retried at least
 once), plus a top-level `adaptive` flag. Non-pgvector adapters never retry, and
 the default non-adaptive mode leaves the existing metrics unchanged. Passing
-`--ef-search-max` at or below `--ef-search` exits `2`. The audit view keeps its
-current fixed-query behavior.
+`--ef-search-max` at or below `--ef-search` exits `2`; supplying `--ef-search`
+or `--ef-search-max` without `--adaptive` also exits `2`. The audit view keeps
+its current fixed-query behavior.
 
 On SQLite and the in-memory store both paths are the same scan by
 construction, and the report still runs and returns `recall: 1.0`, so parity is

@@ -6916,6 +6916,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.k <= 0:
             print("error: --k must be positive", file=sys.stderr)
             return 2
+        if not args.adaptive:
+            supplied = [
+                flag
+                for flag, value in (
+                    ("--ef-search", args.ef_search),
+                    ("--ef-search-max", args.ef_search_max),
+                )
+                if value is not None
+            ]
+            if supplied:
+                print(
+                    "error: %s must be used with --adaptive"
+                    % " and ".join(supplied),
+                    file=sys.stderr,
+                )
+                return 2
         config = Config.from_env()
         ef_search = (
             args.ef_search
