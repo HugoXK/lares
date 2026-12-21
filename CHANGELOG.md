@@ -5,7 +5,15 @@
 The second public release: everything that landed on `main` after `v0.1.0`
 (2026-12-04). The record runs newest first.
 
-- **Adaptive pgvector `ef_search` escalation (#869, #16)**:
+- **ANN index builds run as background jobs with progress and safe abort (#16,
+  #871)**: `lares db reindex --index --background` enqueues
+  `embedding.index_build` and prints its id (JSON adds `index_job: {id, stage,
+  index}`); without `--index` it exits 2. Pending/running builds deduplicate on
+  `(dimension, tenant_id, kind)`; payload tracks `stage`/`progress`/
+  `abort_requested`. `jobs show`/`jobs abort` inspect and cooperatively abort
+  (exit 2 for other job types; only `created: true` is dropped); failures mark
+  stage failed and dead-letter after one attempt.
+- **Adaptive pgvector `ef_search` escalation (#869, #873, #16)**:
   `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` (default 200) is the ceiling for
   `lares embeddings verify --adaptive`. Each sampled pgvector query starts at
   `--ef-search` (default the configured `LARES_EMBEDDING_HNSW_EF_SEARCH`) and
@@ -15,7 +23,9 @@ The second public release: everything that landed on `main` after `v0.1.0`
   keeps its existing values, and SQLite/in-memory never retry. The repository
   port's `exact_embedding_scan(..., ef_search=...)` applies an explicit
   transaction-local `SET LOCAL hnsw.ef_search` on pgvector, while `None` keeps
-  the configured value; `audit embeddings` is unchanged.
+  the configured value; `audit embeddings` is unchanged. The two CLI width
+  overrides require `--adaptive`; without it, `embeddings verify` exits `2`
+  naming the flag.
 
 - **A large tenant can build its own partial ANN index (#860)**: `lares db reindex --tenant t1 --index` creates `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>`, filtered `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`, so that tenant's vectors do not share the global index; `--index` without `--tenant` still builds the global per-dimension index. The tenant id is escaped and an empty one is refused; the adapter's validity check and invalid-index drop use the tenant-named index only, so the global and other tenants' indexes are untouched. SQLite and the in-memory store still report `mode: json` with `created: false` and never claim an ANN. The choice is the operator's: no row-count threshold and no automatic planner heuristic; OPERATIONS shows the `EXPLAIN` check.
 - **The embedding index has an audit view (#861, #16)**: `lares audit
