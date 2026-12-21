@@ -419,41 +419,61 @@ SSE 流式返回回复，显示这条回复用了哪些 relic、critic 分数以
 | --- | --- |
 | `lares demo` | 端到端参考流程，不需要模型 |
 | `lares ask "<query>"` | 显示一个查询会拿到的 relics 和草稿 |
-| `lares bench` | 运行 CompanionBench v0 + v1；回归时非零退出 |
+| `lares bench [--suite <name>]` | CompanionBench v0 + v1，或单个套件（`memory`、`drift`、`media`、`controls`、`multilingual`、`adversarial`、`long-horizon`）；回归时非零退出 |
 | `lares serve` | 启动 HTTP API（默认 SQLite、默认 loopback） |
-| `lares schedule --once` | 跑一次主动调度 |
-| `lares schedule --interval 300` | 持续运行调度器 |
+| `lares mcp serve --stdio` | 以换行分隔的 JSON-RPC 2.0 服务 MCP 客户端 |
+| `lares schedule --once` / `--interval 300` | 跑一次主动调度，或让调度器常驻 |
+| `lares proactive audit` | 每个主动候选为何被发送或被抑制 |
 | `lares worker --interval 5` | 处理持久化任务（抽取、维护） |
 | `lares maintain` | 衰减、合并、向量回填、保留期清理 |
-| `lares db check` | 打印 schema 版本与行数 |
-| `lares db migrate` | 应用迁移（幂等） |
-| `lares usage report --tenant ...` | 按模型、日期或角色汇总账本花费 |
-| `lares usage price list\|set` | 查看或发布带生效时间的模型价格卡 |
-| `lares usage export --customers ...` | 导出 Stripe 计量事件或财务 CSV |
-| `lares audit usage` | 每个租户的花费、未计费尝试与估算敞口 |
-| `lares trace show <conversation>:<turn>` | 读取单轮对话的脱敏链路追踪 |
-| `lares audit traces` | span 覆盖率、缺失 span、孤儿抽取与保留期滞后 |
-| `lares audit retrieval --turn <id>` | 单轮引用候选的精确评分明细 |
-| `lares audit turn <id>` | 单轮存储记录及其检索快照 |
-| `lares audit memory --user <id>` | 每一次记忆写入、删除、撤销与操作者 |
-| `lares bench --suite controls` | 主题遗忘精确率、撤销与规则匹配门槛 |
+| `lares doctor` | 九项隔离健康检查；任一失败即退出 1 |
+| `lares probe` | 用一轮合成对话检验已部署的服务 |
+| `lares model check` | 用一次极小调用探测已配置的供应商 |
+| `lares embeddings verify` | ANN top-k 对照精确向量扫描 |
+| `lares db check\|plan\|migrate\|repair\|reindex` | schema 事实、待迁移步骤、迁移、漂移修复、重嵌入 |
+| `lares backup snapshot\|prune\|verify\|drill` | 一致性快照、清理无引用 blob、恢复验证、计时演练报告 |
+| `lares slo report\|check` | 每个 SLI 的预算消耗与燃尽率；燃尽超标时失败 |
+| `lares chaos run` | 运行种子化故障场景并报告其不变量 |
+| `lares keys create\|list\|rotate\|revoke\|check\|shred` | 带作用域的 API key，以及租户加密密钥的检查与销毁 |
+| `lares crypto check\|backfill\|rekey\|rotate` | 封存覆盖率、历史行回填、重封存与密钥轮换——绝不做解密 |
+| `lares persona check\|diff\|rollback` | canon/voice/长度漂移、版本 diff、只追加的回滚 |
+| `lares character lint\|diff\|import` | 离线校验、diff 与导入角色卡 |
+| `lares voice profile\|exemplars\|promote\|audit` | 风格向量、已同意示例、提升，以及背后的每次决策 |
+| `lares world show` | 一个世界、它的事实，以及谁可以知道 |
+| `lares lore test\|export\|import` | lorebook 激活轨迹与可移植 lore，离线 |
+| `lares relationships show` | 一对角色的状态、衰减维度与近期事件 |
+| `lares memory undo\|bulk\|why\|shares` | 撤销写入、签名批量改写/删除、relic 来源、relic 共享 |
+| `lares usage report\|export\|reconcile\|price` | 账本汇总、Stripe 导出、发票对账、价格卡 |
+| `lares events list\|dlq\|dispatch\|replay` | 按租户隔离的 outbox、死信与重放 |
+| `lares webhooks list\|replay` | 端点、投递计数、DLQ 深度与重发 |
+| `lares jobs dead\|replay` | 死信任务，以及把它们放回队列 |
+| `lares crisis list\|acknowledge` | 打开的危机升级，以及标记人工已处理 |
+| `lares compliance build\|verify` | 签名的安全策略证据包 |
+| `lares evidence create\|verify` | 固定特性、commit、配置哈希与前后指标的签名包 |
+| `lares episodes list\|rebuild` | 确定性 episode 边界，以及重链接 relics |
+| `lares eval registry` | 每个门禁套件：fixture 哈希、阈值、最近值 |
+| `lares drift report` | 风格特征、基线、z 分数、EWMA 与告警 |
+| `lares replay show\|diff\|run\|bundle\|verify` | 存储的 turn 记录、其 diff、一次重跑与签名包 |
+| `lares trace show <conversation>:<turn>` | 单轮的脱敏溯源 span |
+| `lares audit <子命令>` | 20 个运维审计——usage、traces、PII、retrieval、turn、persona、cache、replay、tools、memory、relationship、media、embeddings、MCP、jobs、webhooks、writes——加上 `verify`、`export` 与 `decisions` |
 
-`make help` 列出全部目标。`make ci` 运行 lint、测试、CompanionBench 和覆盖率门槛。
+`make help` 列出全部目标；`make ci` 运行 lint、测试、CompanionBench 和覆盖率门槛。全部 131 条命令路径连同其参数，由解析器生成到 [`docs/reference/CLI.md`](docs/reference/CLI.md)。
 
 ## 配置
 
-所有配置都是带安全默认值的环境变量。服务默认只监听 loopback，只有设置 `LARES_MODEL_BASE_URL` 后才会访问模型供应商。完整注释模板见 [`.env.example`](.env.example)。
+所有配置都是带安全默认值的环境变量。服务默认只监听 loopback，只有设置 `LARES_MODEL_BASE_URL` 后才会访问模型供应商。常用设置的注释模板见 [`.env.example`](.env.example)；服务读取的每一个变量、其默认值与失败方式，都列在 [`docs/OPERATIONS.md`](docs/OPERATIONS.md#configuration) 的配置表里。
 
 ### 核心
 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `LARES_HOST` | `127.0.0.1` | 绑定地址 |
+| `LARES_HOST` | `127.0.0.1` | 绑定地址；非 loopback 主机需要鉴权或 `--allow-unauthenticated-public` |
 | `LARES_PORT` | `8787` | 绑定端口 |
 | `LARES_DATABASE_URL` | `sqlite:///lares.db` | `memory`、路径、`sqlite:///path` 或 `postgresql://...` |
 | `LARES_LOG_LEVEL` | `INFO` | 日志级别 |
 | `LARES_LOG_JSON` | `true` | 结构化 JSON 日志 |
 | `LARES_ALLOWED_ORIGINS` | 空 | 逗号分隔的 CORS 源；`*` 允许全部 |
+| `LARES_MODE` | `single-writer` | `/ready` 报告的写入模式；`distributed` 需要别的进程能访问的仓储 |
 
 ### 鉴权、租户与边缘
 
@@ -469,6 +489,7 @@ SSE 流式返回回复，显示这条回复用了哪些 relic、critic 分数以
 | `LARES_OIDC_AUDIENCE` | 未设置 | 期望的 `aud` |
 | `LARES_OIDC_JWKS_URL` | 未设置 | JWKS 端点（或用 discovery） |
 | `LARES_OIDC_DISCOVERY_URL` | 未设置 | OIDC discovery 文档 |
+| `LARES_OIDC_INSECURE_HTTP` | `false` | 允许只解析到 loopback 或私网地址的明文 `http` JWKS 端点（本地开发）；link-local、公网、`file:` 与 `data:` 仍然被拒绝 |
 | `LARES_OIDC_TENANT_CLAIM` | `tenant_id` | 租户 claim |
 | `LARES_OIDC_ROLES_CLAIM` | `roles` | RBAC claim |
 | `LARES_STRIPE_WEBHOOK_SECRET` | 未设置 | 校验 Stripe webhook 签名 |
@@ -482,12 +503,17 @@ SSE 流式返回回复，显示这条回复用了哪些 relic、critic 分数以
 | `LARES_MODEL_API_KEY` | 未设置 | 模型 API key |
 | `LARES_MODEL_NAME` | `deepseek-chat` | 模型 id |
 | `LARES_MODEL_TIMEOUT` | `30` | 请求超时（秒） |
+| `LARES_MODEL_MAX_TOKENS` | `2048` | 输出预算；被截断的回复以 `model_truncated` 失败 |
+| `LARES_MODEL_CONTINUATIONS` | `0` | 为截断回复补全的额外调用次数（`0..8`），需显式开启 |
+| `LARES_MODEL_REQUIRED` | `false` | `1` 表示没有供应商就拒绝启动，而不是服务 demo 回复 |
 | `LARES_MODEL_RETRIES` | `2` | 上游瞬时失败重试次数 |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | 指数退避基数（秒） |
 | `LARES_MODEL_FALLBACK_BASE_URL` | 未设置 | 备用供应商 base URL |
 | `LARES_MODEL_FALLBACK_API_KEY` | 未设置 | 备用供应商 key |
 | `LARES_MODEL_FALLBACK_NAME` | 未设置 | 备用模型 id |
 | `LARES_STREAM_INCLUDE_USAGE` | `true` | 流式请求返回最终 usage 块 |
+| `LARES_OPENAI_MODELS` | `{}` | 把 OpenAI 模型名映射到角色 id 的 JSON 对象 |
+| `LARES_USAGE_LEDGER` | `false` | 每次供应商调用记一行 usage/成本 |
 | `LARES_EMBEDDING_BASE_URL` | 未设置 | OpenAI 兼容 embeddings 端点 |
 | `LARES_EMBEDDING_API_KEY` | 未设置 | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | 未设置 | embeddings 模型 id |
@@ -507,15 +533,38 @@ SSE 流式返回回复，显示这条回复用了哪些 relic、critic 分数以
 | `LARES_TRACE_SAMPLE_RATE` | `1.0` | 导出采样率；错误与慢 span 始终导出 |
 | `LARES_TRACE_REDACT_PATTERNS` | 未设置 | span 属性的额外 PII 正则 |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | 对话历史预算 |
+| `LARES_VOICE_EXEMPLAR_CHARACTERS` | 未设置 | 提示词注入 voice 示例需要经过评审的角色 id；为空则只用提示词 |
+| `LARES_VOICE_EXEMPLAR_MAX_TOKENS` | `256` | 单轮渲染的示例块 token 上限 |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | 周期维护间隔（秒） |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | 合并前最短 relic 年龄 |
 | `LARES_RETENTION_DAYS` | `90` | 清理过期事件/任务；`0` 关闭 |
 
-> 当 `LARES_TOKEN` 和 `LARES_AUTH_SECRET` 都未设置时，**鉴权是关闭的**。这只适合 loopback 开发；不要把该模式暴露到不可控网络。
+### 世界、媒体、封存与花费
+
+| 变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `LARES_WORLD_FACT_MAX_TOKENS` | `512` | 单轮世界知识分节的 token 预算；`0` 关闭该分节 |
+| `LARES_WORLD_SPOILER_GUARD` | `block` | `block` 扣下说了角色不该知道的事实（`422 world_spoiler`，只带事实 id）；`audit` 记录决策并放行；`off` 不扫描 |
+| `LARES_WORLD_SPOILER_MAX_FACTS` | `500` | 单次回复扫描的隐藏事实上限；截断会被记录，绝不静默 |
+| `LARES_AT_REST` | `off` | `seal` 在仓储边界封存存储载荷与 trace span |
+| `LARES_CIPHER` / `LARES_KEY_DIR` | `dev` / 未设置 | `aead` 选择租户绑定的 AEAD 加密器并要求每租户一个密钥文件的目录；仅做框架的 `dev` 适配器拒绝封存 |
+| `LARES_MEDIA_MAX_BYTES` / `LARES_MEDIA_RETENTION_DAYS` | `26214400` / `30` | 上传大小上限与隔离/已批准媒体的保留期 |
+| `LARES_BUDGET_MODE` | `off` | `observe` 只度量超额轮次；`reject` 在限额处返回 `402` |
+| `LARES_BUDGET_TENANT_MICROS` / `LARES_BUDGET_CHARACTER_MICROS` | `0` | 按 `LARES_BUDGET_PERIOD`（`month`）的花费上限（整数微元）；`0` 关闭 |
+| `LARES_PG_POOL_MODE` / `LARES_PG_POOL_SIZE` / `LARES_PG_POOL_TIMEOUT` | `session` / `5` / `5` | 有界 Postgres 连接池；`transaction` 面向事务级 pooler，其他取值被拒绝 |
+| `LARES_TOOL_WRITES_PER_TURN` | `3` | 单轮接受的 agent 工具记忆写入数；`0` 关闭工具写入 |
+| `LARES_STREAM_REPLAY_TTL` / `LARES_STREAM_REPLAY_MAX_TURNS` / `LARES_STREAM_REPLAY_MAX_FRAMES` | `300` / `64` / `1024` | SSE 轮次可重放的时长与保留量 |
+| `LARES_SCOPE_WEIGHTS` / `LARES_RERANK` / `LARES_MMR_LAMBDA` | 未设置 / `off` / 未设置 | 检索塑形：按 scope 的权重、对融合头部的词法重排、以及相关性/多样性权衡 |
+| `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` | `200` | `embeddings verify --adaptive` 自适应 `ef_search` 的上限 |
+| `LARES_OIDC_ALGORITHMS` / `LARES_OIDC_DEFAULT_TENANT` / `LARES_OIDC_DEFAULT_ROLES` / `LARES_OIDC_TIMEOUT` | `RS256` / `default` / `member` / `5` | 接受的 JWT 算法、claim 缺失时的回填值，以及 discovery/JWKS 超时 |
+
+> 当 `LARES_TOKEN` 与 `LARES_AUTH_SECRET` 都未设置时，**鉴权是关闭的**。此时 `lares serve` 拒绝绑定非 loopback 主机（包括 `0.0.0.0`、`::` 或解析为空的主机）：那会让 `/v1/dsar/{user_id}/export|erase` 在无凭据下对任意 `user_id` 开放。请设置 `--token`/`LARES_TOKEN`/`LARES_AUTH_SECRET`，或用 `--allow-unauthenticated-public` 显式接受该暴露（启动时会打印一行警告，指名主机与开放的端点）。
 
 ## HTTP API
 
 `lares serve` 用一份 HTTP 契约暴露引擎。它零依赖、默认 SQLite、默认绑定 loopback，内置可选鉴权、限流、幂等、SSE 和 Prometheus 指标。
+
+绑定主机按解析出的地址判断，而不是按写法：只有所有地址都落在 `127.0.0.0/8` 的主机才算 loopback（`::ffff:127.0.0.1` 会归一化为 `127.0.0.1`），所以 `localhost` 是 loopback，而解析到本机之外的名字不是。解析为空的主机在解析前即被拒绝，解析失败一律 fail closed。IPv6 绑定尚未支持（`address_family` 保持 `AF_INET`）：纯 IPv6 主机会被显式拒绝并返回 rc 2 与指名消息，而不是抛出 socket 堆栈。
 
 ```bash
 curl -s http://127.0.0.1:8787/health
@@ -574,7 +623,7 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | POST | `/v1/memories/undo` | 24 小时内撤销软删除 |
 | GET / POST | `/v1/memories/do-not-remember` | 列出或添加写入准入规则 |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | 删除规则 |
-| GET | `/v1/relationships/:characterId` | 亲密度与等级 |
+| GET | `/v1/relationships/:characterId` | 状态、衰减视图与近期事件（`user_id=`、`limit=`） |
 | POST | `/v1/proactive/decide` | 运行主动策略 |
 | GET | `/v1/proactive` | 主动决策历史 |
 | GET | `/v1/events` | 生活日志事件（`session_id`、`limit`） |
@@ -594,9 +643,41 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | POST | `/v1/maintenance/run` | 执行一次衰减 + 合并（admin） |
 | POST | `/v1/maintenance/schedule` | 把维护任务入队（admin） |
 
+### Agent 工具、世界、媒体与管理
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/v1/retrieve` | 为 agent 调用方排序 relic（dsh 插件的 `relic_search`） |
+| POST | `/v1/tools/memory/search\|write\|correct\|forget` | MCP 或 agent 调用方使用的记忆工具，各带自己的 span |
+| POST | `/v1/tools/approvals/:id` | 处理一次记忆工具审批 |
+| POST | `/v1/safety/screen` | 按当前策略筛查文本 |
+| POST | `/v1/chat/completions` | 同一引擎上的 OpenAI 兼容补全 |
+| POST | `/v1/scenes/:sceneId/turns` | 运行一轮场景对话 |
+| GET | `/v1/worlds/:worldId/facts` | 调用方租户的整个世界事实（运维读取） |
+| POST | `/v1/characters/:id/memories` | 带 turn 来源写入一条 relic（缺 `source_turn_id` 返回 `400`） |
+| PATCH | `/v1/characters/:id` | 编辑一个 Lar |
+| POST | `/v1/characters/:id/persona/upgrade` | 预览或应用一次批量人格升级 |
+| GET / POST | `/v1/characters/:id/experiments` | 列出或定义人格实验 |
+| GET | `/v1/characters/:id/experiments/:name/exposures` | 一个实验记录的曝光 |
+| POST | `/v1/conversations/:id/persona` | 切换会话固定的人格版本 |
+| GET | `/v1/memories/:id/provenance` | 把 relic 追溯到产生它的 turn |
+| GET | `/v1/turns/:turnId/trace` | 单轮的本地溯源链路 |
+| GET | `/v1/turns/:turnId/retrieval` | 单轮背后的检索快照 |
+| POST | `/v1/media` | 上传媒体进入隔离区 |
+| GET | `/v1/media/reviews` | 等待审核的隔离资产 |
+| POST | `/v1/media/reviews/:assetId` | 批准或拒绝一件隔离资产 |
+| GET | `/v1/media/:assetId` | 已批准的媒体字节；审核前返回 `409` |
+| GET | `/v1/admin/tenants` | 管理员可见的租户（`/v1/admin/tenants/:tenantId` 为单个摘要） |
+| GET | `/v1/admin/jobs` | 排队与死信任务（`/v1/admin/jobs/:jobId` 为单个） |
+| POST | `/v1/admin/jobs/:jobId/replay` | 重放一个死信任务 |
+| GET | `/v1/admin/moderation` | 审核日志 |
+| POST | `/v1/admin/moderation/:contentId/resolve` | 以终局决定关闭一条审核项 |
+| GET | `/v1/admin/audit` | 审计检索 |
+| GET / POST | `/v1/admin/flags[/:name]` | 服务已知的全部特性开关；打开或关闭一个 |
+
 列表端点接受 `limit`（1–100）和不透明 `cursor`，响应包含 `next_cursor`。在消息端点加 `?stream=1` 使用 Server-Sent Events（`meta`、`chunk`、`done`）。参考回复是确定性的（`engine: "reference"`）；配置模型后只换生成器，不换契约。
 
-完整请求/响应契约见 [`docs/API.md`](docs/API.md)。
+完整请求/响应契约见 [`docs/API.md`](docs/API.md)；71 条路径上的全部 80 个操作，连同其摘要、描述与响应码，由 `lares/openapi.json` 生成到 [`docs/reference/API.md`](docs/reference/API.md)。
 
 ## 记忆模型
 
@@ -695,6 +776,21 @@ result: PASS
 - **备份**：SQLite 用 `sqlite3 lares.db ".backup 'lares-backup.db'"`；Postgres 用供应商快照工具。
 - **容量冒烟**：`make load` 输出 rps 和 p50/p95/p99，不需要第三方客户端。容量测试时关闭限流。
 
+### Kubernetes（Helm）
+
+Chart 运行 API、worker 和迁移 hook，对接已有的 Secret；它绝不模板化密钥值。
+
+```bash
+kubectl create secret generic lares-secrets \
+  --from-literal=database-url='postgresql://lares:...' \
+  --from-literal=auth-secret="$(openssl rand -hex 32)"
+helm upgrade --install lares deploy/helm/lares \
+  --set image.tag=v0.2.0 \
+  --set existingSecret=lares-secrets
+```
+
+默认 `image.tag` 取 chart 的 `appVersion`（`v0.2.0`——发布工作流打的是带 `v` 前缀的镜像 tag）。迁移 Job 是 `pre-install,pre-upgrade` hook 且 `backoffLimit: 0`，迁移失败会停止 rollout，而不是在半套 schema 上反复重试。探针、PDB 与升级/回滚见 [`docs/OPERATIONS.md`](docs/OPERATIONS.md#kubernetes-helm)。
+
 完整配置、runbook 和扩展说明见 [`docs/OPERATIONS.md`](docs/OPERATIONS.md)。
 
 ## 开发
@@ -704,7 +800,8 @@ make test        # unittest 套件
 make bench       # CompanionBench v0 + v1
 make lint        # ruff（已安装时）
 make coverage    # 覆盖率门槛（80%）
-make ci          # lint + 测试 + bench + 覆盖率
+make sdk-check   # 生成的 Python SDK 过期时失败
+make ci          # lint + SDK 检查 + 测试 + bench 套件 + 门禁 + 覆盖率
 make demo        # 确定性端到端 demo
 ```
 
@@ -714,7 +811,7 @@ make demo        # 确定性端到端 demo
 python3 -m pip install -e ".[dev]"
 ```
 
-测试使用内存仓储和模型/嵌入器的 fake，不需要网络。CI 在 Python 3.11、3.12、3.13 上跑测试，在 3.12 上 lint 和覆盖率门槛，启动服务探测 `/health`，构建 Docker 镜像，并对 `postgres:16` 跑仓储契约。
+测试使用内存仓储和模型/嵌入器的 fake，不需要网络。CI 在 Python 3.11 到 3.14 上跑测试，在 3.12 上做 lint、覆盖率与 SDK 同步检查，探测已部署的服务，渲染并校验 Helm chart，构建 Docker 镜像，对 `postgres:16` 跑仓储契约，并在一个作业里完整重放 `make ci`。
 
 - **测试先行。** 每个可能回归的机制都要有测试：记忆、人格、主动、安全、流式、存储、租户。
 - **内核保持零依赖。** 引入依赖需要不可回避的理由，并在 PR 里说明。
@@ -731,11 +828,22 @@ python3 -m pip install -e ".[dev]"
 | `lares/memory.py` | relics、混合打分、衰减、分支、写入规划 |
 | `lares/proactive.py` | 效用、静默时段、上限 |
 | `lares/runtime.py` | 常驻 Lar 状态（心情、精力、亲密度） |
-| `lares/safety.py` | 年龄门禁 + 确定性内容策略 |
-| `lares/extract.py` | 启发式记忆抽取 |
+| `lares/safety.py`、`lares/pii.py` | 年龄门禁 + 内容策略；PII 检测与脱敏 |
+| `lares/extract.py`、`lares/episodes.py` | 启发式记忆抽取；确定性 episode 边界 |
 | `lares/embeddings.py` | 确定性 + OpenAI 兼容嵌入器 |
 | `lares/maintenance.py` | 衰减、合并、回填、保留期 |
-| `lares/companionbench.py` | CompanionBench v1 指标 + 评审端口 |
+| `lares/companionbench.py` | CompanionBench 指标 + 评审端口 |
+| `lares/relationships.py` | 信任/亲密/张力状态、衰减、事件日志 |
+| `lares/worldguard.py` | 面向隐藏世界事实的输出侧剧透守卫 |
+| `lares/scenes.py`、`lares/lore.py` | 多角色场景轮次；lorebook 激活 |
+| `lares/experiments.py` | 确定性人格 A/B 实验 |
+| `lares/media.py` | 媒体隔离、审核状态、scanner 端口 |
+| `lares/crypto.py`、`lares/keyring.py`、`lares/atrest.py` | AEAD seam、每租户密钥保管、仓储边界封存 |
+| `lares/audit.py` | 以哈希链实现的防篡改审计账本 |
+| `lares/controls.py` | "不要记住"模式原语 |
+| `lares/apikeys.py` | 带作用域的 API key：签发、哈希、scope 检查 |
+| `lares/mcp.py` | 零依赖的 stdio MCP 服务器 |
+| `lares/outbox.py`、`lares/webhooks.py` | 带重试/DLQ 的事件 outbox；外发投递 |
 | `lares/repository.py` | `Repository` 端口 + 内存/SQLite 适配器 |
 | `lares/postgres.py` | 可选 Postgres 适配器 |
 | `lares/llm.py` | 确定性 + OpenAI 兼容网关、重试/备用 |
@@ -745,12 +853,17 @@ python3 -m pip install -e ".[dev]"
 | `lares/jobs.py`、`lares/worker.py`、`lares/scheduler.py` | 持久化工作 |
 | `lares/payments.py` | 计费账本 + Stripe webhook 校验 |
 | `lares/config.py`、`lares/factory.py` | 环境配置 + 组合根 |
-| `lares/openapi.json` | OpenAPI 3 文档 |
-| `tests/` | 289 个 `unittest` 测试，使用 fake |
-| `docs/` | 设计、架构、API、记忆、人格、运维、安全 |
+| `lares/openapi.json` | OpenAPI 3 文档（80 个操作、71 条路径） |
+| `lares/cli.py` | 131 条命令的运维面 |
+| `lares/web/` | 免构建的双语网页控制台（lararium） |
+| `sdks/python/` | 生成的零依赖 Python SDK |
+| `tests/` | 5,001 个 `unittest` 测试，使用 fake（无 Postgres 或可选 extra 时跳过 298 个） |
+| `docs/` | 设计、架构、API、记忆、人格、运维、安全、发布、ADR、生成参考 |
 | `examples/` | SillyTavern V2 示例卡 |
-| `plugins/dsh-plugin-lares/` | DeepSeek Harness 桥接骨架 |
-| `scripts/load_test.py` | 零依赖压测脚本 |
+| `plugins/dsh-plugin-lares/` | DeepSeek Harness 桥（三个工具 + 提示词分节） |
+| `scripts/` | 文档与 SDK 生成器、周发布规划器、压测脚本 |
+| `deploy/helm/lares/` | Helm chart（API、worker、迁移 hook） |
+| `ops/` | Prometheus 告警规则、SLO 燃尽规则、Grafana 面板 |
 | `Dockerfile`、`docker-compose.yml` | 容器镜像 + 本地栈 |
 | `Makefile` | 全部本地入口 |
 
@@ -765,17 +878,26 @@ python3 -m pip install -e ".[dev]"
 | [`docs/PROACTIVITY.md`](docs/PROACTIVITY.md) | 效用、静默时段、上限、调度 |
 | [`docs/SAFETY.md`](docs/SAFETY.md) | 策略、级联、年龄、DSAR、保留期 |
 | [`docs/API.md`](docs/API.md) | HTTP 契约、鉴权、分页、错误 |
+| [`docs/MCP.md`](docs/MCP.md) | MCP stdio 传输、工具、资源、审计 |
+| [`docs/SDK.md`](docs/SDK.md) | Python SDK：安装、鉴权、流式、错误、漂移检查 |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 配置、Docker、Postgres、runbook |
+| [`docs/SLO.md`](docs/SLO.md) | SLI、30 天预算、燃尽告警 |
+| [`docs/RUNBOOK-BACKUP.md`](docs/RUNBOOK-BACKUP.md) | 快照备份与恢复演练 |
+| [`docs/RELEASE.md`](docs/RELEASE.md) | 版本如何打 tag、发布与验证 |
+| [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) | 签名的安全策略包：工件、门禁、验证 |
 | [`docs/COMPANIONBENCH.md`](docs/COMPANIONBENCH.md) | 检查、阈值、评审端口 |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | 阶段、门槛、预算、风险 |
+| [`docs/adr/`](docs/adr/) | 18 份已接受的架构决策 |
+| [`docs/releases/`](docs/releases/) | 周发布节奏与废弃 tag 账本 |
+| [`docs/reference/`](docs/reference/) | 生成的 CLI 与 API 参考 |
 
 ## 路线图
 
 | 版本 | 重点 |
 | --- | --- |
-| `v0.1` | 核心引擎、参考 HTTP 服务、SQLite/Postgres、CompanionBench v0 + v1（当前） |
-| `v0.2` | DeepSeek Harness 插件、模型侧评审、语音与推送 |
-| `v0.3` | 移动/Web 客户端、管理后台、真实支付渠道 |
+| `v0.1` | 已发布（2026-12-04）：核心引擎、参考 HTTP 服务、SQLite/Postgres、CompanionBench v0 + v1 |
+| `v0.2` | 当前（2026-12-21）：带剧透守卫的世界知识、关系、媒体隔离、静态加密、哈希链审计、人格实验、voice 示例、dsh 桥、可运维性 |
+| `v0.3` | 移动与 Web 客户端、托管产品、分类器级联安全审核、推送 |
 | `v0.5` | Postgres + pgvector 规模化、多实例限流与幂等 |
 | `v1.0` | 封闭内测 → 软启动：D7 > 20%、D1 > 40%、付费转化 > 3% |
 
