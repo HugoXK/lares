@@ -2,20 +2,24 @@
 
 Retention first. No paid acquisition until the memory and D7 gates pass.
 
-## Status (v0.1.0, in development)
+## Status (v0.2.0, 2026-12-21)
 
-- **Phase 0**: core contracts, persona/memory schemas, and benchmark are done.
-  The dsh spike is pending a Node 24 environment.
+- **Phase 0**: core contracts, persona/memory schemas, and the benchmark are
+  done. The dsh plugin is implemented and tested against a real `lares serve`.
 - **Phase 1**: auth, characters, conversations, messages, regenerate, memory
-  correction, branch/rollback, and baseline moderation are done.
-- **Phase 2**: proactive policy, decision log, and quiet hours are done; voice
-  and push are not.
-- **Phase 3**: billing ledger, moderation log, metrics, and Docker are done;
-  real payment providers and the admin UI are not.
+  correction, branch/rollback, and baseline moderation are done, plus persona
+  versions, executable canon, experiments, world knowledge, relationships,
+  and media quarantine.
+- **Phase 2**: proactive policy, decision log, and quiet hours are done, with
+  relationship-aware thresholds and the voice exemplar/consent system; TTS
+  voice and push are not.
+- **Phase 3**: billing ledger, moderation log, metrics, Docker, and the
+  operator surface — hash-chained audit, SLOs, backups, chaos, keys — are
+  done; real payment providers and the admin UI are not.
 - **Phase 4–5**: content, mobile client, and growth are next.
 
-The reference service is production-shaped, not production-ready: Postgres, a
-real identity provider, voice, and the dsh bridge remain.
+The reference service is production-shaped, not production-ready: a real
+identity provider, TTS voice, push, and the hosted product remain.
 
 ## Phase 0 — foundation (W1–W2)
 
