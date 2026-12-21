@@ -116,6 +116,10 @@ def verify_embeddings(
     model = provider.name
     mode = str(getattr(repo, "embedding_index_mode", lambda: "json")() or "json")
     adaptive = bool(adaptive)
+    if not adaptive and mode == "pgvector":
+        # The non-adaptive scan carries no per-call width, so pgvector keeps
+        # its configured value. Report only the width the scan used.
+        ef_search = None
     ef_search_base = (
         _configured_ef_search(repo) if ef_search is None else int(ef_search)
     )
