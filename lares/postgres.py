@@ -3128,15 +3128,24 @@ class PostgresRepository(SqliteRepository):
         }
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str,
+        ef_search: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         limit = int(k)
+        if self._embedding_mode == "pgvector" and ef_search is not None:
+            ef_search = int(ef_search)
+            if ef_search < 1:
+                raise ValueError("ef_search must be an integer >= 1")
         if limit <= 0:
             return []
         if self._embedding_mode != "pgvector":
             # The JSON path is the SQLite body: one implementation, and a
             # server without the extension never takes a different route.
-            return super().exact_embedding_scan(tenant_id, vector, limit, model=model)
+            return super().exact_embedding_scan(
+                tenant_id, vector, limit, model=model, ef_search=ef_search
+            )
+        if ef_search is None:
+            ef_search = self._embedding_hnsw_ef_search
         values = [float(value) for value in vector]
         # The stored column stays TEXT (a typed column needs a fixed dimension
         # and a migration); the per-dimension cast matches both the read and
@@ -3149,9 +3158,7 @@ class PostgresRepository(SqliteRepository):
         # hand the setting to the next query, and the planner sees it for this
         # ``<=>`` read. JSON mode never reaches this branch.
         with self._transaction_scope():
-            self._execute(
-                f"SET LOCAL hnsw.ef_search = {self._embedding_hnsw_ef_search}"
-            )
+            self._execute(f"SET LOCAL hnsw.ef_search = {ef_search}")
             rows = self._fetchall(
                 "SELECT e.memory_id AS memory_id, "
                 f"(e.vector::vector({dimension}) <=> ?::vector({dimension})) AS distance "

@@ -186,6 +186,9 @@ Lares — agent-native companions that remember.
 - `--sample`
 - `--k`
 - `--min-recall`
+- `--adaptive`: raise ef_search for a sampled query until it meets --min-recall
+- `--ef-search`
+- `--ef-search-max`
 - `--json`
 
 ## lares doctor

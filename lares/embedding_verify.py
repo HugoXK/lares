@@ -33,6 +33,33 @@ from .repository import rank_embedding_rows
 DEFAULT_SAMPLE = 100
 DEFAULT_K = 10
 DEFAULT_MIN_RECALL = 0.95
+DEFAULT_EF_SEARCH = 40
+DEFAULT_EF_SEARCH_MAX = 200
+
+
+def _configured_ef_search(repo: Any) -> int:
+    """The adapter's configured pgvector query width, or the global default."""
+
+    for attribute in ("embedding_hnsw_ef_search", "_embedding_hnsw_ef_search"):
+        value = getattr(repo, attribute, None)
+        if value is not None:
+            return int(value)
+    return DEFAULT_EF_SEARCH
+
+
+def _score_attempt(
+    actual: Sequence[Dict[str, Any]],
+    expected_ids: Sequence[str],
+    memory_id: str,
+    k: int,
+) -> Tuple[float, bool]:
+    """Recall and top-1 agreement of one ANN attempt, self row dropped."""
+
+    actual_ids = [
+        row["memory_id"] for row in actual if row["memory_id"] != memory_id
+    ][:k]
+    recall = len(set(expected_ids) & set(actual_ids)) / len(expected_ids)
+    return recall, bool(actual_ids and expected_ids[0] == actual_ids[0])
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:
@@ -64,8 +91,17 @@ def verify_embeddings(
     tenant_id: Optional[str] = None,
     sample: int = DEFAULT_SAMPLE,
     k: int = DEFAULT_K,
+    adaptive: bool = False,
+    ef_search: Optional[int] = None,
+    ef_search_max: Optional[int] = None,
+    min_recall: float = DEFAULT_MIN_RECALL,
 ) -> Dict[str, Any]:
-    """Compare the adapter's answer with the exact scan over the same rows."""
+    """Compare the adapter's answer with the exact scan over the same rows.
+
+    With ``adaptive`` and a pgvector adapter, a sampled query that misses the
+    recall target retries at double the query width, up to ``ef_search_max``,
+    and keeps the best attempt. Other adapters always answer once.
+    """
 
     provider = getattr(app, "embedding_provider", None)
     if provider is None:
@@ -79,6 +115,21 @@ def verify_embeddings(
     repo = app.repo
     model = provider.name
     mode = str(getattr(repo, "embedding_index_mode", lambda: "json")() or "json")
+    adaptive = bool(adaptive)
+    ef_search_base = (
+        _configured_ef_search(repo) if ef_search is None else int(ef_search)
+    )
+    if ef_search_base < 1:
+        raise ValueError("ef_search must be an integer >= 1")
+    ef_search_ceiling: Optional[int] = None
+    if adaptive:
+        ef_search_ceiling = (
+            DEFAULT_EF_SEARCH_MAX if ef_search_max is None else int(ef_search_max)
+        )
+        if ef_search_ceiling < 1:
+            raise ValueError("ef_search_max must be an integer >= 1")
+        if ef_search_ceiling < ef_search_base:
+            raise ValueError("ef_search_max must be >= ef_search")
     tenants = [tenant_id] if tenant_id is not None else list(repo.list_data_tenants())
 
     rows: List[Dict[str, Any]] = []
@@ -106,6 +157,8 @@ def verify_embeddings(
         hits = 0.0
         top1 = 0
         scored = 0
+        escalations = 0
+        ef_search_used = ef_search_base
         latencies: List[float] = []
         for memory_id, vector in chosen:
             # The query vector is itself a stored row; leaving it in on both
@@ -120,21 +173,46 @@ def verify_embeddings(
                 # a hit or a miss would both be a fiction.
                 continue
             expected = rank_embedding_rows(neighbours, vector, int(k))
-            started = time.monotonic()
-            actual = repo.exact_embedding_scan(
-                tenant, vector, int(k) + 1, model=model
-            )
-            latencies.append(time.monotonic() - started)
             expected_ids = [row["memory_id"] for row in expected]
-            actual_ids = [
-                row["memory_id"]
-                for row in actual
-                if row["memory_id"] != memory_id
-            ][: int(k)]
+            started = time.monotonic()
+            if adaptive and mode == "pgvector":
+                current = ef_search_base
+                best: Tuple[float, bool] = (0.0, False)
+                while True:
+                    actual = repo.exact_embedding_scan(
+                        tenant,
+                        vector,
+                        int(k) + 1,
+                        model=model,
+                        ef_search=current,
+                    )
+                    candidate = _score_attempt(
+                        actual, expected_ids, memory_id, int(k)
+                    )
+                    if candidate > best:
+                        best = candidate
+                    if candidate[0] >= min_recall or current >= ef_search_ceiling:
+                        break
+                    current = min(current * 2, ef_search_ceiling)
+                latencies.append(time.monotonic() - started)
+                hits += best[0]
+                if best[1]:
+                    top1 += 1
+                if current != ef_search_base:
+                    escalations += 1
+                ef_search_used = max(ef_search_used, current)
+            else:
+                actual = repo.exact_embedding_scan(
+                    tenant, vector, int(k) + 1, model=model
+                )
+                latencies.append(time.monotonic() - started)
+                recall, top1_hit = _score_attempt(
+                    actual, expected_ids, memory_id, int(k)
+                )
+                hits += recall
+                if top1_hit:
+                    top1 += 1
             scored += 1
-            hits += len(set(expected_ids) & set(actual_ids)) / len(expected_ids)
-            if actual_ids and expected_ids[0] == actual_ids[0]:
-                top1 += 1
         count = scored
         weighted_hits += hits
         sampled_total += count
@@ -152,6 +230,9 @@ def verify_embeddings(
                 "top1": round(top1 / count, 6) if count else None,
                 "p50_ms": _percentile(latencies, 0.50),
                 "p95_ms": _percentile(latencies, 0.95),
+                "ef_search_base": ef_search_base,
+                "ef_search_used": ef_search_used,
+                "escalations": escalations,
             }
         )
     report: Dict[str, Any] = {
@@ -159,6 +240,7 @@ def verify_embeddings(
         "index_mode": mode,
         "k": int(k),
         "sample": int(sample),
+        "adaptive": adaptive,
         "dim": dimensions[0] if len(dimensions) == 1 else dimensions,
         "tenants": rows,
         "rows": sum(row["rows"] for row in rows),

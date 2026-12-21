@@ -15,6 +15,10 @@ from typing import Dict, Optional, Tuple
 from .usage import CURRENCY_PATTERN
 
 
+class ConfigError(ValueError):
+    """An environment-derived configuration value is invalid."""
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -46,9 +50,9 @@ def _env_positive_int(name: str, default: int) -> int:
     try:
         value = int(raw)
     except ValueError as error:
-        raise ValueError(f"{name} must be an integer >= 1") from error
+        raise ConfigError(f"{name} must be an integer >= 1") from error
     if value < 1:
-        raise ValueError(f"{name} must be an integer >= 1")
+        raise ConfigError(f"{name} must be an integer >= 1")
     return value
 
 
@@ -240,13 +244,14 @@ class Config:
     embedding_model: Optional[str] = None
     embedding_dim: int = 256
     embedding_timeout: float = 5.0
-    #: pgvector HNSW build/query knobs (#16 P14e). ``m`` and
+    #: pgvector HNSW build/query knobs (#16 P14e, #869). ``m`` and
     #: ``ef_construction`` shape the index built by ``lares db reindex
-    #: --index``; ``ef_search`` is applied per query. Adaptive escalation is a
-    #: later card.
+    #: --index``; ``ef_search`` is applied per query and ``ef_search_max`` caps
+    #: adaptive escalation in ``embeddings verify``.
     embedding_hnsw_m: int = 16
     embedding_hnsw_ef_construction: int = 64
     embedding_hnsw_ef_search: int = 40
+    embedding_hnsw_ef_search_max: int = 200
     voice_scene_embeddings: bool = False
     async_extraction: bool = False
     trace_enabled: bool = True
@@ -366,6 +371,15 @@ class Config:
             raise ValueError(
                 "LARES_STREAM_REPLAY_MAX_TURNS must be at least 1"
             )
+        hnsw_ef_search = _env_positive_int("LARES_EMBEDDING_HNSW_EF_SEARCH", 40)
+        hnsw_ef_search_max = _env_positive_int(
+            "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX", 200
+        )
+        if hnsw_ef_search_max < hnsw_ef_search:
+            raise ConfigError(
+                "LARES_EMBEDDING_HNSW_EF_SEARCH_MAX must be >= "
+                "LARES_EMBEDDING_HNSW_EF_SEARCH"
+            )
         return cls(
             host=os.getenv("LARES_HOST", "127.0.0.1"),
             port=_env_int("LARES_PORT", 8787),
@@ -471,9 +485,8 @@ class Config:
             embedding_hnsw_ef_construction=_env_positive_int(
                 "LARES_EMBEDDING_HNSW_EF_CONSTRUCTION", 64
             ),
-            embedding_hnsw_ef_search=_env_positive_int(
-                "LARES_EMBEDDING_HNSW_EF_SEARCH", 40
-            ),
+            embedding_hnsw_ef_search=hnsw_ef_search,
+            embedding_hnsw_ef_search_max=hnsw_ef_search_max,
             voice_scene_embeddings=_env_bool("LARES_VOICE_SCENE_EMBEDDINGS", False),
             retention_days=max(0.0, _env_float("LARES_RETENTION_DAYS", 90.0)),
             tool_writes_per_turn=max(
