@@ -49,6 +49,15 @@ make docker-run
 Use a short imperative subject and explain the invariant in the body when the
 change touches memory, persona, or safety.
 
+## Changelog
+
+Record a user-visible change as one file in `changelog.d/`, named
+`<issue>.<slug>.<added|changed|fixed|removed>.md` and holding a single markdown
+bullet in the voice of the release record. The release folds every fragment
+into the `CHANGELOG.md` section of the version that ships it and empties the
+ledger, so a fragment is written once and not edited afterwards. Changes that
+only touch tests, docs, or CI need no fragment.
+
 ## Definition of done
 
 - Tests cover the new invariant and the suite stays green.
