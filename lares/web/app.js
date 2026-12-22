@@ -43,6 +43,9 @@ const state = {
   messages: [],
   memories: [],
   relationship: null,
+  memoryGeneration: 0,
+  receiptGeneration: 0,
+  conversationGeneration: 0,
   sendSeq: 0,
   streamAbort: null,
   streamBusy: false,
@@ -601,12 +604,10 @@ async function selectCharacter(id, { silent = false, conversationHint = null } =
     $("#memory-search").value = "";
     $("#message-text").value = "";
     state.conversation = null;
-    state.memories = [];
     state.messages = [];
     state.relationship = null;
     renderMessages();
-    renderMemories();
-    renderHearth();
+    replaceMemories([]);
     state.characterId = id;
     state.character = character;
     loadCanonEditor();
@@ -725,13 +726,14 @@ async function selectConversation(id, { silent = false } = {}) {
   if (state.conversationId !== id) {
     $("#message-text").value = "";
     state.messages = [];
-    state.memories = [];
     renderMessages();
-    renderMemories();
+    replaceMemories([]);
   }
   state.conversationId = id;
   state.conversation = conversation;
   state.branch = conversation.branch_id || "main";
+  const branch = state.branch;
+  const memoryGeneration = ++state.memoryGeneration;
   setComposerEnabled(true);
   renderConversationSelect();
   renderBranchSelect();
@@ -739,17 +741,17 @@ async function selectConversation(id, { silent = false } = {}) {
   try {
     const [messages, memories, relationship] = await Promise.all([
       apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages?receipts=1`),
-      apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
+      apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`),
       api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=${encodeURIComponent(subject())}`),
     ]);
     if (selection !== state.selection) return;
     state.messages = messages;
-    state.memories = memories;
     state.relationship = relationship;
     hydrateReceipts(id, messages);
     renderMessages({ stick: true });
-    renderMemories();
-    renderHearth();
+    if (branch === state.branch && memoryGeneration === state.memoryGeneration) {
+      replaceMemories(memories);
+    }
     say(roomNote, "");
     setHash();
   } catch (error) {
@@ -761,9 +763,20 @@ function hydrateReceipts(conversationId, messages) {
   // A reload keeps the "why" behind every assistant turn: the receipt is the
   // same retrieval evidence the live reply carried, with body text resolved
   // from the live relic at read time.
+  state.receiptGeneration += 1;
   for (const message of messages) {
     if (!message.receipt || message.role !== "assistant") continue;
-    applyReceipt(state.turns, `${conversationId}:${message.turn}`, message.receipt);
+    const key = `${conversationId}:${message.turn}`;
+    const live = state.turns.get(key);
+    if (live?.source === "live") {
+      // Keep the live evidence, but respect erasure and correction of its sources.
+      const resolved = receiptRecord(message.receipt)?.citations || [];
+      live.citations = live.citations.map(citation =>
+        resolved.find(item => item.memory_id === citation.memory_id &&
+          (item.erased || item.corrected_to || citation.erased || citation.corrected_to)) || citation);
+    } else {
+      applyReceipt(state.turns, key, message.receipt);
+    }
   }
 }
 
@@ -872,18 +885,25 @@ $("#relic-branch").addEventListener("change", async (event) => {
   setHash();
 });
 
+// Counts describe the entire selected branch, regardless of the search filter.
+function replaceMemories(memories) {
+  state.memoryGeneration += 1;
+  state.memories = memories;
+  renderMemories();
+  renderHearth();
+}
+
 async function loadMemories(branch) {
+  const selection = state.selection;
+  const generation = ++state.memoryGeneration;
   try {
-    const selection = state.selection;
     const items = await apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`);
     if (selection !== state.selection || branch !== state.branch) return;
-    state.memories = items;
-    renderMemories();
-    /* The hearth count and the home summary are derived from state.memories.
-       Every reload path (initial character load, delete, undo, citation
-       forget) goes through here, so refresh them together. */
-    renderHearth();
+    if (generation !== state.memoryGeneration) return;
+    replaceMemories(items);
   } catch (error) {
+    if (selection !== state.selection || branch !== state.branch) return;
+    if (generation !== state.memoryGeneration) return;
     say(roomNote, error.message, { error: true });
   }
 }
@@ -957,6 +977,10 @@ function abortStream() {
 
 function rememberTurn(conversationId, payload) {
   if (!payload || typeof payload.turn !== "number") return;
+  // A live turn owns stronger evidence than a receipt, and hydrateReceipts
+  // still merges later corrections/erasures into it. Do not advance
+  // receiptGeneration here: that would drop a correction/forget read-back
+  // that postdates the write and is already in flight.
   state.turns.set(`${conversationId}:${payload.turn}`, {
     source: "live",
     used: (payload.memories_used || []).length,
@@ -1094,30 +1118,33 @@ async function submitCitationCorrection(citation, input, save) {
   if (state.receiptBusy) return;
   state.receiptBusy = true;
   save.disabled = true;
-  let refetch = true;
   try {
-    await api(receiptActionUrl(citation.memory_id), {
-      method: "PATCH",
-      body: { text },
-    });
-    say(roomNote, t("note.corrected"));
-  } catch (error) {
-    const outcome = receiptActionOutcome(error && error.status);
-    if (outcome === "terminal") {
-      /* The relic was already gone or already replaced. Staying silent left
-         the button disabled with no words, which reads as a broken control;
-         the chip is refetched, so say what the refetch will show (#626 F4). */
-      say(roomNote, t("citation.terminal"));
-    } else {
-      say(roomNote, error.message, { error: true });
-      if (save.isConnected) save.disabled = false;
-      refetch = false;
+    let refetch = true;
+    try {
+      await api(receiptActionUrl(citation.memory_id), {
+        method: "PATCH",
+        body: { text },
+      });
+      say(roomNote, t("note.corrected"));
+    } catch (error) {
+      const outcome = receiptActionOutcome(error && error.status);
+      if (outcome === "terminal") {
+        /* The relic was already gone or already replaced. Staying silent left
+           the button disabled with no words, which reads as a broken control;
+           the chip is refetched, so say what the refetch will show (#626 F4). */
+        say(roomNote, t("citation.terminal"));
+      } else {
+        say(roomNote, error.message, { error: true });
+        if (save.isConnected) save.disabled = false;
+        refetch = false;
+      }
     }
+    /* Keep the write serialized through the read-back: releasing the busy
+       flag before the receipt returns lets a second edit race the first. */
+    if (refetch) await refreshReceipts();
   } finally {
     state.receiptBusy = false;
   }
-  if (!refetch) return;
-  await refreshReceipts();
 }
 
 function correctCitation(citation, row) {
@@ -1202,49 +1229,56 @@ async function forgetCitation(citation, button, confirm) {
   if (button) button.disabled = true;
   say(roomNote, t("note.forgetting"));
   try {
-    await api(receiptActionUrl(memoryId), { method: "DELETE" });
-    /* The relic panel announces a successful forget; the receipt used to
-       succeed silently, which left the reader unsure whether the click landed
-       (#626 F4). */
-    say(roomNote, t("note.citation_forgotten"));
-  } catch (error) {
-    const outcome = receiptActionOutcome(error && error.status);
-    if (outcome === "terminal") {
-      say(roomNote, t("citation.terminal"));
-    } else {
-      say(roomNote, error.message, { error: true });
-      if (button && button.isConnected) button.disabled = false;
+    try {
+      await api(receiptActionUrl(memoryId), { method: "DELETE" });
+      /* The relic panel announces a successful forget; the receipt used to
+         succeed silently, which left the reader unsure whether the click landed
+         (#626 F4). */
+      say(roomNote, t("note.citation_forgotten"));
+    } catch (error) {
+      const outcome = receiptActionOutcome(error && error.status);
+      if (outcome === "terminal") {
+        say(roomNote, t("citation.terminal"));
+      } else {
+        say(roomNote, error.message, { error: true });
+        if (button && button.isConnected) button.disabled = false;
+      }
     }
+    /* Hold the busy flag through the read-back so a second write cannot
+       interleave with this one and finish out of order. */
+    await refreshReceipts();
   } finally {
     state.receiptBusy = false;
   }
-  /* The chip, the relic list and the ground coverage are refreshed from the
-     next reads, so a wrong write cannot be papered over by a locally patched
-     chip. Reload the memories too: a forgotten citation changes the active
-     count the hearth and home summary show. */
-  await Promise.all([refreshReceipts(), loadMemories(state.branch)]);
 }
 
-/* A receipt write must not disturb the turn it is read in. A full
-   selectConversation() starts with abortStream(), so correcting an old
-   citation while a reply was streaming cancelled that reply (#626 F1).
-   Refresh only the message receipts; the live list, including its pending
-   bubble, is left to the stream's own render. */
+// Receipts resolve citation text, while the branch endpoint owns the inspector
+// and hearth. Neither read should cancel an in-flight reply.
 async function refreshReceipts() {
+  await Promise.all([loadMemories(state.branch), refreshMessageReceipts()]);
+}
+
+async function refreshMessageReceipts() {
   if (!state.conversationId) return;
+  const selection = state.selection;
   const conversationId = state.conversationId;
+  const generation = ++state.receiptGeneration;
   let messages;
   try {
     messages = await apiAll(
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`,
     );
   } catch (error) {
+    if (selection !== state.selection || state.conversationId !== conversationId) return;
+    if (generation !== state.receiptGeneration) return;
     say(roomNote, error.message, { error: true });
     return;
   }
-  if (state.conversationId !== conversationId) return;
+  if (selection !== state.selection || state.conversationId !== conversationId) return;
+  if (generation !== state.receiptGeneration) return;
   hydrateReceipts(conversationId, messages);
   if (state.streamBusy) return;
+  state.conversationGeneration += 1;
   state.messages = messages;
   renderMessages({ stick: true });
 }
@@ -1299,17 +1333,36 @@ function tracePanel(record) {
   return details;
 }
 
-function focusRelic(memoryId) {
+/* A citation names its immediate successor via ``corrected_to``. If that
+   successor was corrected again, the predecessor chain still points at the
+   now-hidden superseded row (``renderMemories`` filters those out), so follow
+   the chain to the row the reader can actually open. */
+export function resolveRelicTarget(memories, memoryId) {
+  const byId = new Map((memories || []).map((memory) => [memory.id, memory]));
+  const seen = new Set();
+  let current = memoryId;
+  while (current && byId.has(current)) {
+    const memory = byId.get(current);
+    if (memory.status !== "superseded") return current;
+    if (seen.has(current)) return null;
+    seen.add(current);
+    current = memory.meta && memory.meta.superseded_by;
+  }
+  return current || null;
+}
+
+function focusRelic(memoryId, { openPanel = true } = {}) {
   if ($("#memory-search").value) {
     $("#memory-search").value = "";
     renderMemories();
   }
-  const row = $(`#relic-list [data-memory-id="${cssEscape(memoryId)}"]`);
+  const targetId = resolveRelicTarget(state.memories, memoryId);
+  const row = targetId ? $(`#relic-list [data-memory-id="${cssEscape(targetId)}"]`) : null;
   if (!row) {
     say(roomNote, t("note.relic.missing"));
     return;
   }
-  showPanel("memories");
+  if (openPanel) showPanel("memories");
   row.classList.add("flash");
   row.scrollIntoView({ block: "center" });
   row.focus();
@@ -1592,20 +1645,30 @@ $("#message-text").addEventListener("keydown", (event) => {
 
 async function refreshConversation({ stick = false } = {}) {
   const selection = state.selection;
-  if (!state.conversationId) return;
+  const conversationId = state.conversationId;
+  const branch = state.branch;
+  if (!conversationId) return;
+  const memoryGeneration = ++state.memoryGeneration;
+  const receiptGeneration = ++state.receiptGeneration;
+  const conversationGeneration = ++state.conversationGeneration;
   const [messages, memories, conversation] = await Promise.all([
-    apiAll(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages`),
-    apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
-    api(`/v1/conversations/${encodeURIComponent(state.conversationId)}`),
+    apiAll(`/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`),
+    apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`),
+    api(`/v1/conversations/${encodeURIComponent(conversationId)}`),
   ]);
-  if (selection !== state.selection) return;
-  state.messages = messages;
-  state.memories = memories;
-  state.conversation = conversation;
-  const index = state.conversations.findIndex((item) => item.id === conversation.id);
-  if (index >= 0) state.conversations[index] = conversation;
-  renderMessages({ stick });
-  renderMemories();
+  if (selection !== state.selection || conversationId !== state.conversationId) return;
+  if (conversationGeneration === state.conversationGeneration) {
+    const receiptsCurrent = receiptGeneration === state.receiptGeneration;
+    state.messages = messages;
+    state.conversation = conversation;
+    const index = state.conversations.findIndex((item) => item.id === conversation.id);
+    if (index >= 0) state.conversations[index] = conversation;
+    if (receiptsCurrent) hydrateReceipts(conversationId, messages);
+    renderMessages({ stick });
+  }
+  if (branch === state.branch && memoryGeneration === state.memoryGeneration) {
+    replaceMemories(memories);
+  }
   renderConversationSelect();
   renderBranchSelect();
   await loadRelationship();
@@ -1738,14 +1801,9 @@ async function deleteMemory(memory, button) {
   say(roomNote, t("note.forgetting"));
   try {
     await api(`/v1/memories/${encodeURIComponent(memory.id)}`, { method: "DELETE" });
-    await loadMemories(state.branch);
+    await refreshReceipts();
     say(roomNote, t("note.forgotten"));
-    if ($("#memory-search").value) {
-    $("#memory-search").value = "";
-    renderMemories();
-  }
-  const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
-    if (row) row.focus();
+    focusRelic(memory.id, { openPanel: false });
   } catch (error) {
     say(roomNote, error.message, { error: true });
     if (button && button.isConnected) button.disabled = false;
@@ -1762,14 +1820,9 @@ async function undoMemory(memory) {
   say(roomNote, t("note.restoring"));
   try {
     await api("/v1/memories/undo", { method: "POST", body: { undo_token: token } });
-    await loadMemories(state.branch);
+    await refreshReceipts();
     say(roomNote, t("note.restored"));
-    if ($("#memory-search").value) {
-    $("#memory-search").value = "";
-    renderMemories();
-  }
-  const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
-    if (row) row.focus();
+    focusRelic(memory.id, { openPanel: false });
   } catch (error) {
     say(roomNote, error.message, { error: true });
   } finally {
@@ -1793,7 +1846,7 @@ function openEdit(memory, item) {
           body: { text },
         });
         say(roomNote, t("note.corrected"));
-        await loadMemories(state.branch);
+        await refreshReceipts();
       } catch (error) {
         say(roomNote, error.message, { error: true });
         save.disabled = false;
@@ -2102,5 +2155,11 @@ export {
   deleteMemory as __testDeleteMemory,
   undoMemory as __testUndoMemory,
   forgetCitation as __testForgetCitation,
+  hydrateReceipts as __testHydrateReceipts,
+  refreshReceipts as __testRefreshReceipts,
+  rememberTurn as __testRememberTurn,
+  refreshConversation as __testRefreshConversation,
+  selectConversation as __testSelectConversation,
+  submitCitationCorrection as __testSubmitCitationCorrection,
 };
 enter();

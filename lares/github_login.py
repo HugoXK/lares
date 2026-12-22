@@ -80,6 +80,11 @@ class Login:
                 "GitHub login requires client ID, secret, HTTPS origin "
                 "(HTTP only on loopback) and a 32+ character LARES_AUTH_SECRET"
             )
+        # Match the browser serialization used by the Origin header.
+        host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+        default_port = 443 if self.secure else 80
+        port = "" if url.port in (None, default_port) else f":{url.port}"
+        self.origin = f"{url.scheme}://{host}{port}"
         self.prefix = "__Host-lares_" if self.secure else "lares_"
 
     def cookie(self, name, value, ttl):

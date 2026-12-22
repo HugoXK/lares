@@ -401,6 +401,9 @@ python3 -m lares serve --port 8787
 
 ### GitHub 私人空间
 
+**开启 GitHub 登录即开放注册。** 所有能访问站点的 GitHub 账号都可以创建私人空间并消耗模型预算。
+如需限制注册，请先在网关控制访问范围。回调地址使用小写主机名并省略默认端口。
+
 在 GitHub 创建 OAuth App，回调地址填写 `https://你的域名/auth/github/callback`。
 向服务进程注入以下环境变量，重启服务。不要将密钥放进前端或提交到仓库。
 

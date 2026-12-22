@@ -139,7 +139,7 @@ try {
    settles into its empty shelf, which is exactly what the stub is for. */
 const {
   applyReceipt, citationIsActionable, formatTrace, groundingBlock,
-  receiptActionOutcome, receiptActionUrl, receiptRecord, tracePath,
+  receiptActionOutcome, receiptActionUrl, receiptRecord, resolveRelicTarget, tracePath,
   __testState: state,
   __testSelectCharacter: selectCharacter,
   __testReturnHome: returnHome,
@@ -147,6 +147,12 @@ const {
   __testDeleteMemory: deleteMemory,
   __testUndoMemory: undoMemory,
   __testForgetCitation: forgetCitation,
+  __testHydrateReceipts: hydrateReceipts,
+  __testRefreshReceipts: refreshReceipts,
+  __testRememberTurn: rememberTurn,
+  __testRefreshConversation: refreshConversation,
+  __testSelectConversation: selectConversation,
+  __testSubmitCitationCorrection: submitCitationCorrection,
 } = await import("../lares/web/app.js");
 
 /* ------------------------------------------------------ home refresh fixture */
@@ -184,6 +190,10 @@ function resetConsole(character = null) {
     messages: [],
     memories: [],
     relationship: null,
+    memoryGeneration: 0,
+    receiptGeneration: 0,
+    conversationGeneration: 0,
+    sendSeq: 0,
     streamBusy: false,
     turns: new Map(),
     relicBusy: false,
@@ -517,6 +527,438 @@ test("forgetting a cited memory reloads the memories behind the home count", asy
   assert.equal(state.memories.find((item) => item.id === "mem_1")?.status, "tombstoned");
   assert.equal(fakeNodeFor("#room-history").textContent, "home.one");
   assert.equal(fakeNodeFor("#return-summary").textContent, "home.one");
+});
+
+test("a delayed memory refresh cannot overwrite a newer refresh", async () => {
+  /* Two refreshes in the same branch/selection used to race: the delayed
+     first response resolved last and replaced the newer memories. */
+  resetConsole({ id: "lar_1", name: "Miso" });
+  state.characterId = "lar_1";
+  let calls = 0;
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  mockApi(async (path) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      calls += 1;
+      if (calls === 1) return first;
+      return { status: 200, body: { items: [activeMemory("mem_new", "Rose tea")], next_cursor: null } };
+    }
+    throw new Error(`unexpected request ${path}`);
+  });
+
+  const older = loadMemories("main");
+  const newer = loadMemories("main");
+  await newer;
+  assert.deepEqual(state.memories.map((memory) => memory.id), ["mem_new"]);
+
+  releaseFirst({
+    status: 200,
+    body: { items: [activeMemory("mem_stale", "Mint tea")], next_cursor: null },
+  });
+  await older;
+  assert.deepEqual(
+    state.memories.map((memory) => memory.id),
+    ["mem_new"],
+    "the delayed first response must be ignored",
+  );
+});
+
+test("a delayed refreshConversation cannot overwrite newer memories", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  Object.assign(state, {
+    characterId: "lar_1",
+    branch: "main",
+    conversationId: "conv_1",
+    conversation: { id: "conv_1", branch_id: "main" },
+    conversations: [{ id: "conv_1", branch_id: "main" }],
+  });
+  let memoryCalls = 0;
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  mockApi(async (path) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      memoryCalls += 1;
+      if (memoryCalls === 1) return first;
+      return {
+        status: 200,
+        body: {
+          items: [
+            { id: "mem_1", status: "superseded", meta: { superseded_by: "mem_2" } },
+            activeMemory("mem_2", "Rose tea"),
+          ],
+          next_cursor: null,
+        },
+      };
+    }
+    if (path.startsWith("/v1/conversations/conv_1/messages")) {
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path === "/v1/conversations/conv_1") {
+      return { status: 200, body: { id: "conv_1", branch_id: "main" } };
+    }
+    if (path.startsWith("/v1/relationships/lar_1")) {
+      return { status: 200, body: { affinity: 0.5, interactions: 1 } };
+    }
+    throw new Error(`unexpected request ${path}`);
+  });
+
+  const refreshing = refreshConversation();
+  for (let i = 0; i < 100 && memoryCalls === 0; i += 1) await Promise.resolve();
+  await loadMemories("main");
+  assert.deepEqual(
+    state.memories.map((memory) => [memory.id, memory.status]),
+    [["mem_1", "superseded"], ["mem_2", "active"]],
+  );
+
+  releaseFirst({
+    status: 200,
+    body: { items: [activeMemory("mem_1", "Mint tea")], next_cursor: null },
+  });
+  await refreshing;
+  assert.deepEqual(
+    state.memories.map((memory) => [memory.id, memory.status]),
+    [["mem_1", "superseded"], ["mem_2", "active"]],
+    "the delayed conversation refresh must not restore the pre-correction relic",
+  );
+});
+
+test("a stream turn keeps an in-flight citation correction read-back", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  Object.assign(state, {
+    characterId: "lar_1",
+    branch: "main",
+    conversationId: "conv_1",
+    conversation: { id: "conv_1", branch_id: "main" },
+    conversations: [{ id: "conv_1", branch_id: "main" }],
+  });
+  const key = "conv_1:1";
+  state.turns.set(key, {
+    source: "live",
+    used: 1,
+    written: 0,
+    critic: null,
+    citations: [{ memory_id: "mem_1", text: "Mint tea", erased: false }],
+    grounding: { status: "grounded", claims: 1, supported: 1 },
+  });
+  const corrected = [
+    { id: "mem_1", status: "superseded", meta: { superseded_by: "mem_2" } },
+    activeMemory("mem_2", "Rose tea"),
+  ];
+  const freshMessages = [
+    {
+      role: "assistant", id: "msg_1", turn: 1, text: "Tea?", created_at: "2026-01-01T00:00:00Z",
+      receipt: { candidates: [{ memory_id: "mem_1", text: null, corrected_to: "mem_2" }] },
+    },
+    {
+      role: "assistant", id: "msg_2", turn: 2, text: "More tea?", created_at: "2026-01-01T00:01:00Z",
+      receipt: { candidates: [{ memory_id: "mem_2", text: "Rose tea" }] },
+    },
+  ];
+  let messagesCalls = 0;
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  mockApi(async (path, options) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      return { status: 200, body: { items: corrected, next_cursor: null } };
+    }
+    if (path.startsWith("/v1/conversations/conv_1/messages")) {
+      messagesCalls += 1;
+      if (messagesCalls === 1) return first;
+      return { status: 200, body: { items: freshMessages, next_cursor: null } };
+    }
+    if (path === "/v1/conversations/conv_1") {
+      return { status: 200, body: { id: "conv_1", branch_id: "main" } };
+    }
+    if (path.startsWith("/v1/relationships/lar_1")) {
+      return { status: 200, body: { affinity: 0.5, interactions: 1 } };
+    }
+    if (path === "/v1/memories/mem_1" && options.method === "PATCH") {
+      return { status: 200, body: {} };
+    }
+    throw new Error(`unexpected request ${options.method || "GET"} ${path}`);
+  });
+
+  const pending = submitCitationCorrection(
+    { memory_id: "mem_1" },
+    { value: "Rose tea", focus: () => {} },
+    { disabled: false, isConnected: true },
+  );
+  for (let i = 0; i < 100 && messagesCalls === 0; i += 1) await Promise.resolve();
+  assert.equal(messagesCalls, 1, "the correction receipt read-back should be in flight");
+
+  rememberTurn("conv_1", {
+    turn: 2,
+    memories_used: ["mem_2"],
+    citations: [{ memory_id: "mem_2", text: "Rose tea", erased: false }],
+    grounding: { status: "grounded", claims: 1, supported: 1 },
+  });
+  await refreshConversation();
+
+  assert.equal(state.turns.get(key).citations[0].corrected_to, "mem_2");
+  assert.equal(state.turns.get("conv_1:2").source, "live");
+  assert.equal(state.messages.length, 2);
+  assert.equal(state.messages[0].receipt.candidates[0].corrected_to, "mem_2");
+
+  releaseFirst({
+    status: 200,
+    body: {
+      items: [{
+        role: "assistant", id: "msg_1", turn: 1, text: "Tea?", created_at: "2026-01-01T00:00:00Z",
+        receipt: { candidates: [{ memory_id: "mem_1", text: "Mint tea" }] },
+      }],
+      next_cursor: null,
+    },
+  });
+  await pending;
+  assert.equal(
+    state.turns.get(key).citations[0].corrected_to,
+    "mem_2",
+    "the older in-flight read-back must not revert the fresh receipt",
+  );
+  assert.equal(state.messages.length, 2, "the stream turn stays in the transcript");
+});
+
+test("a delayed selectConversation memory list cannot replace another branch", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  Object.assign(state, {
+    characterId: "lar_1",
+    branch: "main",
+    conversations: [{ id: "conv_1", branch_id: "main" }],
+  });
+  let memoryCalls = 0;
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  mockApi(async (path) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      memoryCalls += 1;
+      if (memoryCalls === 1) return first;
+      return { status: 200, body: { items: [activeMemory("mem_alt", "Oolong tea")], next_cursor: null } };
+    }
+    if (path.startsWith("/v1/conversations/conv_1/messages")) {
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path.startsWith("/v1/relationships/lar_1")) {
+      return { status: 200, body: { affinity: 0.5, interactions: 1 } };
+    }
+    throw new Error(`unexpected request ${path}`);
+  });
+
+  const selecting = selectConversation("conv_1", { silent: true });
+  for (let i = 0; i < 100 && memoryCalls === 0; i += 1) await Promise.resolve();
+  state.branch = "alt";
+  await loadMemories("alt");
+  assert.deepEqual(state.memories.map((memory) => memory.id), ["mem_alt"]);
+
+  releaseFirst({
+    status: 200,
+    body: { items: [activeMemory("mem_old", "Mint tea")], next_cursor: null },
+  });
+  await selecting;
+  assert.deepEqual(
+    state.memories.map((memory) => memory.id),
+    ["mem_alt"],
+    "the main-branch response must not replace the selected branch",
+  );
+});
+
+test("a delayed receipt refresh cannot revert a live citation", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  Object.assign(state, {
+    characterId: "lar_1",
+    branch: "main",
+    conversationId: "conv_1",
+    conversation: { id: "conv_1", branch_id: "main" },
+    conversations: [{ id: "conv_1", branch_id: "main" }],
+  });
+  const key = "conv_1:1";
+  state.turns.set(key, {
+    source: "live",
+    used: 1,
+    written: 0,
+    critic: null,
+    citations: [{ memory_id: "mem_old", text: "Mint tea", erased: false }],
+    grounding: { status: "grounded", claims: 1, supported: 1 },
+  });
+  let messageCalls = 0;
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  mockApi(async (path) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      return { status: 200, body: { items: [activeMemory("mem_new", "Rose tea")], next_cursor: null } };
+    }
+    if (path.startsWith("/v1/conversations/conv_1/messages?")) {
+      messageCalls += 1;
+      if (messageCalls === 1) return first;
+      return {
+        status: 200,
+        body: {
+          items: [{
+            role: "assistant", turn: 1,
+            receipt: {
+              candidates: [{
+                memory_id: "mem_old", text: null, erased: false, corrected_to: "mem_new",
+              }],
+            },
+          }],
+          next_cursor: null,
+        },
+      };
+    }
+    throw new Error(`unexpected request ${path}`);
+  });
+
+  const older = refreshReceipts();
+  const newer = refreshReceipts();
+  await newer;
+  assert.equal(state.turns.get(key).citations[0].corrected_to, "mem_new");
+
+  releaseFirst({
+    status: 200,
+    body: {
+      items: [{
+        role: "assistant", turn: 1,
+        receipt: { candidates: [{ memory_id: "mem_old", text: "Mint tea" }] },
+      }],
+      next_cursor: null,
+    },
+  });
+  await older;
+  const citation = state.turns.get(key).citations[0];
+  assert.equal(citation.corrected_to, "mem_new", "the stale receipt must be ignored");
+  assert.equal(state.turns.get(key).source, "live");
+  assert.equal(state.turns.get(key).grounding.status, "grounded");
+});
+
+test("forgetCitation keeps receiptBusy until the read-back resolves", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  Object.assign(state, {
+    characterId: "lar_1",
+    branch: "main",
+    conversationId: "conv_1",
+    conversation: { id: "conv_1", branch_id: "main" },
+    conversations: [{ id: "conv_1", branch_id: "main" }],
+  });
+  let releaseMessages;
+  const delayed = new Promise((resolve) => { releaseMessages = resolve; });
+  let messagesCalls = 0;
+  mockApi(async (path, options) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path.startsWith("/v1/conversations/conv_1/messages?")) {
+      messagesCalls += 1;
+      if (messagesCalls === 1) return delayed;
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path === "/v1/memories/mem_1" && options.method === "DELETE") {
+      return { status: 204, body: null };
+    }
+    throw new Error(`unexpected request ${options.method || "GET"} ${path}`);
+  });
+
+  const pending = forgetCitation({ memory_id: "mem_1" }, null, null);
+  for (let i = 0; i < 100 && messagesCalls === 0; i += 1) await Promise.resolve();
+  assert.equal(messagesCalls, 1, "the receipt read-back should be in flight");
+  assert.equal(state.receiptBusy, true, "busy must stay held through the read-back");
+
+  releaseMessages({ status: 200, body: { items: [], next_cursor: null } });
+  await pending;
+  assert.equal(state.receiptBusy, false);
+});
+
+test("submitCitationCorrection keeps receiptBusy until the read-back resolves", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  Object.assign(state, {
+    characterId: "lar_1",
+    branch: "main",
+    conversationId: "conv_1",
+    conversation: { id: "conv_1", branch_id: "main" },
+    conversations: [{ id: "conv_1", branch_id: "main" }],
+  });
+  let releaseMessages;
+  const delayed = new Promise((resolve) => { releaseMessages = resolve; });
+  let messagesCalls = 0;
+  mockApi(async (path, options) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path.startsWith("/v1/conversations/conv_1/messages?")) {
+      messagesCalls += 1;
+      if (messagesCalls === 1) return delayed;
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path === "/v1/memories/mem_1" && options.method === "PATCH") {
+      return { status: 200, body: {} };
+    }
+    throw new Error(`unexpected request ${options.method || "GET"} ${path}`);
+  });
+  const input = { value: "Rose tea", focus: () => {} };
+  const save = { disabled: false, isConnected: true };
+  const pending = submitCitationCorrection({ memory_id: "mem_1" }, input, save);
+  for (let i = 0; i < 100 && messagesCalls === 0; i += 1) await Promise.resolve();
+  assert.equal(messagesCalls, 1, "the receipt read-back should be in flight");
+  assert.equal(state.receiptBusy, true, "busy must stay held through the read-back");
+  assert.equal(save.disabled, true);
+
+  releaseMessages({ status: 200, body: { items: [], next_cursor: null } });
+  await pending;
+  assert.equal(state.receiptBusy, false);
+});
+
+test("hydrateReceipts keeps a live turn and follows its corrected successor", () => {
+  resetConsole();
+  const key = "conv_1:1";
+  state.turns.set(key, {
+    source: "live",
+    used: 1,
+    written: 0,
+    critic: { score: 0.9 },
+    citations: [{ memory_id: "mem_old", text: "Mint tea", erased: false }],
+    grounding: { status: "grounded", claims: 1, supported: 1 },
+  });
+  hydrateReceipts("conv_1", [{
+    role: "assistant", turn: 1,
+    receipt: {
+      candidates: [{ memory_id: "mem_old", text: null, erased: false, corrected_to: "mem_new" }],
+    },
+  }]);
+  let record = state.turns.get(key);
+  assert.equal(record.source, "live");
+  assert.equal(record.grounding.status, "grounded");
+  assert.equal(record.citations[0].memory_id, "mem_old");
+  assert.equal(record.citations[0].text, null);
+  assert.equal(record.citations[0].erased, false);
+  assert.equal(record.citations[0].corrected_to, "mem_new");
+
+  hydrateReceipts("conv_1", [{
+    role: "assistant", turn: 1,
+    receipt: {
+      candidates: [{ memory_id: "mem_old", text: null, erased: true, corrected_to: null }],
+    },
+  }]);
+  record = state.turns.get(key);
+  assert.equal(record.source, "live");
+  assert.equal(record.citations[0].erased, true);
+  assert.equal(record.citations[0].corrected_to, null);
+});
+
+test("a corrected citation follows the superseded chain to the visible relic", () => {
+  const memories = [
+    { id: "mem_1", status: "superseded", meta: { superseded_by: "mem_2" } },
+    { id: "mem_2", status: "superseded", meta: { superseded_by: "mem_3" } },
+    { id: "mem_3", status: "active", text: "Rose tea", meta: {} },
+    { id: "mem_4", status: "tombstoned", text: "", meta: {} },
+    { id: "mem_5", status: "superseded", meta: { superseded_by: "mem_4" } },
+  ];
+  assert.equal(resolveRelicTarget(memories, "mem_1"), "mem_3");
+  assert.equal(resolveRelicTarget(memories, "mem_2"), "mem_3");
+  assert.equal(resolveRelicTarget(memories, "mem_3"), "mem_3");
+  assert.equal(resolveRelicTarget(memories, "mem_5"), "mem_4");
+  assert.equal(resolveRelicTarget(memories, "mem_unknown"), "mem_unknown");
+  assert.equal(resolveRelicTarget([
+    { id: "mem_a", status: "superseded", meta: { superseded_by: "mem_b" } },
+    { id: "mem_b", status: "superseded", meta: { superseded_by: "mem_a" } },
+  ], "mem_a"), null, "a supersession cycle must not loop forever");
 });
 
 test("the two receipt actions exist in both languages", async () => {
