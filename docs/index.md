@@ -555,6 +555,11 @@ light and dark palettes, and reduced motion.
 
 ### GitHub personal spaces
 
+**Registration is open in GitHub mode.** Every GitHub account reaching the
+origin can create a personal tenant and consume model budget. For a private
+deployment, restrict access at the gateway before enabling login. Use a
+lowercase hostname and omit the default port in the registered callback.
+
 Register a GitHub OAuth App with callback `<origin>/auth/github/callback`.
 Set `LARES_GITHUB_ORIGIN` to the public HTTPS origin without a path (HTTP on
 loopback for development), `LARES_GITHUB_CLIENT_ID`, `LARES_GITHUB_CLIENT_SECRET`

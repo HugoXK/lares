@@ -351,7 +351,10 @@ addresses are normalised to their IPv4 form before the bind.
 
 - Static token: set `LARES_TOKEN`, send `Authorization: Bearer <token>`. It is
   an admin principal.
-- GitHub console login is opt-in. Configure all three GitHub settings and the
+- GitHub console login is opt-in. Any GitHub account that can reach the site
+  can provision a tenant and spend model budget. Restrict access at the edge
+  before enabling a private deployment. Register a lowercase callback host
+  without the default port. Configure all three GitHub settings and the
   signing secret above. Register `<origin>/auth/github/callback` with GitHub.
   Exclude OAuth query strings from logs. Preserve Origin, Cookie and
   X-Lares-Session, disable proxy caching and avoid injected bearer credentials.

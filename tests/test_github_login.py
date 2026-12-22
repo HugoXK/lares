@@ -17,7 +17,7 @@ class GitHubTests(unittest.TestCase):
     def setUp(self):
         self.origin = "https://home.example"
         self.config = Config(
-            github_origin=self.origin, github_client_id="client", github_client_secret="server-only"
+            github_origin="https://HOME.example:443/", github_client_id="client", github_client_secret="server-only"
         )
         self.server = LaresServer(App(auth_secret="s" * 40), port=0, config=self.config)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -42,6 +42,7 @@ class GitHubTests(unittest.TestCase):
         status, headers, _ = self.request("/auth/github")
         self.assertEqual(status, 303)
         params = parse_qs(urlsplit(headers["Location"]).query)
+        self.assertEqual(params["redirect_uri"], [self.origin + "/auth/github/callback"])
         self.assertEqual(params["code_challenge_method"], ["S256"])
         callback = "/auth/github/callback?code=abc&state=" + params["state"][0]
         flow = {"Cookie": headers["Set-Cookie"].split(";")[0]}

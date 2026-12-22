@@ -601,12 +601,10 @@ async function selectCharacter(id, { silent = false, conversationHint = null } =
     $("#memory-search").value = "";
     $("#message-text").value = "";
     state.conversation = null;
-    state.memories = [];
     state.messages = [];
     state.relationship = null;
     renderMessages();
-    renderMemories();
-    renderHearth();
+    replaceMemories([]);
     state.characterId = id;
     state.character = character;
     loadCanonEditor();
@@ -725,9 +723,8 @@ async function selectConversation(id, { silent = false } = {}) {
   if (state.conversationId !== id) {
     $("#message-text").value = "";
     state.messages = [];
-    state.memories = [];
     renderMessages();
-    renderMemories();
+    replaceMemories([]);
   }
   state.conversationId = id;
   state.conversation = conversation;
@@ -744,12 +741,10 @@ async function selectConversation(id, { silent = false } = {}) {
     ]);
     if (selection !== state.selection) return;
     state.messages = messages;
-    state.memories = memories;
     state.relationship = relationship;
     hydrateReceipts(id, messages);
     renderMessages({ stick: true });
-    renderMemories();
-    renderHearth();
+    replaceMemories(memories);
     say(roomNote, "");
     setHash();
   } catch (error) {
@@ -763,7 +758,17 @@ function hydrateReceipts(conversationId, messages) {
   // from the live relic at read time.
   for (const message of messages) {
     if (!message.receipt || message.role !== "assistant") continue;
-    applyReceipt(state.turns, `${conversationId}:${message.turn}`, message.receipt);
+    const key = `${conversationId}:${message.turn}`;
+    const live = state.turns.get(key);
+    if (live?.source === "live") {
+      // Keep the live evidence, but respect erasure and correction of its sources.
+      const resolved = receiptRecord(message.receipt)?.citations || [];
+      live.citations = live.citations.map(citation =>
+        resolved.find(item => item.memory_id === citation.memory_id &&
+          (item.erased || item.corrected_to || citation.erased || citation.corrected_to)) || citation);
+    } else {
+      applyReceipt(state.turns, key, message.receipt);
+    }
   }
 }
 
@@ -872,17 +877,19 @@ $("#relic-branch").addEventListener("change", async (event) => {
   setHash();
 });
 
+// Counts describe the entire selected branch, regardless of the search filter.
+function replaceMemories(memories) {
+  state.memories = memories;
+  renderMemories();
+  renderHearth();
+}
+
 async function loadMemories(branch) {
   try {
     const selection = state.selection;
     const items = await apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`);
     if (selection !== state.selection || branch !== state.branch) return;
-    state.memories = items;
-    renderMemories();
-    /* The hearth count and the home summary are derived from state.memories.
-       Every reload path (initial character load, delete, undo, citation
-       forget) goes through here, so refresh them together. */
-    renderHearth();
+    replaceMemories(items);
   } catch (error) {
     say(roomNote, error.message, { error: true });
   }
@@ -1218,20 +1225,18 @@ async function forgetCitation(citation, button, confirm) {
   } finally {
     state.receiptBusy = false;
   }
-  /* The chip, the relic list and the ground coverage are refreshed from the
-     next reads, so a wrong write cannot be papered over by a locally patched
-     chip. Reload the memories too: a forgotten citation changes the active
-     count the hearth and home summary show. */
-  await Promise.all([refreshReceipts(), loadMemories(state.branch)]);
+  await refreshReceipts();
 }
 
-/* A receipt write must not disturb the turn it is read in. A full
-   selectConversation() starts with abortStream(), so correcting an old
-   citation while a reply was streaming cancelled that reply (#626 F1).
-   Refresh only the message receipts; the live list, including its pending
-   bubble, is left to the stream's own render. */
+// Receipts resolve citation text, while the branch endpoint owns the inspector
+// and hearth. Neither read should cancel an in-flight reply.
 async function refreshReceipts() {
+  await Promise.all([loadMemories(state.branch), refreshMessageReceipts()]);
+}
+
+async function refreshMessageReceipts() {
   if (!state.conversationId) return;
+  const selection = state.selection;
   const conversationId = state.conversationId;
   let messages;
   try {
@@ -1242,7 +1247,7 @@ async function refreshReceipts() {
     say(roomNote, error.message, { error: true });
     return;
   }
-  if (state.conversationId !== conversationId) return;
+  if (selection !== state.selection || state.conversationId !== conversationId) return;
   hydrateReceipts(conversationId, messages);
   if (state.streamBusy) return;
   state.messages = messages;
@@ -1299,7 +1304,7 @@ function tracePanel(record) {
   return details;
 }
 
-function focusRelic(memoryId) {
+function focusRelic(memoryId, { openPanel = true } = {}) {
   if ($("#memory-search").value) {
     $("#memory-search").value = "";
     renderMemories();
@@ -1309,7 +1314,7 @@ function focusRelic(memoryId) {
     say(roomNote, t("note.relic.missing"));
     return;
   }
-  showPanel("memories");
+  if (openPanel) showPanel("memories");
   row.classList.add("flash");
   row.scrollIntoView({ block: "center" });
   row.focus();
@@ -1600,12 +1605,11 @@ async function refreshConversation({ stick = false } = {}) {
   ]);
   if (selection !== state.selection) return;
   state.messages = messages;
-  state.memories = memories;
   state.conversation = conversation;
   const index = state.conversations.findIndex((item) => item.id === conversation.id);
   if (index >= 0) state.conversations[index] = conversation;
   renderMessages({ stick });
-  renderMemories();
+  replaceMemories(memories);
   renderConversationSelect();
   renderBranchSelect();
   await loadRelationship();
@@ -1738,14 +1742,9 @@ async function deleteMemory(memory, button) {
   say(roomNote, t("note.forgetting"));
   try {
     await api(`/v1/memories/${encodeURIComponent(memory.id)}`, { method: "DELETE" });
-    await loadMemories(state.branch);
+    await refreshReceipts();
     say(roomNote, t("note.forgotten"));
-    if ($("#memory-search").value) {
-    $("#memory-search").value = "";
-    renderMemories();
-  }
-  const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
-    if (row) row.focus();
+    focusRelic(memory.id, { openPanel: false });
   } catch (error) {
     say(roomNote, error.message, { error: true });
     if (button && button.isConnected) button.disabled = false;
@@ -1762,14 +1761,9 @@ async function undoMemory(memory) {
   say(roomNote, t("note.restoring"));
   try {
     await api("/v1/memories/undo", { method: "POST", body: { undo_token: token } });
-    await loadMemories(state.branch);
+    await refreshReceipts();
     say(roomNote, t("note.restored"));
-    if ($("#memory-search").value) {
-    $("#memory-search").value = "";
-    renderMemories();
-  }
-  const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
-    if (row) row.focus();
+    focusRelic(memory.id, { openPanel: false });
   } catch (error) {
     say(roomNote, error.message, { error: true });
   } finally {
@@ -1793,7 +1787,7 @@ function openEdit(memory, item) {
           body: { text },
         });
         say(roomNote, t("note.corrected"));
-        await loadMemories(state.branch);
+        await refreshReceipts();
       } catch (error) {
         say(roomNote, error.message, { error: true });
         save.disabled = false;
