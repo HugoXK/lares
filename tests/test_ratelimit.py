@@ -1,10 +1,21 @@
+import http.client
+import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 
-from lares.ratelimit import RateLimiter, SqliteRateLimitStore, bucket_key
+from lares.app import App
+from lares.config import Config
+from lares.ratelimit import (
+    RateLimiter,
+    SqliteRateLimitStore,
+    bucket_key,
+    route_cost,
+)
 from lares.repository import SqliteRepository
+from lares.server import LaresServer
 
 
 class Clock:
@@ -92,3 +103,83 @@ class BucketKeyHashingTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], bucket_key("Bearer admin-secret"))
         self.assertNotIn("admin-secret", rows[0][0])
+
+
+class RouteCostTests(unittest.TestCase):
+    def test_route_cost_orders_a_stream_above_a_read(self):
+        self.assertEqual(route_cost("GET", "/health"), 0.0)
+        self.assertEqual(route_cost("GET", "/v1/health"), 0.0)
+        self.assertEqual(route_cost("GET", "/v1/characters"), 1.0)
+        self.assertEqual(
+            route_cost("POST", "/v1/conversations/c1/messages"), 4.0
+        )
+        self.assertEqual(
+            route_cost("POST", "/v1/conversations/c1/messages?stream=true"), 6.0
+        )
+        self.assertEqual(route_cost("POST", "/v1/chat/completions?stream=1"), 6.0)
+        self.assertEqual(route_cost("POST", "/v1/unknown"), 1.0)
+
+
+class CostStore:
+    def __init__(self):
+        self.costs = []
+
+    def take(self, key, cost, rate, burst, now):
+        self.costs.append(cost)
+        return True, 0.0
+
+
+class CostChargingTests(unittest.TestCase):
+    def test_the_route_cost_reaches_the_store_and_zero_bypasses_it(self):
+        store = CostStore()
+        limiter = RateLimiter(rate_per_minute=60, burst=10, store=store)
+        self.assertTrue(limiter.allow("k", cost=4.0)[0])
+        self.assertTrue(limiter.allow("k", cost=0.0)[0])
+        self.assertEqual(store.costs, [4.0])
+
+
+class RateLimitBodyTests(unittest.TestCase):
+    def setUp(self):
+        config = Config(
+            rate_limit_per_minute=1,
+            rate_limit_burst=1,
+            allowed_origins=("*",),
+        )
+        self.server = LaresServer(App(), config, port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.server.app.repo.close()
+
+    def _get(self, path):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request("GET", path)
+        response = connection.getresponse()
+        raw = response.read()
+        headers = dict(response.getheaders())
+        status = response.status
+        connection.close()
+        return status, json.loads(raw.decode("utf-8")) if raw else None, headers
+
+    def test_a_429_names_the_bucket_and_the_cost(self):
+        first, _, _ = self._get("/openapi.json")
+        status, payload, headers = self._get("/openapi.json")
+        self.assertEqual(first, 200)
+        self.assertEqual(status, 429)
+        error = payload["error"]
+        self.assertEqual(error["code"], "rate_limited")
+        self.assertEqual(error["bucket"], bucket_key("127.0.0.1"))
+        self.assertEqual(error["limit"], 1)
+        self.assertEqual(error["cost"], 1.0)
+        self.assertGreater(error["retry_after"], 0)
+        self.assertTrue(headers.get("Retry-After"))
+
+    def test_probes_are_never_refused(self):
+        self.assertEqual(self._get("/openapi.json")[0], 200)
+        for _ in range(3):
+            self.assertEqual(self._get("/health")[0], 200)
