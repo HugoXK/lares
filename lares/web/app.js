@@ -45,6 +45,7 @@ const state = {
   relationship: null,
   memoryGeneration: 0,
   receiptGeneration: 0,
+  conversationGeneration: 0,
   sendSeq: 0,
   streamAbort: null,
   streamBusy: false,
@@ -731,6 +732,8 @@ async function selectConversation(id, { silent = false } = {}) {
   state.conversationId = id;
   state.conversation = conversation;
   state.branch = conversation.branch_id || "main";
+  const branch = state.branch;
+  const memoryGeneration = ++state.memoryGeneration;
   setComposerEnabled(true);
   renderConversationSelect();
   renderBranchSelect();
@@ -738,7 +741,7 @@ async function selectConversation(id, { silent = false } = {}) {
   try {
     const [messages, memories, relationship] = await Promise.all([
       apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages?receipts=1`),
-      apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
+      apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`),
       api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=${encodeURIComponent(subject())}`),
     ]);
     if (selection !== state.selection) return;
@@ -746,7 +749,9 @@ async function selectConversation(id, { silent = false } = {}) {
     state.relationship = relationship;
     hydrateReceipts(id, messages);
     renderMessages({ stick: true });
-    replaceMemories(memories);
+    if (branch === state.branch && memoryGeneration === state.memoryGeneration) {
+      replaceMemories(memories);
+    }
     say(roomNote, "");
     setHash();
   } catch (error) {
@@ -972,7 +977,10 @@ function abortStream() {
 
 function rememberTurn(conversationId, payload) {
   if (!payload || typeof payload.turn !== "number") return;
-  state.receiptGeneration += 1;
+  // A live turn owns stronger evidence than a receipt, and hydrateReceipts
+  // still merges later corrections/erasures into it. Do not advance
+  // receiptGeneration here: that would drop a correction/forget read-back
+  // that postdates the write and is already in flight.
   state.turns.set(`${conversationId}:${payload.turn}`, {
     source: "live",
     used: (payload.memories_used || []).length,
@@ -1270,6 +1278,7 @@ async function refreshMessageReceipts() {
   if (generation !== state.receiptGeneration) return;
   hydrateReceipts(conversationId, messages);
   if (state.streamBusy) return;
+  state.conversationGeneration += 1;
   state.messages = messages;
   renderMessages({ stick: true });
 }
@@ -1636,20 +1645,30 @@ $("#message-text").addEventListener("keydown", (event) => {
 
 async function refreshConversation({ stick = false } = {}) {
   const selection = state.selection;
-  if (!state.conversationId) return;
+  const conversationId = state.conversationId;
+  const branch = state.branch;
+  if (!conversationId) return;
+  const memoryGeneration = ++state.memoryGeneration;
+  const receiptGeneration = ++state.receiptGeneration;
+  const conversationGeneration = ++state.conversationGeneration;
   const [messages, memories, conversation] = await Promise.all([
-    apiAll(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages`),
-    apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
-    api(`/v1/conversations/${encodeURIComponent(state.conversationId)}`),
+    apiAll(`/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`),
+    apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`),
+    api(`/v1/conversations/${encodeURIComponent(conversationId)}`),
   ]);
-  if (selection !== state.selection) return;
-  state.receiptGeneration += 1;
-  state.messages = messages;
-  state.conversation = conversation;
-  const index = state.conversations.findIndex((item) => item.id === conversation.id);
-  if (index >= 0) state.conversations[index] = conversation;
-  renderMessages({ stick });
-  replaceMemories(memories);
+  if (selection !== state.selection || conversationId !== state.conversationId) return;
+  if (conversationGeneration === state.conversationGeneration) {
+    const receiptsCurrent = receiptGeneration === state.receiptGeneration;
+    state.messages = messages;
+    state.conversation = conversation;
+    const index = state.conversations.findIndex((item) => item.id === conversation.id);
+    if (index >= 0) state.conversations[index] = conversation;
+    if (receiptsCurrent) hydrateReceipts(conversationId, messages);
+    renderMessages({ stick });
+  }
+  if (branch === state.branch && memoryGeneration === state.memoryGeneration) {
+    replaceMemories(memories);
+  }
   renderConversationSelect();
   renderBranchSelect();
   await loadRelationship();
@@ -2138,6 +2157,9 @@ export {
   forgetCitation as __testForgetCitation,
   hydrateReceipts as __testHydrateReceipts,
   refreshReceipts as __testRefreshReceipts,
+  rememberTurn as __testRememberTurn,
+  refreshConversation as __testRefreshConversation,
+  selectConversation as __testSelectConversation,
   submitCitationCorrection as __testSubmitCitationCorrection,
 };
 enter();
