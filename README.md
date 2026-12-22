@@ -17,10 +17,10 @@
   <a href="https://github.com/HugoXK/lares/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HugoXK/lares/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.11-3776AB?logo=python&logoColor=white">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-289-brightgreen">
-  <img alt="Coverage" src="https://img.shields.io/badge/coverage-87%25-green">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-5001-brightgreen">
+  <img alt="Coverage" src="https://img.shields.io/badge/coverage-91%25-green">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-green"></a>
-  <img alt="Status" src="https://img.shields.io/badge/status-v0.1%20in%20development-f59e0b">
+  <img alt="Status" src="https://img.shields.io/badge/status-v0.2.0-blue">
 </p>
 
 <p align="center">
@@ -31,11 +31,13 @@
 
 ---
 
-> **Status:** `v0.1.0` in development (2026-11). The engine, the HTTP service, and
-> the reference adapters are implemented and tested: **289 tests**, **87%
-> coverage**, CompanionBench v0 + v1 passing, `ruff` clean. The DeepSeek Harness
-> plugin, the mobile client, and the model-backed critic are next. This is a
-> production-shaped reference, not a finished consumer app.
+> **Status:** `v0.2.0` (2026-12-21). The engine, the HTTP service, the operator
+> CLI, and the reference adapters are implemented and tested: **5,001 tests**,
+> **91% branch coverage**, CompanionBench v0 + v1 plus the memory, drift, media,
+> controls, multilingual, adversarial and long-horizon suites passing, `ruff`
+> clean. The mobile client, the hosted product, and a classifier-based safety
+> cascade are next. This is a production-shaped reference, not a finished
+> consumer app.
 
 Lares is an **agent-native companion engine**. It gives a character the three
 things most chat products cannot keep at once:
@@ -160,6 +162,24 @@ The name also gives the product a vocabulary instead of a feature list:
   and examples. Prompt sections render under a character budget.
 - **A deterministic critic.** Replies are scored for OOC markers, blocked topics,
   length, and canon references; a model-backed judge plugs into the same port.
+- **Versions, not edits.** Every card save appends a `persona_versions` row under
+  a structural semver policy, and a conversation pins the version it started on.
+  `lares persona diff` reports what changed between two versions, `lares persona
+  rollback` appends the old spec back with `rollback:<id>` provenance, and a bulk
+  upgrade previews a signed batch over mismatched pins before applying it.
+- **A voice you can measure.** A deterministic seven-feature style vector scores
+  a reply against a character's consented exemplar bank. An approved turn is
+  promoted with an explicit consent flag, at most three exemplars are injected as
+  delimited few-shot data under a rendered-token cap, and `lares voice audit`
+  prints the bank, the profile, and the decisions behind them.
+- **Canon is executable.** Structured rules compile to typed checks with
+  `hard`/`soft` severity and a per-character policy, where `shadow` keeps a
+  violation report-only. Every repair candidate records a `canon.evaluate` span,
+  and `lares audit persona --turn` renders the rules, the violations, and the
+  repairs without the reply text.
+- **Persona experiments.** Weighted, order-invariant A/B assignment pins an arm's
+  version when a conversation starts, logs the exposure, and reports per-arm
+  outcomes with an integrity check over the exposure ledger.
 - **A runtime with a life.** `LarState` tracks mood, energy, and affinity across
   sessions, and advances between interactions (`tick`, `interact`).
 
@@ -188,6 +208,77 @@ The name also gives the product a vocabulary instead of a feature list:
 - **DSAR and retention.** Export and hard-delete per user across every table,
   including stored embeddings; the `dsar.erased` audit event survives by design.
   Events and finished jobs are pruned past a configurable retention window.
+
+### World knowledge with a spoiler guard
+
+- **Facts have an audience and a timeline.** `worlds`, `world_facts`
+  (`public|faction|private|secret`, `valid_from`/`valid_to`) and
+  `character_knowledge` are schema v32 on every adapter. A character sees a fact
+  only when the tenant, world, visibility, time, and an explicit `knows` edge
+  agree; writing a fact never grants knowledge, and a `knows=False` row revokes
+  it without deleting the history.
+- **The prompt carries only what the character may know.** Each turn renders the
+  allowed facts under `LARES_WORLD_FACT_MAX_TOKENS`, re-checks every candidate at
+  the injection boundary, and records one `world_knowledge` decision that
+  replays from the turn's own snapshot.
+- **Replies are scanned for what they should not know.** `lares.worldguard`
+  matches verbatim and paraphrased leaks in English and CJK.
+  `LARES_WORLD_SPOILER_GUARD` is `block` (the default: `422 world_spoiler` with
+  fact ids only), `audit`, or `off`. A streamed reply is rescanned on every
+  delta, so a leak stops the wire before the rest of the reply is written.
+- **Operators can read the world.** `lares world show --world <id> [--character]
+  [--as-of]` prints the facts with their visibility, validity window, and
+  `can_know` verdict; `GET /v1/worlds/{worldId}/facts` serves the same rows to an
+  admin session or a `world:read` API key.
+
+### Relationships that remember
+
+- **Three dimensions and an event log.** Trust, intimacy, and tension are clamped
+  to `[0, 1]`, stamped on the commit that writes the event, and decayed
+  deterministically at an explicit clock. A replayed turn is a replay inside its
+  own conversation, so two conversations of one pair cannot collide.
+- **The posture reaches the prompt and the policy.** Each turn renders the decayed
+  posture as a short non-numeric instruction and records `relationship_mode` on
+  the `chat.turn` trace. Proactive utility adds earned trust and subtracts
+  unresolved tension, and a pair's effective threshold follows from both.
+- **Audited and reversible.** `GET /v1/relationships/{id}` returns the stored
+  state, the decayed view for the request clock, and recent events. `lares
+  relationships show` and `lares audit relationship` render the same history,
+  and a reset requires an explicit `RESET` confirmation plus a reason.
+
+### Media, encryption at rest, and a verifiable audit trail
+
+- **Media is quarantined until a reviewer approves it.** Uploads land as
+  `quarantined`, a scanner port decides, and `GET /v1/media/{id}` refuses with
+  `409` until the state is `approved`. A provider failure or an `unknown` verdict
+  never approves, and every review appends one `media_reviews` row.
+- **Payloads can be sealed at rest.** The optional `crypto` extra seals stored
+  payloads and trace spans with a tenant-bound AEAD key. `lares crypto check`
+  reports coverage, `lares crypto backfill` seals legacy rows, and a tampered or
+  cross-tenant blob raises instead of parsing.
+- **The audit ledger is a hash chain.** Schema v35 stores one immutable row per
+  audit event with a global sequence and a per-tenant chain, allocated under a
+  lock so two appends cannot fork it. `lares audit verify` re-walks a range,
+  `lares audit export` writes a tenant-filtered export, and retention pruning
+  never touches the table.
+- **Evidence bundles attest to a commit.** `lares evidence create` writes a
+  signed bundle pinning a feature, a commit, a config hash, and before/after
+  metrics; `lares evidence verify` names the field that disagrees.
+
+### Operability
+
+- **SLOs with burn alerts.** `lares slo report` and `lares slo check` compute the
+  thirty-day budget, `ops/prometheus/slo.rules.yml` pairs a 1h fast burn with a
+  6h slow one, and the asset gate fails when a rule names a counter the service
+  does not emit.
+- **Probe, chaos, and backups.** `lares probe` walks the served user path over
+  HTTP with a token it never prints and exits non-zero on the failing step,
+  `lares chaos run` injects seeded failures, and `lares backup
+  snapshot|verify|drill` restores a snapshot into a scratch database.
+- **Keys, jobs, and the outbox.** `lares keys` mints, rotates, revokes, and
+  shreds scoped API keys, `lares jobs dead|replay` drains the dead-letter queue,
+  and `lares events` plus `lares webhooks` drive the tenant-scoped outbox and its
+  deliveries.
 
 ### A production-shaped service
 
@@ -220,11 +311,13 @@ The name also gives the product a vocabulary instead of a feature list:
 
 | Metric | Value |
 | --- | --- |
-| Runtime dependencies | 0 (stdlib only) |
-| Test suite | 289 tests, 14 optional integration tests skipped locally |
-| Coverage | 87% (gate: 80%) |
-| Schema | v8 on SQLite (`outbox`, `outbox_consumers`, `memory_embeddings`, tenancy, jobs, idempotency); Postgres keeps its own list at v7 |
-| CompanionBench | v0 + v1 PASS |
+| Runtime dependencies | 0 (stdlib only); `postgres`, `crypto`, `oidc`, and `dev` are optional extras |
+| Test suite | 5,001 tests, 298 skipped without a Postgres database or an optional extra |
+| Coverage | 91% branch coverage on `lares` (gate: 80%) |
+| Schema | v41 on SQLite and Postgres through one forward-only, checksummed registry |
+| HTTP API | 80 operations over 71 paths, generated into [`docs/reference/API.md`](docs/reference/API.md) and the Python SDK |
+| Command line | 39 top-level commands (131 command paths with subcommands), generated into [`docs/reference/CLI.md`](docs/reference/CLI.md) |
+| CompanionBench | v0 + v1 PASS, plus memory, drift, media, controls, multilingual, adversarial, and long-horizon suites |
 | Lint | `ruff check .` clean |
 
 ## Core concepts
@@ -450,35 +543,27 @@ python3 -m lares serve --port 8787
 # open http://127.0.0.1:8787/
 ```
 
-The design is a lararium: characters sit in wall niches around one room, and
-opening a niche turns it into the room for that character — the conversation,
-the memories with their branch and provenance, the relationship state, and a
-relic ribbon where a memory can be pinned, corrected, rolled back, or forgotten
-behind an inline confirmation; a forgotten relic stays as a dated tombstone
-with a 24-hour undo while the service's window is open. The room streams a
-reply over SSE, shows the relics it used, the critic score and the citations
-behind the reply, and can regenerate the latest turn; the transcript and the
-ribbon page through the whole history instead of stopping at the first page. It
-uses the same `/v1` routes the CLI uses, including branch, rollback, pin and
-proactive decisions.
+Invite a Lar at the hearth. Select the Lares wordmark to return to a private
+overview. The current tab remembers the last room identifiers for each personal
+space. Search, pin, correct or forget memories in the inspector. “Talk about
+this” adds a memory from the current branch to an editable draft. The hearth
+panel previews proactive decisions. The interface supports English and Chinese,
+light and dark palettes, and reduced motion.
 
-The console is bilingual: a masthead switch (EN / 中) changes the chrome, the
-labels and every date and timestamp together, remembers the choice, and sets
-`<html lang>`. `lares/web/i18n.js` is the only dictionary; there is still no
-build step and no external request.
+### GitHub personal spaces
 
-It also has two rooms: a day palette and a warm hearth palette. The masthead
-toggle follows the system preference until you choose, remembers the choice,
-and sets `data-theme` before the stylesheet paints so the night page does not
-flash light.
+Register a GitHub OAuth App with callback `<origin>/auth/github/callback`.
+Set `LARES_GITHUB_ORIGIN` to the public HTTPS origin without a path (HTTP on
+loopback for development), `LARES_GITHUB_CLIENT_ID`, `LARES_GITHUB_CLIENT_SECRET`
+and an independent random `LARES_AUTH_SECRET` of at least 32 characters.
+Reserve tenants named `gh_<numeric GitHub ID>` for these individual members.
+Sessions expire after eight hours or on restart. Use a single process until
+a shared session store is available. Preserve Origin, Cookie and X-Lares-Session
+at the proxy. Disable callback query logging and private response caching.
+Do not inject shared admin credentials in GitHub mode.
 
-The lararium is drawn, not just labelled: an altar seal in the masthead, a
-monogram seal and meta chips in the room header, an ember strip instead of a
-plain progress bar, a turn rail down the transcript, diamonds and status marks
-in the relic archive, and line art for an empty room. On a phone the composer
-stays pinned to the bottom of the room so the conversation is always one
-gesture away. All of it is CSS and inline SVG inside the existing static
-files; there is no new asset, dependency or build step.
+Without GitHub configuration the local gateway mode remains available.
+An unauthenticated local demo shares one workspace.
 
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and
@@ -492,37 +577,57 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | --- | --- |
 | `lares demo` | end-to-end reference flow, no model required |
 | `lares ask "<query>"` | show the relics and draft a query would receive |
-| `lares bench` | run CompanionBench v0 + v1; non-zero on regression |
+| `lares bench [--suite <name>]` | CompanionBench v0 + v1, or one suite (`memory`, `drift`, `media`, `controls`, `multilingual`, `adversarial`, `long-horizon`); non-zero on regression |
 | `lares serve` | run the HTTP API (SQLite by default, loopback by default) |
-| `lares mcp serve --stdio` | serve Lares tools to an MCP client over stdio |
-| `lares schedule --once` | run one proactive scheduling pass |
-| `lares schedule --interval 300` | run the scheduler continuously |
+| `lares mcp serve --stdio` | serve newline-delimited JSON-RPC 2.0 to an MCP client |
+| `lares schedule --once` / `--interval 300` | one proactive scheduling pass, or the scheduler as a loop |
+| `lares proactive audit` | why each proactive candidate was sent or suppressed |
 | `lares worker --interval 5` | process durable jobs (extraction, maintenance) |
 | `lares maintain` | decay, consolidate, backfill embeddings, prune retention |
-| `lares db check` | print schema version and row counts |
-| `lares db migrate` | apply pending migrations (idempotent) |
-| `lares usage report --tenant ...` | aggregate ledger spend by model, day, or character |
-| `lares usage price list\|set` | inspect or publish effective-dated model price cards |
-| `lares usage export --customers ...` | write Stripe meter events or a finance CSV |
-| `lares audit usage` | per-tenant spend, unbilled attempts, and estimate exposure |
-| `lares trace show <conversation>:<turn>` | read one turn's redacted provenance trace |
-| `lares audit traces` | span coverage, missing spans, orphans, retention lag |
-| `lares audit retrieval --turn <id>` | exact score breakdown for one turn's citations |
-| `lares audit turn <id>` | one turn's stored record plus the retrieval snapshot behind it |
-| `lares audit decisions` | the decision journal: one 13-field record per memory write, retrieval, and safety refusal |
-| `lares audit mcp` | tool, tenant, latency, and result count for MCP calls |
-| `lares audit memory --user <id>` | every memory edit, deletion, undo, and actor |
-| `lares bench --suite controls` | forget-topic precision, undo, and pattern match gate |
-| `lares bench --suite drift` | injected out-of-character turns: alarm latency, recall, false alarms |
+| `lares doctor` | the nine isolated health checks; exit 1 on any failure |
+| `lares probe` | exercise a served deployment with one synthetic turn |
+| `lares model check` | probe the configured provider with one tiny call |
+| `lares embeddings verify` | ANN top-k against the exact vector scan |
+| `lares db check\|plan\|migrate\|repair\|reindex` | schema facts, pending steps, migrations, drift repair, re-embedding |
+| `lares backup snapshot\|prune\|verify\|drill` | consistent snapshot, blob pruning, restore proof, timed drill report |
+| `lares slo report\|check` | each SLI with its budget consumed and burn rate; fail on a burn |
+| `lares chaos run` | exercise the seeded fault scenarios and report their invariants |
+| `lares keys create\|list\|rotate\|revoke\|check\|shred` | scoped API keys, plus tenant encryption-key checks and shredding |
+| `lares crypto check\|backfill\|rekey\|rotate` | sealing coverage, legacy backfill, re-seal, and key rotation — never a decryption |
+| `lares persona check\|diff\|rollback` | canon/voice/length drift, version diff, append-only rollback |
+| `lares character lint\|diff\|import` | validate, diff, and import a character card, offline |
+| `lares voice profile\|exemplars\|promote\|audit` | style vector, consented exemplars, promotion, and the decisions behind them |
+| `lares world show` | one world, its facts, and who may know them |
+| `lares lore test\|export\|import` | lorebook activation trace and portable lore, offline |
+| `lares relationships show` | state, decayed dimensions, and recent events for one pair |
+| `lares memory undo\|bulk\|why\|shares` | undo a write, signed bulk patch/delete, where a relic came from, relic shares |
+| `lares usage report\|export\|reconcile\|price` | ledger totals, Stripe export, invoice reconciliation, price cards |
+| `lares events list\|dlq\|dispatch\|replay` | the tenant-scoped outbox, its dead letters, and replay |
+| `lares webhooks list\|replay` | endpoints, delivery counts, DLQ depth, and re-send |
+| `lares jobs dead\|replay` | dead-letter jobs, and putting them back on the queue |
+| `lares crisis list\|acknowledge` | open crisis escalations, and marking one handled |
+| `lares compliance build\|verify` | the signed safety-policy evidence pack |
+| `lares evidence create\|verify` | a signed bundle pinning a feature, commit, config hash, and metrics |
+| `lares episodes list\|rebuild` | deterministic episode boundaries, and relinking relics |
+| `lares eval registry` | per gated suite: fixture hash, threshold, last value |
+| `lares drift report` | style features, baseline, z-scores, EWMA, and the alarm |
+| `lares replay show\|diff\|run\|bundle\|verify` | stored turn records, their diffs, a re-run, and a signed bundle |
+| `lares trace show <conversation>:<turn>` | one turn's redacted provenance spans |
+| `lares audit <subcommand>` | 20 operator audits — usage, traces, PII, retrieval, turn, persona, cache, replay, tools, memory, relationship, media, embeddings, MCP, jobs, webhooks, writes — plus `verify`, `export`, and `decisions` |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
-the coverage gate.
+the coverage gate. All 131 command paths, with their flags, are generated from
+the parser into [`docs/reference/CLI.md`](docs/reference/CLI.md).
 
 ## Configuration
 
 All settings are environment variables with safe defaults. The service is
 loopback-first and only reaches a model provider when `LARES_MODEL_BASE_URL` is
-set. A complete commented template lives in [`.env.example`](.env.example).
+set. A commented template for the common settings lives in
+[`.env.example`](.env.example); the main deployment settings — auth, model,
+embeddings, memory and maintenance, worlds, and spend — are
+tabulated with their defaults and failure modes in
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md#configuration).
 
 ### Core
 
@@ -599,6 +704,25 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune old events/jobs; `0` disables |
+
+### Worlds, media, sealing, and spend
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LARES_WORLD_FACT_MAX_TOKENS` | `512` | token budget for a turn's world-knowledge section; `0` keeps the section off |
+| `LARES_WORLD_SPOILER_GUARD` | `block` | `block` withholds a reply that states a fact the character may not know (`422 world_spoiler`, fact ids only), `audit` records the decision and delivers, `off` never scans |
+| `LARES_WORLD_SPOILER_MAX_FACTS` | `500` | upper bound on the hidden facts one reply is scanned against; a truncation is recorded, never silent |
+| `LARES_AT_REST` | `off` | `seal` seals stored payloads and trace spans at the repository boundary |
+| `LARES_CIPHER` / `LARES_KEY_DIR` | `dev` / unset | `aead` selects the tenant-bound AEAD cipher and requires a directory holding one key file per tenant; the framing-only `dev` adapter refuses to seal |
+| `LARES_MEDIA_MAX_BYTES` / `LARES_MEDIA_RETENTION_DAYS` | `26214400` / `30` | upload size limit and retention for quarantined and approved media |
+| `LARES_BUDGET_MODE` | `off` | `observe` measures over-limit turns, `reject` answers `402` at the limit |
+| `LARES_BUDGET_TENANT_MICROS` / `LARES_BUDGET_CHARACTER_MICROS` | `0` | spend caps in integer micros over `LARES_BUDGET_PERIOD` (`month`); `0` disables |
+| `LARES_PG_POOL_MODE` / `LARES_PG_POOL_SIZE` / `LARES_PG_POOL_TIMEOUT` | `session` / `5` / `5` | bounded Postgres pool; `transaction` is for a transaction-mode pooler, anything else is refused |
+| `LARES_TOOL_WRITES_PER_TURN` | `3` | accepted agent-tool memory writes per turn; `0` disables tool writes |
+| `LARES_STREAM_REPLAY_TTL` / `LARES_STREAM_REPLAY_MAX_TURNS` / `LARES_STREAM_REPLAY_MAX_FRAMES` | `300` / `64` / `1024` | how long an SSE turn stays replayable and how much of it is kept |
+| `LARES_SCOPE_WEIGHTS` / `LARES_RERANK` / `LARES_MMR_LAMBDA` | unset / `off` / unset | retrieval shaping: per-scope weights, a lexical rerank of the fused head, and a relevance/diversity trade |
+| `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` | `200` | ceiling for adaptive `ef_search` escalation in `embeddings verify --adaptive` |
+| `LARES_OIDC_ALGORITHMS` / `LARES_OIDC_DEFAULT_TENANT` / `LARES_OIDC_DEFAULT_ROLES` / `LARES_OIDC_TIMEOUT` | `RS256` / `default` / `member` / `5` | accepted JWT algorithms, the fallbacks when a claim is absent, and the discovery/JWKS timeout |
 
 > **Auth is disabled** when neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set.
 > `lares serve` therefore refuses to bind a non-loopback host (including
@@ -699,13 +823,48 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | POST | `/v1/maintenance/run` | one decay + consolidation pass (admin) |
 | POST | `/v1/maintenance/schedule` | enqueue maintenance on the job queue (admin) |
 
+### Agent tools, worlds, media, and admin
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/v1/retrieve` | scored relics for an agent caller (the dsh plugin's `relic_search`) |
+| POST | `/v1/tools/memory/search\|write\|correct\|forget` | the memory tools an MCP or agent caller uses, each with its own span |
+| POST | `/v1/tools/approvals/:id` | resolve a memory-tool approval |
+| POST | `/v1/safety/screen` | screen text against the active policy |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat completion over the same engine |
+| POST | `/v1/scenes/:sceneId/turns` | run one scene turn |
+| GET | `/v1/worlds/:worldId/facts` | one world's facts for the caller's tenant (operator read) |
+| POST | `/v1/characters/:id/memories` | write one relic with turn provenance (a missing `source_turn_id` is a `400`) |
+| PATCH | `/v1/characters/:id` | edit a Lar |
+| POST | `/v1/characters/:id/persona/upgrade` | preview or apply a bulk persona upgrade |
+| GET / POST | `/v1/characters/:id/experiments` | list or define persona experiments |
+| GET | `/v1/characters/:id/experiments/:name/exposures` | the exposures recorded for one experiment |
+| POST | `/v1/conversations/:id/persona` | switch the conversation's pinned persona version |
+| GET | `/v1/memories/:id/provenance` | resolve a relic to the turn it came from |
+| GET | `/v1/turns/:turnId/trace` | one turn's local provenance trace |
+| GET | `/v1/turns/:turnId/retrieval` | the retrieval snapshot behind one turn |
+| POST | `/v1/media` | upload media into quarantine |
+| GET | `/v1/media/reviews` | quarantined assets awaiting review |
+| POST | `/v1/media/reviews/:assetId` | approve or reject one quarantined asset |
+| GET | `/v1/media/:assetId` | approved media bytes; `409` until a reviewer approves |
+| GET | `/v1/admin/tenants` | tenants visible to an admin (`/v1/admin/tenants/:tenantId` for one summary) |
+| GET | `/v1/admin/jobs` | queued and dead jobs (`/v1/admin/jobs/:jobId` for one) |
+| POST | `/v1/admin/jobs/:jobId/replay` | replay one dead job |
+| GET | `/v1/admin/moderation` | the moderation log |
+| POST | `/v1/admin/moderation/:contentId/resolve` | close one item with a terminal decision |
+| GET | `/v1/admin/audit` | audit search |
+| GET / POST | `/v1/admin/flags[/:name]` | every feature flag the service knows; turn one on or off |
+
 List endpoints accept `limit` (1–100) and an opaque `cursor`; responses include
 `next_cursor`. Add `?stream=1` to the message endpoint for Server-Sent Events
 (`meta`, `chunk`, `done`). The reference reply is deterministic
 (`engine: "reference"`); configuring a model changes the generator without
 changing the contract.
 
-The full request/response contract is in [`docs/API.md`](docs/API.md).
+The full request/response contract is in [`docs/API.md`](docs/API.md); all 80
+operations over 71 paths, with their summaries, descriptions, and response
+codes, are generated from `lares/openapi.json` into
+[`docs/reference/API.md`](docs/reference/API.md).
 
 ## Memory model
 

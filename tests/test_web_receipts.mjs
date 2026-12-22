@@ -24,6 +24,15 @@ class FakeNode {
     this.style = {};
     this.className = "";
     this.textContent = "";
+    this.value = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.readOnly = false;
+    this.scrollHeight = 0;
+    this.scrollTop = 0;
+    this.clientHeight = 0;
+    this.isConnected = true;
     this.handlers = new Map();
     this.classList = {
       add: () => {},
@@ -72,6 +81,8 @@ class FakeNode {
 
   focus() {}
 
+  remove() {}
+
   get firstElementChild() {
     return this.children.find((child) => child.nodeType === 1) || null;
   }
@@ -86,14 +97,24 @@ function fakeStore() {
   };
 }
 
+/* The home/lifecycle tests below inspect the same elements the console renders
+   into, so a selector resolves to one stable stub node for the whole run. */
+const nodesBySelector = new Map();
+function fakeNodeFor(selector) {
+  if (!nodesBySelector.has(selector)) nodesBySelector.set(selector, new FakeNode("div"));
+  return nodesBySelector.get(selector);
+}
+
 globalThis.document = {
   documentElement: new FakeNode("html"),
+  body: new FakeNode("body"),
+  hidden: false,
   title: "",
   createElement: (tag) => new FakeNode(tag),
   createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
-  querySelector: () => new FakeNode(),
+  querySelector: (selector) => fakeNodeFor(selector),
   querySelectorAll: () => [],
-  getElementById: () => new FakeNode(),
+  getElementById: (id) => fakeNodeFor("#" + id),
   addEventListener: () => {},
 };
 globalThis.window = {
@@ -116,9 +137,79 @@ try {
 
 /* Load the console the way the browser does. boot() finds no service and
    settles into its empty shelf, which is exactly what the stub is for. */
-const { applyReceipt, citationIsActionable, formatTrace, groundingBlock, receiptActionOutcome, receiptActionUrl, receiptRecord, tracePath } = await import(
-  "../lares/web/app.js"
-);
+const {
+  applyReceipt, citationIsActionable, formatTrace, groundingBlock,
+  receiptActionOutcome, receiptActionUrl, receiptRecord, tracePath,
+  __testState: state,
+  __testSelectCharacter: selectCharacter,
+  __testReturnHome: returnHome,
+  __testLoadMemories: loadMemories,
+  __testDeleteMemory: deleteMemory,
+  __testUndoMemory: undoMemory,
+  __testForgetCitation: forgetCitation,
+} = await import("../lares/web/app.js");
+
+/* ------------------------------------------------------ home refresh fixture */
+
+function jsonResponse(status, payload) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async text() {
+      return payload === null || payload === undefined ? "" : JSON.stringify(payload);
+    },
+    async json() {
+      return payload;
+    },
+  };
+}
+
+function mockApi(handler) {
+  globalThis.fetch = async (path, options = {}) => {
+    const result = await handler(String(path), options);
+    return jsonResponse(result?.status ?? 200, result?.body ?? null);
+  };
+}
+
+function resetConsole(character = null) {
+  Object.assign(state, {
+    selection: 0,
+    characters: [],
+    characterId: character?.id ?? null,
+    character,
+    conversations: [],
+    conversationId: null,
+    conversation: null,
+    branch: "main",
+    messages: [],
+    memories: [],
+    relationship: null,
+    streamBusy: false,
+    turns: new Map(),
+    relicBusy: false,
+    receiptBusy: false,
+  });
+  for (const selector of ["#room-history", "#return-summary", "#relic-count", "#memory-search"]) {
+    const node = fakeNodeFor(selector);
+    node.textContent = "";
+    node.value = "";
+  }
+  fakeNodeFor("#returning").hidden = false;
+}
+
+function activeMemory(id, text = "Tea by the hearth") {
+  return {
+    id, text, status: "active", kind: "preference", importance: 0.5,
+    source_turn: 1, meta: {},
+  };
+}
+
+function tombstonedMemory(id) {
+  return {
+    id, text: "", status: "tombstoned", kind: "preference", importance: 0.5,
+    source_turn: 1, meta: { undo_token: "undo-" + id, deleted_at: "2026-01-01T00:00:00Z" },
+  };
+}
 
 /* ------------------------------------------------------------------ tests */
 
@@ -326,6 +417,106 @@ test("a receipt record carries the trace id it was handed", () => {
   });
   assert.equal(record.trace_id, "t1");
   assert.equal(record.turn_id, "conv_1:2");
+});
+
+test("a room with no conversation shows its memory count even when relationship arrives first", async () => {
+  /* #889: the two loads run in parallel; the relationship used to render the
+     hearth before the memories landed and nothing re-rendered it afterwards. */
+  resetConsole();
+  let releaseMemories;
+  const memories = new Promise((resolve) => { releaseMemories = resolve; });
+  mockApi(async (path) => {
+    if (path === "/v1/characters/lar_1") {
+      return { status: 200, body: { id: "lar_1", name: "Miso", greeting: "Tea is ready." } };
+    }
+    if (path.startsWith("/v1/conversations?")) {
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path.startsWith("/v1/relationships/")) {
+      return { status: 200, body: { affinity: 0.5, interactions: 1 } };
+    }
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      return memories;
+    }
+    throw new Error(`unexpected request ${path}`);
+  });
+
+  const opening = selectCharacter("lar_1", { silent: true });
+  for (let i = 0; i < 100 && !state.relationship; i += 1) await Promise.resolve();
+  assert.ok(state.relationship, "relationship should settle first");
+  assert.equal(fakeNodeFor("#room-history").textContent, "");
+
+  releaseMemories({ status: 200, body: { items: [activeMemory("mem_1")], next_cursor: null } });
+  await opening;
+  assert.equal(fakeNodeFor("#room-history").textContent, "home.one");
+
+  returnHome();
+  assert.equal(fakeNodeFor("#return-summary").textContent, "home.one");
+});
+
+test("deleting and undoing a memory refreshes the hearth and home summary", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  state.characterId = "lar_1";
+  let current = [activeMemory("mem_a"), activeMemory("mem_b")];
+  mockApi(async (path, options) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      return { status: 200, body: { items: current, next_cursor: null } };
+    }
+    if (path === "/v1/memories/mem_a" && options.method === "DELETE") {
+      current = [tombstonedMemory("mem_a"), activeMemory("mem_b")];
+      return { status: 204, body: null };
+    }
+    if (path === "/v1/memories/undo" && options.method === "POST") {
+      current = [activeMemory("mem_a"), activeMemory("mem_b")];
+      return { status: 200, body: {} };
+    }
+    throw new Error(`unexpected request ${options.method || "GET"} ${path}`);
+  });
+
+  await loadMemories("main");
+  assert.equal(fakeNodeFor("#room-history").textContent, "home.count");
+  assert.equal(fakeNodeFor("#return-summary").textContent, "home.count");
+
+  await deleteMemory(current[0], null);
+  assert.equal(fakeNodeFor("#room-history").textContent, "home.one");
+  assert.equal(fakeNodeFor("#return-summary").textContent, "home.one");
+
+  await undoMemory(tombstonedMemory("mem_a"));
+  assert.equal(fakeNodeFor("#room-history").textContent, "home.count");
+  assert.equal(fakeNodeFor("#return-summary").textContent, "home.count");
+});
+
+test("forgetting a cited memory reloads the memories behind the home count", async () => {
+  resetConsole({ id: "lar_1", name: "Miso" });
+  Object.assign(state, {
+    characterId: "lar_1",
+    branch: "main",
+    conversationId: "conv_1",
+    conversation: { id: "conv_1", branch_id: "main" },
+    conversations: [{ id: "conv_1", branch_id: "main" }],
+  });
+  let current = [activeMemory("mem_1"), activeMemory("mem_2")];
+  mockApi(async (path, options) => {
+    if (path.startsWith("/v1/characters/lar_1/memories?")) {
+      return { status: 200, body: { items: current, next_cursor: null } };
+    }
+    if (path.startsWith("/v1/conversations/conv_1/messages?")) {
+      return { status: 200, body: { items: [], next_cursor: null } };
+    }
+    if (path === "/v1/memories/mem_1" && options.method === "DELETE") {
+      current = [tombstonedMemory("mem_1"), activeMemory("mem_2")];
+      return { status: 204, body: null };
+    }
+    throw new Error(`unexpected request ${options.method || "GET"} ${path}`);
+  });
+
+  await loadMemories("main");
+  assert.equal(fakeNodeFor("#room-history").textContent, "home.count");
+
+  await forgetCitation({ memory_id: "mem_1" }, null, null);
+  assert.equal(state.memories.find((item) => item.id === "mem_1")?.status, "tombstoned");
+  assert.equal(fakeNodeFor("#room-history").textContent, "home.one");
+  assert.equal(fakeNodeFor("#return-summary").textContent, "home.one");
 });
 
 test("the two receipt actions exist in both languages", async () => {

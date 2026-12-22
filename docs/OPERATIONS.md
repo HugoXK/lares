@@ -20,7 +20,10 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TOKEN` | unset | static bearer token (also the MCP bearer token) |
 | `LARES_REQUIRE_API_KEYS` | unset | `1` refuses every authenticated route while `api_keys` is empty (401); any unrecognised value is treated as `1` so a typo fails closed |
 | `LARES_TENANT_ID` | unset | required tenant binding for `lares mcp serve`; never a tool argument |
-| `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
+| `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens. GitHub login requires at least 32 random characters. |
+| `LARES_GITHUB_ORIGIN` | unset | Public HTTPS origin without path. HTTP allowed on loopback for development. |
+| `LARES_GITHUB_CLIENT_ID` | unset | GitHub OAuth App client ID |
+| `LARES_GITHUB_CLIENT_SECRET` | unset | GitHub OAuth App secret, server only |
 | `LARES_SCOPE_WEIGHTS` | unset | JSON object of retrieval scope -> weight, merged over `conversation 1.0, character 1.0, user_profile 0.8, world 0.6`. Every key must be a scope and every weight must satisfy `0 < w <= 1`; anything else raises at startup, so a typo cannot silently rank with the defaults. The ceiling is deliberate: a weight is relative emphasis between scopes, not an absolute score, so raising one scope above 1.0 would mean nothing while making the other three look de-emphasised; lower the scopes you want to demote instead. `App(scope_weights=...)` wins over the variable for that app and is fixed for its lifetime; without it the variable is re-read on each retrieval, so an operator can change the knob without a restart (an invalid value then raises on the read rather than at startup). Ties at equal fused rank, score and creation time fall back to the fixed order conversation > character > user_profile > world, and only then to the memory id. |
 | `LARES_RERANK` | `off` | `off` or `lexical`; reranks only the fused top 20 with a 0.25s budget and falls back to fusion order on any failure |
 | `LARES_MMR_LAMBDA` | unset | `off` or a number in `[0, 1]`; greedy MMR over the fused top 32, where `1` is pure relevance and `0` pure diversity |
@@ -352,6 +355,14 @@ addresses are normalised to their IPv4 form before the bind.
 
 - Static token: set `LARES_TOKEN`, send `Authorization: Bearer <token>`. It is
   an admin principal.
+- GitHub console login is opt-in. Configure all three GitHub settings and the
+  signing secret above. Register `<origin>/auth/github/callback` with GitHub.
+  Exclude OAuth query strings from logs. Preserve Origin, Cookie and
+  X-Lares-Session, disable proxy caching and avoid injected bearer credentials.
+  Reserve `gh_<numeric GitHub ID>` tenants for private member accounts.
+  Use one process. Login flows and sessions live in memory and expire on
+  restart, after ten minutes for pending flows or eight hours for sessions.
+  A shared session store is required before scaling to multiple processes.
 - Sessions: set `LARES_AUTH_SECRET`, then call `POST /v1/auth/session` with an
   already authenticated principal (the static operator token, a valid session,
   or an OIDC token) after your real identity check. The returned token is sent
@@ -1209,6 +1220,27 @@ idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`; add `_t<digest>` for a
 tenant index) and stop passing `--index`. Vectors, reads, and the other model's
 rows are untouched.
 
+#### Background index build, progress, and abort
+
+`lares db reindex --index --background` reindexes in bounded batches and queues
+the ANN build as an `embedding.index_build` job instead of building inline,
+printing the job id (`--json` adds `index_job: {id, stage, index}`); without
+`--index` it exits 2. `jobs show <id>` reports status and stage/progress/abort;
+`jobs abort <id>` requests cooperative abort.
+
+The payload tracks knobs, `index`, `stage`, `progress`, and `abort_requested`
+(`queued` 0 -> `building` 10 -> `done` 100, or `aborted`/`failed`). Enqueue
+locks on `(dimension, tenant_id, kind)`: pending/running returns the existing
+job; the lease keeps two workers apart, and after completion a new job starts.
+
+Abort is cooperative (`jobs abort` exits 2 for non-index jobs): a flag set
+before the build writes `stage: aborted`, `progress: 100` untouched; set while
+building with `created: true`, the fresh index is dropped (`DROP INDEX
+CONCURRENTLY IF EXISTS ...`), payload `stage: aborted`, `dropped: true`;
+pre-existing/JSON (`created: false`) is never dropped. Exceptions write `stage:
+failed` and re-raise (dead-lettered after one attempt, `jobs replay --dead`);
+mid-DDL backend kills are out of scope.
+
 ### Retrieval recall gate (P14b-3)
 
 A fast vector store can still be wrong. `make bench-recall` (not wired into a
@@ -1259,8 +1291,9 @@ report adds per-tenant `ef_search_base`, `ef_search_used` (the highest value
 any sampled query needed) and `escalations` (sampled queries retried at least
 once), plus a top-level `adaptive` flag. Non-pgvector adapters never retry, and
 the default non-adaptive mode leaves the existing metrics unchanged. Passing
-`--ef-search-max` at or below `--ef-search` exits `2`. The audit view keeps its
-current fixed-query behavior.
+`--ef-search-max` at or below `--ef-search` exits `2`; supplying `--ef-search`
+or `--ef-search-max` without `--adaptive` also exits `2`. The audit view keeps
+its current fixed-query behavior.
 
 On SQLite and the in-memory store both paths are the same scan by
 construction, and the report still runs and returns `recall: 1.0`, so parity is
