@@ -43,6 +43,8 @@ const state = {
   messages: [],
   memories: [],
   relationship: null,
+  memoryGeneration: 0,
+  receiptGeneration: 0,
   sendSeq: 0,
   streamAbort: null,
   streamBusy: false,
@@ -756,6 +758,7 @@ function hydrateReceipts(conversationId, messages) {
   // A reload keeps the "why" behind every assistant turn: the receipt is the
   // same retrieval evidence the live reply carried, with body text resolved
   // from the live relic at read time.
+  state.receiptGeneration += 1;
   for (const message of messages) {
     if (!message.receipt || message.role !== "assistant") continue;
     const key = `${conversationId}:${message.turn}`;
@@ -879,18 +882,23 @@ $("#relic-branch").addEventListener("change", async (event) => {
 
 // Counts describe the entire selected branch, regardless of the search filter.
 function replaceMemories(memories) {
+  state.memoryGeneration += 1;
   state.memories = memories;
   renderMemories();
   renderHearth();
 }
 
 async function loadMemories(branch) {
+  const selection = state.selection;
+  const generation = ++state.memoryGeneration;
   try {
-    const selection = state.selection;
     const items = await apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`);
     if (selection !== state.selection || branch !== state.branch) return;
+    if (generation !== state.memoryGeneration) return;
     replaceMemories(items);
   } catch (error) {
+    if (selection !== state.selection || branch !== state.branch) return;
+    if (generation !== state.memoryGeneration) return;
     say(roomNote, error.message, { error: true });
   }
 }
@@ -964,6 +972,7 @@ function abortStream() {
 
 function rememberTurn(conversationId, payload) {
   if (!payload || typeof payload.turn !== "number") return;
+  state.receiptGeneration += 1;
   state.turns.set(`${conversationId}:${payload.turn}`, {
     source: "live",
     used: (payload.memories_used || []).length,
@@ -1101,30 +1110,33 @@ async function submitCitationCorrection(citation, input, save) {
   if (state.receiptBusy) return;
   state.receiptBusy = true;
   save.disabled = true;
-  let refetch = true;
   try {
-    await api(receiptActionUrl(citation.memory_id), {
-      method: "PATCH",
-      body: { text },
-    });
-    say(roomNote, t("note.corrected"));
-  } catch (error) {
-    const outcome = receiptActionOutcome(error && error.status);
-    if (outcome === "terminal") {
-      /* The relic was already gone or already replaced. Staying silent left
-         the button disabled with no words, which reads as a broken control;
-         the chip is refetched, so say what the refetch will show (#626 F4). */
-      say(roomNote, t("citation.terminal"));
-    } else {
-      say(roomNote, error.message, { error: true });
-      if (save.isConnected) save.disabled = false;
-      refetch = false;
+    let refetch = true;
+    try {
+      await api(receiptActionUrl(citation.memory_id), {
+        method: "PATCH",
+        body: { text },
+      });
+      say(roomNote, t("note.corrected"));
+    } catch (error) {
+      const outcome = receiptActionOutcome(error && error.status);
+      if (outcome === "terminal") {
+        /* The relic was already gone or already replaced. Staying silent left
+           the button disabled with no words, which reads as a broken control;
+           the chip is refetched, so say what the refetch will show (#626 F4). */
+        say(roomNote, t("citation.terminal"));
+      } else {
+        say(roomNote, error.message, { error: true });
+        if (save.isConnected) save.disabled = false;
+        refetch = false;
+      }
     }
+    /* Keep the write serialized through the read-back: releasing the busy
+       flag before the receipt returns lets a second edit race the first. */
+    if (refetch) await refreshReceipts();
   } finally {
     state.receiptBusy = false;
   }
-  if (!refetch) return;
-  await refreshReceipts();
 }
 
 function correctCitation(citation, row) {
@@ -1209,23 +1221,27 @@ async function forgetCitation(citation, button, confirm) {
   if (button) button.disabled = true;
   say(roomNote, t("note.forgetting"));
   try {
-    await api(receiptActionUrl(memoryId), { method: "DELETE" });
-    /* The relic panel announces a successful forget; the receipt used to
-       succeed silently, which left the reader unsure whether the click landed
-       (#626 F4). */
-    say(roomNote, t("note.citation_forgotten"));
-  } catch (error) {
-    const outcome = receiptActionOutcome(error && error.status);
-    if (outcome === "terminal") {
-      say(roomNote, t("citation.terminal"));
-    } else {
-      say(roomNote, error.message, { error: true });
-      if (button && button.isConnected) button.disabled = false;
+    try {
+      await api(receiptActionUrl(memoryId), { method: "DELETE" });
+      /* The relic panel announces a successful forget; the receipt used to
+         succeed silently, which left the reader unsure whether the click landed
+         (#626 F4). */
+      say(roomNote, t("note.citation_forgotten"));
+    } catch (error) {
+      const outcome = receiptActionOutcome(error && error.status);
+      if (outcome === "terminal") {
+        say(roomNote, t("citation.terminal"));
+      } else {
+        say(roomNote, error.message, { error: true });
+        if (button && button.isConnected) button.disabled = false;
+      }
     }
+    /* Hold the busy flag through the read-back so a second write cannot
+       interleave with this one and finish out of order. */
+    await refreshReceipts();
   } finally {
     state.receiptBusy = false;
   }
-  await refreshReceipts();
 }
 
 // Receipts resolve citation text, while the branch endpoint owns the inspector
@@ -1238,16 +1254,20 @@ async function refreshMessageReceipts() {
   if (!state.conversationId) return;
   const selection = state.selection;
   const conversationId = state.conversationId;
+  const generation = ++state.receiptGeneration;
   let messages;
   try {
     messages = await apiAll(
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`,
     );
   } catch (error) {
+    if (selection !== state.selection || state.conversationId !== conversationId) return;
+    if (generation !== state.receiptGeneration) return;
     say(roomNote, error.message, { error: true });
     return;
   }
   if (selection !== state.selection || state.conversationId !== conversationId) return;
+  if (generation !== state.receiptGeneration) return;
   hydrateReceipts(conversationId, messages);
   if (state.streamBusy) return;
   state.messages = messages;
@@ -1304,12 +1324,31 @@ function tracePanel(record) {
   return details;
 }
 
+/* A citation names its immediate successor via ``corrected_to``. If that
+   successor was corrected again, the predecessor chain still points at the
+   now-hidden superseded row (``renderMemories`` filters those out), so follow
+   the chain to the row the reader can actually open. */
+export function resolveRelicTarget(memories, memoryId) {
+  const byId = new Map((memories || []).map((memory) => [memory.id, memory]));
+  const seen = new Set();
+  let current = memoryId;
+  while (current && byId.has(current)) {
+    const memory = byId.get(current);
+    if (memory.status !== "superseded") return current;
+    if (seen.has(current)) return null;
+    seen.add(current);
+    current = memory.meta && memory.meta.superseded_by;
+  }
+  return current || null;
+}
+
 function focusRelic(memoryId, { openPanel = true } = {}) {
   if ($("#memory-search").value) {
     $("#memory-search").value = "";
     renderMemories();
   }
-  const row = $(`#relic-list [data-memory-id="${cssEscape(memoryId)}"]`);
+  const targetId = resolveRelicTarget(state.memories, memoryId);
+  const row = targetId ? $(`#relic-list [data-memory-id="${cssEscape(targetId)}"]`) : null;
   if (!row) {
     say(roomNote, t("note.relic.missing"));
     return;
@@ -1604,6 +1643,7 @@ async function refreshConversation({ stick = false } = {}) {
     api(`/v1/conversations/${encodeURIComponent(state.conversationId)}`),
   ]);
   if (selection !== state.selection) return;
+  state.receiptGeneration += 1;
   state.messages = messages;
   state.conversation = conversation;
   const index = state.conversations.findIndex((item) => item.id === conversation.id);
@@ -2096,5 +2136,8 @@ export {
   deleteMemory as __testDeleteMemory,
   undoMemory as __testUndoMemory,
   forgetCitation as __testForgetCitation,
+  hydrateReceipts as __testHydrateReceipts,
+  refreshReceipts as __testRefreshReceipts,
+  submitCitationCorrection as __testSubmitCitationCorrection,
 };
 enter();
