@@ -1007,15 +1007,16 @@ kubectl create secret generic lares-secrets \
   --from-literal=database-url='postgresql://lares:...' \
   --from-literal=auth-secret="$(openssl rand -hex 32)"
 helm upgrade --install lares deploy/helm/lares \
-  --set image.tag=0.1.0 \
+  --set image.tag=v0.2.0 \
   --set existingSecret=lares-secrets
 ```
 
 `existingSecretKeys` maps `databaseUrl`, `authSecret`, and an optional
-`modelApiKey` to key names in that Secret. The migration Job is a
-`pre-install,pre-upgrade` hook with `backoffLimit: 0`, so a failed migration
-stops the rollout instead of retrying over a half-applied schema. Probes,
-PDB, and upgrade/rollback are documented in
+`modelApiKey` to key names in that Secret. The default `image.tag` is the
+chart's `appVersion` (`v0.2.0` — the workflow publishes `v`-prefixed image
+tags). The migration Job is a `pre-install,pre-upgrade` hook with
+`backoffLimit: 0`, so a failed migration stops the rollout instead of retrying
+over a half-applied schema. Probes, PDB, and upgrade/rollback are documented in
 [`docs/OPERATIONS.md`](OPERATIONS.md#kubernetes-helm).
 
 Full configuration, runbook, and scaling notes:
@@ -1028,7 +1029,8 @@ make test        # unittest suite
 make bench       # CompanionBench v0 + v1
 make lint        # ruff, when installed
 make coverage    # coverage gate (80%)
-make ci          # lint + tests + bench + coverage
+make sdk-check   # fail when the generated Python SDK is stale
+make ci          # lint + SDK check + tests + bench suites + gates + coverage
 make demo        # deterministic end-to-end demo
 ```
 
@@ -1039,9 +1041,10 @@ python3 -m pip install -e ".[dev]"
 ```
 
 The tests use an in-memory repository and fakes for the model and embedder; no
-network is required. CI runs the suite on Python 3.11, 3.12, and 3.13, lints and
-enforces coverage on 3.12, starts the server and probes `/health`, builds the
-Docker image, and runs the repository contract against `postgres:16`.
+network is required. CI runs the suite on Python 3.11 through 3.14, lints and
+enforces coverage and SDK sync on 3.12, probes a served deployment, renders and
+validates the Helm chart, builds the Docker image, runs the repository contract
+against `postgres:16`, and replays the whole `make ci` command in one job.
 
 - **Test first.** Every mechanic that can regress gets a test: memory, persona,
   proactivity, safety, streaming, storage, tenancy.
@@ -1062,11 +1065,22 @@ Docker image, and runs the repository contract against `postgres:16`.
 | `lares/memory.py` | relics, hybrid scoring, decay, branches, write planning |
 | `lares/proactive.py` | utility, quiet hours, caps |
 | `lares/runtime.py` | persistent Lar state (mood, energy, affinity) |
-| `lares/safety.py` | age gate + deterministic content policy |
-| `lares/extract.py` | heuristic memory extraction |
+| `lares/safety.py`, `lares/pii.py` | age gate + content policy; PII detection and redaction |
+| `lares/extract.py`, `lares/episodes.py` | heuristic memory extraction; deterministic episode boundaries |
 | `lares/embeddings.py` | deterministic + OpenAI-compatible embedders |
 | `lares/maintenance.py` | decay, consolidation, backfill, retention |
-| `lares/companionbench.py` | CompanionBench v1 metrics + judge port |
+| `lares/companionbench.py` | CompanionBench metrics + judge port |
+| `lares/relationships.py` | trust/intimacy/tension state, decay, event log |
+| `lares/worldguard.py` | output-side spoiler guard for hidden world facts |
+| `lares/scenes.py`, `lares/lore.py` | multi-character scene turns; lorebook activation |
+| `lares/experiments.py` | deterministic persona A/B experiments |
+| `lares/media.py` | media quarantine, review states, scanner port |
+| `lares/crypto.py`, `lares/keyring.py`, `lares/atrest.py` | AEAD seam, per-tenant key custody, payload sealing at the storage boundary |
+| `lares/audit.py` | tamper-evident audit ledger as a hash chain |
+| `lares/controls.py` | do-not-remember pattern primitives |
+| `lares/apikeys.py` | scoped API keys: minting, hashing, scope checks |
+| `lares/mcp.py` | dependency-free MCP server over stdio |
+| `lares/outbox.py`, `lares/webhooks.py` | event outbox with retry/DLQ; outbound deliveries |
 | `lares/repository.py` | `Repository` port + in-memory/SQLite adapters |
 | `lares/postgres.py` | optional Postgres adapter |
 | `lares/llm.py` | deterministic + OpenAI-compatible gateways, retries/fallback |
@@ -1076,12 +1090,17 @@ Docker image, and runs the repository contract against `postgres:16`.
 | `lares/jobs.py`, `lares/worker.py`, `lares/scheduler.py` | durable work |
 | `lares/payments.py` | billing ledger + Stripe webhook verification |
 | `lares/config.py`, `lares/factory.py` | environment + composition root |
-| `lares/openapi.json` | OpenAPI 3 document |
-| `tests/` | 289 `unittest` tests with fakes |
-| `docs/` | design, architecture, API, memory, persona, operations, safety |
+| `lares/openapi.json` | OpenAPI 3 document (80 operations, 71 paths) |
+| `lares/cli.py` | the 131-command operator surface |
+| `lares/web/` | the no-build bilingual web console (lararium) |
+| `sdks/python/` | generated stdlib-only Python SDK |
+| `tests/` | 5,001 `unittest` tests with fakes (298 skipped without Postgres or an optional extra) |
+| `docs/` | design, architecture, API, memory, persona, operations, safety, releases, ADRs, generated references |
 | `examples/` | SillyTavern V2 sample card |
 | `plugins/dsh-plugin-lares/` | DeepSeek Harness bridge (three tools + prompt section) |
-| `scripts/load_test.py` | dependency-free load smoke |
+| `scripts/` | docs and SDK generators, the weekly release planner, load smoke |
+| `deploy/helm/lares/` | the Helm chart (API, worker, migration hook) |
+| `ops/` | Prometheus alert rules, SLO burn rules, Grafana dashboards |
 | `Dockerfile`, `docker-compose.yml` | container image + local stack |
 | `Makefile` | every local entry point |
 
@@ -1099,17 +1118,23 @@ Docker image, and runs the repository contract against `postgres:16`.
 | [`docs/MCP.md`](MCP.md) | MCP stdio transport, tools, resources, audit |
 | [`docs/SDK.md`](SDK.md) | Python SDK: install, auth, streaming, errors, drift check |
 | [`docs/OPERATIONS.md`](OPERATIONS.md) | configuration, Docker, Postgres, runbook |
+| [`docs/SLO.md`](SLO.md) | SLIs, thirty-day budgets, burn alerts |
+| [`docs/RUNBOOK-BACKUP.md`](RUNBOOK-BACKUP.md) | snapshot backups, restore drills |
+| [`docs/RELEASE.md`](RELEASE.md) | how a version is tagged, published, and verified |
 | [`docs/COMPLIANCE.md`](COMPLIANCE.md) | signed safety-policy pack: artifacts, gate, verification |
 | [`docs/COMPANIONBENCH.md`](COMPANIONBENCH.md) | checks, thresholds, judge port |
 | [`docs/ROADMAP.md`](ROADMAP.md) | phases, gates, budget, risks |
+| [`docs/adr/`](https://github.com/HugoXK/lares/blob/main/docs/adr/) | 18 accepted architecture decisions |
+| [`docs/releases/`](https://github.com/HugoXK/lares/blob/main/docs/releases/) | the weekly cadence and the abandoned-tag ledger |
+| [`docs/reference/`](https://github.com/HugoXK/lares/blob/main/docs/reference/) | generated CLI and API references |
 
 ## Roadmap
 
 | Version | Focus |
 | --- | --- |
-| `v0.1` | Core engine, reference HTTP service, SQLite/Postgres, CompanionBench v0 + v1 (current) |
-| `v0.2` | DeepSeek Harness plugin, model-backed critic, voice and push |
-| `v0.3` | Mobile/web clients, admin console, real payment providers |
+| `v0.1` | shipped (2026-12-04): core engine, reference HTTP service, SQLite/Postgres, CompanionBench v0 + v1 |
+| `v0.2` | current (2026-12-21): world knowledge with a spoiler guard, relationships, media quarantine, encryption at rest, hash-chained audit, persona experiments, voice exemplars, dsh bridge, operability |
+| `v0.3` | mobile and web clients, hosted product, classifier-based safety cascade, push |
 | `v0.5` | Postgres + pgvector at scale, multi-instance rate limits and idempotency |
 | `v1.0` | Closed beta → soft launch: D7 > 20%, D1 > 40%, payer conversion > 3% |
 
