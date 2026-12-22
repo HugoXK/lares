@@ -720,7 +720,7 @@ class AppTests(unittest.TestCase):
     def test_openapi(self):
         status, spec = self.app.dispatch("GET", "/openapi.json")
         self.assertEqual(status, 200)
-        self.assertEqual(spec["info"]["version"], "0.1.0")
+        self.assertEqual(spec["info"]["version"], "0.2.0")
         self.assertIn("/v1/characters", spec["paths"])
         self.assertIn("/v1/conversations/{conversationId}/messages", spec["paths"])
 

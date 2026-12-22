@@ -273,7 +273,7 @@ kubectl create secret generic lares-secrets \
   --from-literal=auth-secret="$(openssl rand -hex 32)"
 helm upgrade --install lares deploy/helm/lares \
   --set existingSecret=lares-secrets \
-  --set image.tag=0.1.0
+  --set image.tag=v0.2.0
 kubectl rollout status deployment/lares-api
 ```
 
@@ -290,6 +290,10 @@ Values that must be set or reviewed:
 | `service.port` / `service.targetPort` | `80` / `8787` | Service port and container port |
 | `probes.*.path` | `/health`, `/ready` | liveness/readiness/startup paths; blanking one fails the render |
 
+The release workflow tags images with the tag's own `v`-prefixed name
+(`v0.2.0`), so the chart's `appVersion` — the default `image.tag` — is
+`v0.2.0`, not `0.2.0`.
+
 The liveness probe is `/health`, readiness and startup are `/ready`; the
 startup `failureThreshold` is 60 so a slow first migration does not restart the
 pod. The PDB keeps `podDisruptionBudget.minAvailable` API pods during a drain.
@@ -301,7 +305,7 @@ Upgrade with the same Secret and a new tag, then roll back the release if the
 workload does not become ready:
 
 ```bash
-helm upgrade lares deploy/helm/lares --reuse-values --set image.tag=0.1.1
+helm upgrade lares deploy/helm/lares --reuse-values --set image.tag=v0.2.1
 helm rollback lares 1
 ```
 
