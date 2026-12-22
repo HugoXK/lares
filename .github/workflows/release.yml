@@ -28,6 +28,16 @@ jobs:
   gate:
     name: CI gate
     uses: ./.github/workflows/ci.yml
+    # The reusable ci.yml grew an `evidence` job whose permissions request
+    # issues and pull-requests read; a reusable workflow's nested jobs may
+    # only use what the caller grants, so a caller granting only the
+    # top-level contents: read is refused at startup with zero jobs
+    # (tag v0.2.0 runs 51029811292 / 51030554919, startup_failure).
+    # Grant exactly the union ci.yml's jobs request, nothing more.
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
 
   build:
     name: Build sdist, wheel, SBOM
