@@ -32,6 +32,7 @@ const clear = (node) => {
 const STORE = { token: "lares.token" };
 
 const state = {
+  selection: 0,
   characters: [],
   characterId: null,
   character: null,
@@ -42,6 +43,9 @@ const state = {
   messages: [],
   memories: [],
   relationship: null,
+  memoryGeneration: 0,
+  receiptGeneration: 0,
+  conversationGeneration: 0,
   sendSeq: 0,
   streamAbort: null,
   streamBusy: false,
@@ -49,6 +53,17 @@ const state = {
   relicBusy: false,
   receiptBusy: false,
 };
+
+let identity = null;
+const subject = () => identity?.subject || "keeper";
+
+function authenticateRequest(headers) {
+  if (identity) headers["X-Lares-Session"] = identity.csrf;
+  else {
+    const token = getToken();
+    if (token) headers.authorization = `Bearer ${token}`;
+  }
+}
 
 function getToken() {
   return sessionStorage.getItem(STORE.token) || localStorage.getItem(STORE.token) || "";
@@ -72,8 +87,7 @@ class ApiError extends Error {
 
 async function api(path, options = {}) {
   const headers = { accept: "application/json" };
-  const token = getToken();
-  if (token) headers.authorization = `Bearer ${token}`;
+  authenticateRequest(headers);
   if (options.body !== undefined) headers["content-type"] = "application/json";
   const response = await fetch(path, {
     method: options.method || "GET",
@@ -82,7 +96,8 @@ async function api(path, options = {}) {
     cache: "no-store",
   });
   if (response.status === 401) {
-    setAccessOpen(true);
+    if (identity) resetWorkspace();
+    else if (!access.open) accessToggle.click();
     throw new ApiError(t("err.token"), 401);
   }
   const text = await response.text();
@@ -197,6 +212,7 @@ function say(node, text, { error = false } = {}) {
   clear(node);
   node.dataset.error = error ? "true" : "false";
   if (text) node.textContent = text;
+  if (node === roomNote) $("#panel-status").textContent = text || "";
 }
 
 /* ---------------------------------------------------------------- locale */
@@ -213,8 +229,9 @@ for (const button of document.querySelectorAll("[data-locale]")) {
    inside a rendered list — is rebuilt in place; the choice itself is stored by
    the i18n module. */
 function repaint() {
+  renderAccount();
   renderShelf();
-  if (state.character) renderCharacter();
+  if (state.character && !$("#room-active").hidden) renderCharacter();
   renderConversationSelect();
   renderBranchSelect();
   renderMessages();
@@ -245,7 +262,7 @@ function applyTheme(theme) {
   themeToggle.setAttribute("aria-label", t("theme.named", { name: word }));
   $("#theme-glyph").textContent = dark ? "☾" : "☀";
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = dark ? "#14100c" : "#ece3d2";
+  if (meta) meta.content = dark ? "#14100c" : "#faf7ef";
 }
 
 themeToggle.addEventListener("click", () => {
@@ -265,14 +282,14 @@ applyTheme(currentTheme());
 /* #628: the disclosure is shown before the first companion reply and the
    acknowledgement is remembered in this browser. It is chrome, not a secret:
    the server still enforces the age gate regardless of this local flag. */
-const AI_ACK_KEY = "lares.aiNotice";
+const noticeKey = () => identity ? `lares.aiNotice.${identity.tenant}` : "lares.aiNotice";
 
 const aiNotice = $("#ai-notice");
 const aiNoticeAck = $("#ai-notice-ack");
 
 function aiNoticeAcknowledged() {
   try {
-    return localStorage.getItem(AI_ACK_KEY) === "1";
+    return localStorage.getItem(noticeKey()) === "1";
   } catch {
     return false;
   }
@@ -285,7 +302,7 @@ function syncAiNotice() {
 if (aiNoticeAck) {
   aiNoticeAck.addEventListener("click", () => {
     try {
-      localStorage.setItem(AI_ACK_KEY, "1");
+      localStorage.setItem(noticeKey(), "1");
     } catch {
       // The notice still closes for this page.
     }
@@ -300,13 +317,17 @@ syncAiNotice();
 const access = $("#access");
 const accessToggle = $("#access-toggle");
 
-function setAccessOpen(open) {
-  access.hidden = !open;
-  accessToggle.setAttribute("aria-expanded", String(open));
-  if (open) setTimeout(() => $("#token").focus(), 30);
+function bindDialog(dialog, toggle, field) {
+  toggle.addEventListener("click", () => {
+    dialog.showModal();
+    toggle.setAttribute("aria-expanded", "true");
+    field.focus();
+  });
+  $(`#${dialog.id} .close`).addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => toggle.setAttribute("aria-expanded", "false"));
 }
 
-accessToggle.addEventListener("click", () => setAccessOpen(access.hidden));
+bindDialog(access, accessToggle, $("#token"));
 
 $("#token-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -314,15 +335,14 @@ $("#token-form").addEventListener("submit", (event) => {
   if (!token) return;
   putToken(token, $("#token-remember").checked);
   $("#token").value = "";
-  setAccessOpen(false);
-  say(roomNote, t("note.token.stored"));
-  reload();
+  access.close();
+  resetWorkspace();
 });
 
 $("#token-clear").addEventListener("click", () => {
   sessionStorage.removeItem(STORE.token);
   localStorage.removeItem(STORE.token);
-  say(roomNote, t("note.token.cleared"));
+  resetWorkspace();
 });
 
 /* ------------------------------------------------------------------ new */
@@ -423,11 +443,13 @@ $("#edit-lar-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   say(editNote, t("edit.saving"));
   try {
+    const characterId = state.characterId;
     const updated = await api(`/v1/characters/${encodeURIComponent(state.characterId)}`, {
       method: "PATCH", body: { canon: canonLines(editCanon.value), drift_threshold: threshold },
     });
-    state.character = updated;
     await loadCharacters();
+    if (state.characterId !== characterId) return;
+    state.character = updated;
     renderCharacter();
     loadCanonEditor();
     say(editNote, t("edit.saved")); say(roomNote, t("edit.saved"));
@@ -439,12 +461,29 @@ $("#edit-lar-form").addEventListener("submit", async (event) => {
 });
 
 const newLar = $("#new-lar");
-$("#new-lar-toggle").addEventListener("click", () => {
-  const open = newLar.hidden;
-  newLar.hidden = !open;
-  $("#new-lar-toggle").setAttribute("aria-expanded", String(open));
-  if (open) setTimeout(() => $("#lar-name-input").focus(), 30);
+const inviteToggle = $("#new-lar-toggle");
+bindDialog(newLar, inviteToggle, $("#lar-name-input"));
+$("#invite").addEventListener("click", () => {
+  for (const input of newLar.querySelectorAll("[data-example]")) {
+    if (input.value === input.dataset.example) input.value = "";
+  }
+  inviteToggle.click();
 });
+
+for (const button of document.querySelectorAll("[data-profile]")) {
+  button.addEventListener("click", () => {
+    const key = button.dataset.profile;
+    const fields = { name: "name", description: "role", greeting: "greeting", personality: "personality", canon: "canon" };
+    for (const [field, suffix] of Object.entries(fields)) {
+      const input = $(`#lar-${field}-input`);
+      // Preserve custom edits when previewing a different character.
+      if (!input.value || input.value === input.dataset.example) {
+        input.value = input.dataset.example = t(`${key}.${suffix}`);
+      }
+    }
+    inviteToggle.click();
+  });
+}
 
 $("#lar-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -475,7 +514,7 @@ $("#lar-form").addEventListener("submit", async (event) => {
     clearConflict(larConflicts);
     const created = await api("/v1/characters", { method: "POST", body });
     $("#lar-form").reset();
-    newLar.hidden = true;
+    newLar.close();
     $("#new-lar-toggle").setAttribute("aria-expanded", "false");
     await loadCharacters();
     await selectCharacter(created.id, { silent: true });
@@ -491,11 +530,12 @@ $("#lar-form").addEventListener("submit", async (event) => {
 /* --------------------------------------------------------------- shelf */
 
 async function loadCharacters() {
+  $("#welcome-error").textContent = "";
   try {
-    const payload = await api("/v1/characters?limit=100");
-    state.characters = payload.items || [];
+    state.characters = await apiAll("/v1/characters");
     renderShelf();
   } catch (error) {
+    $("#welcome-error").textContent = error.message;
     say(roomNote, error.message, { error: true });
   }
 }
@@ -536,6 +576,9 @@ function setHash(params) {
   if (state.characterId) query.set("lar", state.characterId);
   if (state.conversationId) query.set("conv", state.conversationId);
   if (state.branch && state.branch !== "main") query.set("branch", state.branch);
+  if (state.characterId) {
+    try { sessionStorage.setItem(lastRoomKey(), query.toString()); } catch { /* optional */ }
+  }
   history.replaceState(null, "", query.size ? `#${query}` : location.pathname);
 }
 
@@ -550,16 +593,26 @@ function readHash() {
 
 async function selectCharacter(id, { silent = false, conversationHint = null } = {}) {
   abortStream();
+  const selection = ++state.selection;
   if (!silent) say(roomNote, t("note.room.opening"));
   try {
     const [character, conversations] = await Promise.all([
       api(`/v1/characters/${encodeURIComponent(id)}`),
-      api(`/v1/conversations?character_id=${encodeURIComponent(id)}&limit=100`),
+      apiAll(`/v1/conversations?character_id=${encodeURIComponent(id)}`),
     ]);
+    if (selection !== state.selection) return;
+    $("#memory-search").value = "";
+    $("#message-text").value = "";
+    state.conversation = null;
+    state.messages = [];
+    state.relationship = null;
+    renderMessages();
+    replaceMemories([]);
     state.characterId = id;
     state.character = character;
-    state.conversations = conversations.items || [];
     loadCanonEditor();
+    state.conversations = conversations;
+    renderConversationSelect();
     renderShelf();
     renderCharacter();
 
@@ -584,20 +637,69 @@ async function selectCharacter(id, { silent = false, conversationHint = null } =
     await selectConversation(wanted || state.conversations[0].id, { silent: true });
     setHash();
   } catch (error) {
-    if (!silent) say(roomNote, error.message, { error: true });
+    $("#welcome-error").textContent = error.message;
+    say(roomNote, error.message, { error: true });
   }
 }
+
+function lastRoomKey() {
+  return "lares.last." + (identity?.tenant || "local");
+}
+
+function returnHome() {
+  $("#room-active").hidden = true;
+  $("#room-empty").hidden = false;
+  $("#returning").hidden = false;
+  $("#residents").hidden = false;
+  $("#starters").hidden = true;
+  history.replaceState(null, "", "/");
+  renderHome();
+}
+
+function renderHome() {
+  if (!state.character || $("#returning").hidden) return;
+  const name = state.character.name;
+  $("#return-name").textContent = t("home.name", { name });
+  $("#resume").textContent = t(state.conversationId ? "home.resume" : "home.open", { name });
+  $("#return-summary").textContent = $("#room-history").textContent || t("home.meet");
+  const list = clear($("#residents-list"));
+  for (const lar of state.characters) {
+    list.append(el("button", { type: "button", onclick: () => selectCharacter(lar.id) },
+      el("span", { class: "lar-seal", text: Array.from(lar.name)[0] }),
+      el("strong", { text: lar.name })));
+  }
+  list.append(el("button", { type: "button", class: "add-lar", text: "+ " + t("nav.new"),
+    onclick: () => inviteToggle.click() }));
+}
+
+$("#resume").addEventListener("click", () => {
+  renderCharacter();
+  setHash();
+  scrollToLatest();
+  $("#message-text").focus();
+});
 
 function renderCharacter() {
   const character = state.character;
   $("#room-empty").hidden = true;
   $("#room-active").hidden = false;
+  $("#returning").hidden = true;
   $("#lar-code").textContent = t("lar.code", { id: shortId(character.id) });
   $("#lar-name-display").textContent = character.name;
   $("#lar-monogram").textContent = Array.from(character.name)[0] || "·";
   $("#lar-greeting-display").textContent = character.greeting || "";
   $("#message-text").placeholder = t("composer.say", { name: character.name });
 
+  const persona = clear($("#persona"));
+  const info = character.persona || {};
+  for (const [label, value] of [
+    [t("new.greeting"), info.greeting],
+    [t("new.description"), info.description],
+    [t("new.personality"), info.personality],
+    [t("profile.canon"), (info.canon || []).join("\n")],
+  ]) {
+    if (value) persona.append(el("h3", { text: label }), el("p", { text: value }));
+  }
   const meta = clear($("#room-meta"));
   const issues = (character.spec_issues || []).length;
   const drift = character.drift || {};
@@ -620,9 +722,18 @@ async function selectConversation(id, { silent = false } = {}) {
   const conversation = state.conversations.find((item) => item.id === id);
   if (!conversation) return;
   abortStream();
+  const selection = ++state.selection;
+  if (state.conversationId !== id) {
+    $("#message-text").value = "";
+    state.messages = [];
+    renderMessages();
+    replaceMemories([]);
+  }
   state.conversationId = id;
   state.conversation = conversation;
   state.branch = conversation.branch_id || "main";
+  const branch = state.branch;
+  const memoryGeneration = ++state.memoryGeneration;
   setComposerEnabled(true);
   renderConversationSelect();
   renderBranchSelect();
@@ -630,19 +741,21 @@ async function selectConversation(id, { silent = false } = {}) {
   try {
     const [messages, memories, relationship] = await Promise.all([
       apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages?receipts=1`),
-      apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
-      api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=keeper`),
+      apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`),
+      api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=${encodeURIComponent(subject())}`),
     ]);
+    if (selection !== state.selection) return;
     state.messages = messages;
-    state.memories = memories;
     state.relationship = relationship;
     hydrateReceipts(id, messages);
     renderMessages({ stick: true });
-    renderMemories();
-    renderHearth();
+    if (branch === state.branch && memoryGeneration === state.memoryGeneration) {
+      replaceMemories(memories);
+    }
+    say(roomNote, "");
     setHash();
   } catch (error) {
-    if (!silent) say(roomNote, error.message, { error: true });
+    say(roomNote, error.message, { error: true });
   }
 }
 
@@ -650,9 +763,20 @@ function hydrateReceipts(conversationId, messages) {
   // A reload keeps the "why" behind every assistant turn: the receipt is the
   // same retrieval evidence the live reply carried, with body text resolved
   // from the live relic at read time.
+  state.receiptGeneration += 1;
   for (const message of messages) {
     if (!message.receipt || message.role !== "assistant") continue;
-    applyReceipt(state.turns, `${conversationId}:${message.turn}`, message.receipt);
+    const key = `${conversationId}:${message.turn}`;
+    const live = state.turns.get(key);
+    if (live?.source === "live") {
+      // Keep the live evidence, but respect erasure and correction of its sources.
+      const resolved = receiptRecord(message.receipt)?.citations || [];
+      live.citations = live.citations.map(citation =>
+        resolved.find(item => item.memory_id === citation.memory_id &&
+          (item.erased || item.corrected_to || citation.erased || citation.corrected_to)) || citation);
+    } else {
+      applyReceipt(state.turns, key, message.receipt);
+    }
   }
 }
 
@@ -713,11 +837,13 @@ function renderConversationSelect() {
   for (const conversation of state.conversations) {
     select.append(el("option", {
       value: conversation.id,
-      text: `${shortId(conversation.id)} · ${conversation.branch_id === "main" ? t("branch.main") : t("branch.other", { id: shortId(conversation.branch_id) })} · ${t("turn", { n: conversation.turn })}`,
+      text: `${stamp(conversation.created_at)} · ${conversation.branch_id === "main" ? t("branch.main") : t("branch.other", { id: shortId(conversation.branch_id) })} · ${t("turn", { n: conversation.turn })}`,
       selected: conversation.id === state.conversationId,
     }));
   }
-  $("#start-conversation").disabled = false;
+  const start = $("#start-conversation");
+  start.disabled = false;
+  start.textContent = state.conversations.length ? t("room.another") : t("room.open");
 }
 
 function renderBranchSelect() {
@@ -759,19 +885,35 @@ $("#relic-branch").addEventListener("change", async (event) => {
   setHash();
 });
 
+// Counts describe the entire selected branch, regardless of the search filter.
+function replaceMemories(memories) {
+  state.memoryGeneration += 1;
+  state.memories = memories;
+  renderMemories();
+  renderHearth();
+}
+
 async function loadMemories(branch) {
+  const selection = state.selection;
+  const generation = ++state.memoryGeneration;
   try {
     const items = await apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`);
-    state.memories = items;
-    renderMemories();
+    if (selection !== state.selection || branch !== state.branch) return;
+    if (generation !== state.memoryGeneration) return;
+    replaceMemories(items);
   } catch (error) {
+    if (selection !== state.selection || branch !== state.branch) return;
+    if (generation !== state.memoryGeneration) return;
     say(roomNote, error.message, { error: true });
   }
 }
 
 async function loadRelationship() {
   try {
-    state.relationship = await api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=keeper`);
+    const selection = state.selection;
+    const relationship = await api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=${encodeURIComponent(subject())}`);
+    if (selection !== state.selection) return;
+    state.relationship = relationship;
   } catch {
     state.relationship = null;
   }
@@ -780,14 +922,16 @@ async function loadRelationship() {
 
 $("#start-conversation").addEventListener("click", async () => {
   if (!state.characterId) return;
+  const selection = state.selection;
   const button = $("#start-conversation");
   button.disabled = true;
   say(roomNote, t("note.room.starting"));
   try {
     const conversation = await api("/v1/conversations", {
       method: "POST",
-      body: { character_id: state.characterId, user_id: "keeper" },
+      body: { character_id: state.characterId, user_id: subject() },
     });
+    if (selection !== state.selection) return;
     state.conversations.unshift(conversation);
     renderConversationSelect();
     await selectConversation(conversation.id, { silent: true });
@@ -812,11 +956,13 @@ function setComposerEnabled(enabled) {
 }
 
 function nearBottom() {
-  return window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 180;
+  const list = $("#messages");
+  return list.scrollHeight - list.scrollTop - list.clientHeight < 180;
 }
 
 function scrollToLatest() {
-  window.scrollTo({ top: document.documentElement.scrollHeight });
+  const list = $("#messages");
+  list.scrollTop = list.scrollHeight;
 }
 
 function abortStream() {
@@ -831,6 +977,10 @@ function abortStream() {
 
 function rememberTurn(conversationId, payload) {
   if (!payload || typeof payload.turn !== "number") return;
+  // A live turn owns stronger evidence than a receipt, and hydrateReceipts
+  // still merges later corrections/erasures into it. Do not advance
+  // receiptGeneration here: that would drop a correction/forget read-back
+  // that postdates the write and is already in flight.
   state.turns.set(`${conversationId}:${payload.turn}`, {
     source: "live",
     used: (payload.memories_used || []).length,
@@ -968,30 +1118,33 @@ async function submitCitationCorrection(citation, input, save) {
   if (state.receiptBusy) return;
   state.receiptBusy = true;
   save.disabled = true;
-  let refetch = true;
   try {
-    await api(receiptActionUrl(citation.memory_id), {
-      method: "PATCH",
-      body: { text },
-    });
-    say(roomNote, t("note.corrected"));
-  } catch (error) {
-    const outcome = receiptActionOutcome(error && error.status);
-    if (outcome === "terminal") {
-      /* The relic was already gone or already replaced. Staying silent left
-         the button disabled with no words, which reads as a broken control;
-         the chip is refetched, so say what the refetch will show (#626 F4). */
-      say(roomNote, t("citation.terminal"));
-    } else {
-      say(roomNote, error.message, { error: true });
-      if (save.isConnected) save.disabled = false;
-      refetch = false;
+    let refetch = true;
+    try {
+      await api(receiptActionUrl(citation.memory_id), {
+        method: "PATCH",
+        body: { text },
+      });
+      say(roomNote, t("note.corrected"));
+    } catch (error) {
+      const outcome = receiptActionOutcome(error && error.status);
+      if (outcome === "terminal") {
+        /* The relic was already gone or already replaced. Staying silent left
+           the button disabled with no words, which reads as a broken control;
+           the chip is refetched, so say what the refetch will show (#626 F4). */
+        say(roomNote, t("citation.terminal"));
+      } else {
+        say(roomNote, error.message, { error: true });
+        if (save.isConnected) save.disabled = false;
+        refetch = false;
+      }
     }
+    /* Keep the write serialized through the read-back: releasing the busy
+       flag before the receipt returns lets a second edit race the first. */
+    if (refetch) await refreshReceipts();
   } finally {
     state.receiptBusy = false;
   }
-  if (!refetch) return;
-  await refreshReceipts();
 }
 
 function correctCitation(citation, row) {
@@ -1076,48 +1229,56 @@ async function forgetCitation(citation, button, confirm) {
   if (button) button.disabled = true;
   say(roomNote, t("note.forgetting"));
   try {
-    await api(receiptActionUrl(memoryId), { method: "DELETE" });
-    /* The relic panel announces a successful forget; the receipt used to
-       succeed silently, which left the reader unsure whether the click landed
-       (#626 F4). */
-    say(roomNote, t("note.citation_forgotten"));
-  } catch (error) {
-    const outcome = receiptActionOutcome(error && error.status);
-    if (outcome === "terminal") {
-      say(roomNote, t("citation.terminal"));
-    } else {
-      say(roomNote, error.message, { error: true });
-      if (button && button.isConnected) button.disabled = false;
+    try {
+      await api(receiptActionUrl(memoryId), { method: "DELETE" });
+      /* The relic panel announces a successful forget; the receipt used to
+         succeed silently, which left the reader unsure whether the click landed
+         (#626 F4). */
+      say(roomNote, t("note.citation_forgotten"));
+    } catch (error) {
+      const outcome = receiptActionOutcome(error && error.status);
+      if (outcome === "terminal") {
+        say(roomNote, t("citation.terminal"));
+      } else {
+        say(roomNote, error.message, { error: true });
+        if (button && button.isConnected) button.disabled = false;
+      }
     }
+    /* Hold the busy flag through the read-back so a second write cannot
+       interleave with this one and finish out of order. */
+    await refreshReceipts();
   } finally {
     state.receiptBusy = false;
   }
-  /* Exactly one refetch per action: the chip, the relic list and the ground
-     coverage all come back from that single read, so a wrong write cannot be
-     papered over by a locally patched chip. */
-  await refreshReceipts();
 }
 
-/* A receipt write must not disturb the turn it is read in. A full
-   selectConversation() starts with abortStream(), so correcting an old
-   citation while a reply was streaming cancelled that reply (#626 F1).
-   Refresh only the message receipts; the live list, including its pending
-   bubble, is left to the stream's own render. */
+// Receipts resolve citation text, while the branch endpoint owns the inspector
+// and hearth. Neither read should cancel an in-flight reply.
 async function refreshReceipts() {
+  await Promise.all([loadMemories(state.branch), refreshMessageReceipts()]);
+}
+
+async function refreshMessageReceipts() {
   if (!state.conversationId) return;
+  const selection = state.selection;
   const conversationId = state.conversationId;
+  const generation = ++state.receiptGeneration;
   let messages;
   try {
     messages = await apiAll(
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`,
     );
   } catch (error) {
+    if (selection !== state.selection || state.conversationId !== conversationId) return;
+    if (generation !== state.receiptGeneration) return;
     say(roomNote, error.message, { error: true });
     return;
   }
-  if (state.conversationId !== conversationId) return;
+  if (selection !== state.selection || state.conversationId !== conversationId) return;
+  if (generation !== state.receiptGeneration) return;
   hydrateReceipts(conversationId, messages);
   if (state.streamBusy) return;
+  state.conversationGeneration += 1;
   state.messages = messages;
   renderMessages({ stick: true });
 }
@@ -1172,12 +1333,36 @@ function tracePanel(record) {
   return details;
 }
 
-function focusRelic(memoryId) {
-  const row = $(`#relic-list [data-memory-id="${cssEscape(memoryId)}"]`);
+/* A citation names its immediate successor via ``corrected_to``. If that
+   successor was corrected again, the predecessor chain still points at the
+   now-hidden superseded row (``renderMemories`` filters those out), so follow
+   the chain to the row the reader can actually open. */
+export function resolveRelicTarget(memories, memoryId) {
+  const byId = new Map((memories || []).map((memory) => [memory.id, memory]));
+  const seen = new Set();
+  let current = memoryId;
+  while (current && byId.has(current)) {
+    const memory = byId.get(current);
+    if (memory.status !== "superseded") return current;
+    if (seen.has(current)) return null;
+    seen.add(current);
+    current = memory.meta && memory.meta.superseded_by;
+  }
+  return current || null;
+}
+
+function focusRelic(memoryId, { openPanel = true } = {}) {
+  if ($("#memory-search").value) {
+    $("#memory-search").value = "";
+    renderMemories();
+  }
+  const targetId = resolveRelicTarget(state.memories, memoryId);
+  const row = targetId ? $(`#relic-list [data-memory-id="${cssEscape(targetId)}"]`) : null;
   if (!row) {
     say(roomNote, t("note.relic.missing"));
     return;
   }
+  if (openPanel) showPanel("memories");
   row.classList.add("flash");
   row.scrollIntoView({ block: "center" });
   row.focus();
@@ -1192,16 +1377,17 @@ function cssEscape(value) {
 function appendPendingTurn(role, text) {
   $("#messages-empty").hidden = true;
   const node = el("li", { class: "turn turn-pending", dataset: { role } },
-    el("span", { class: "turn-mark", text: role === "user" ? t("role.you") : t("role.lar") }),
+    el("span", { class: "turn-mark", text: role === "user" ? t("role.you") : state.character?.name || t("role.lar") }),
     el("div", {}, el("p", { class: "turn-text", text: text || "…" })));
   $("#messages").append(node);
   return node;
 }
 
 function renderMessages({ stick = false } = {}) {
-  const list = clear($("#messages"));
   const keep = stick || nearBottom();
+  const list = clear($("#messages"));
   $("#messages-empty").hidden = state.messages.length > 0;
+  $("#messages-empty").textContent = t(state.conversationId ? "messages.empty" : "room.nochat");
   const last = state.messages[state.messages.length - 1];
   const latestAssistant = last && last.role === "assistant" ? last.id : null;
   for (const message of state.messages) {
@@ -1227,9 +1413,17 @@ function renderMessages({ stick = false } = {}) {
     meta.append(el("time", { datetime: message.created_at, text: stamp(message.created_at) }));
     const body = el("div", {},
       el("p", { class: "turn-text", text: message.text }),
-      meta,
+      message.meta?.partial || message.meta?.screened
+        ? meta
+        : el("details", { class: "turn-details" }, el("summary", { text: t("turn.details") }), meta),
     );
-    if (record) body.append(groundingBlock(record));
+    if (record) {
+      const receipt = groundingBlock(record);
+      const details = $(".turn-details", body);
+      if (details && !record.citations?.length && !["unsupported", "partial"].includes(record.grounding?.status)) {
+        details.append(receipt);
+      } else body.append(receipt);
+    }
     if (message.id === latestAssistant) {
       body.append(el("div", { class: "turn-actions" },
         el("button", {
@@ -1241,7 +1435,7 @@ function renderMessages({ stick = false } = {}) {
     }
     list.append(
       el("li", { class: "turn", dataset: { role } },
-        el("span", { class: "turn-mark", text: role === "user" ? t("role.you") : t("role.lar") }),
+        el("span", { class: "turn-mark", text: role === "user" ? t("role.you") : state.character?.name || t("role.lar") }),
         body,
       ),
     );
@@ -1303,8 +1497,7 @@ async function sendTurn(conversationId, text) {
     if (typeof fetch === "function" && typeof ReadableStream === "function") {
       try {
         const headers = { accept: "text/event-stream", "content-type": "application/json" };
-        const token = getToken();
-        if (token) headers.authorization = `Bearer ${token}`;
+        authenticateRequest(headers);
         const response = await fetch(
           `/v1/conversations/${encodeURIComponent(conversationId)}/messages?stream=1`,
           {
@@ -1316,7 +1509,8 @@ async function sendTurn(conversationId, text) {
           },
         );
         if (response.status === 401) {
-          setAccessOpen(true);
+          if (identity) resetWorkspace();
+          else if (!access.open) accessToggle.click();
           throw new ApiError("The gateway needs a bearer token.", 401);
         }
         if (!response.ok) {
@@ -1374,7 +1568,8 @@ async function sendTurn(conversationId, text) {
     if (conversationId === state.conversationId) {
       $("#messages").querySelectorAll(".turn-pending").forEach((node) => node.remove());
       await refreshConversation({ stick: true });
-      say(roomNote, summarizeTurn(donePayload));
+      const saved = (donePayload.memory_written || []).length;
+      say(roomNote, saved ? t("note.saved", { n: saved }) : t("note.done"));
     }
   } catch (error) {
     if (error.name === "AbortError") return;
@@ -1442,26 +1637,38 @@ $("#composer").addEventListener("submit", async (event) => {
 });
 
 $("#message-text").addEventListener("keydown", (event) => {
-  if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+  if (!event.isComposing && (event.metaKey || event.ctrlKey) && event.key === "Enter") {
     event.preventDefault();
     $("#composer").requestSubmit();
   }
 });
 
 async function refreshConversation({ stick = false } = {}) {
-  if (!state.conversationId) return;
+  const selection = state.selection;
+  const conversationId = state.conversationId;
+  const branch = state.branch;
+  if (!conversationId) return;
+  const memoryGeneration = ++state.memoryGeneration;
+  const receiptGeneration = ++state.receiptGeneration;
+  const conversationGeneration = ++state.conversationGeneration;
   const [messages, memories, conversation] = await Promise.all([
-    apiAll(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages`),
-    apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
-    api(`/v1/conversations/${encodeURIComponent(state.conversationId)}`),
+    apiAll(`/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`),
+    apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`),
+    api(`/v1/conversations/${encodeURIComponent(conversationId)}`),
   ]);
-  state.messages = messages;
-  state.memories = memories;
-  state.conversation = conversation;
-  const index = state.conversations.findIndex((item) => item.id === conversation.id);
-  if (index >= 0) state.conversations[index] = conversation;
-  renderMessages({ stick });
-  renderMemories();
+  if (selection !== state.selection || conversationId !== state.conversationId) return;
+  if (conversationGeneration === state.conversationGeneration) {
+    const receiptsCurrent = receiptGeneration === state.receiptGeneration;
+    state.messages = messages;
+    state.conversation = conversation;
+    const index = state.conversations.findIndex((item) => item.id === conversation.id);
+    if (index >= 0) state.conversations[index] = conversation;
+    if (receiptsCurrent) hydrateReceipts(conversationId, messages);
+    renderMessages({ stick });
+  }
+  if (branch === state.branch && memoryGeneration === state.memoryGeneration) {
+    replaceMemories(memories);
+  }
   renderConversationSelect();
   renderBranchSelect();
   await loadRelationship();
@@ -1479,7 +1686,10 @@ function visibleRelicText(memory) {
 
 function renderMemories() {
   const list = clear($("#relic-list"));
-  const visible = state.memories.filter((memory) => memory.status !== "superseded");
+  const search = $("#memory-search").value.trim().toLowerCase();
+  const visible = state.memories.filter((memory) => memory.status !== "superseded"
+    && (!search || (visibleRelicText(memory) || "").toLowerCase().includes(search)));
+  $("#relic-empty").textContent = t(search ? "memory.none" : "relic.empty");
   $("#relic-count").textContent = visible.length;
   $("#relic-empty").hidden = visible.length > 0;
   for (const memory of visible) {
@@ -1488,6 +1698,19 @@ function renderMemories() {
     const tombstoned = memory.status === "tombstoned";
     const body = visibleRelicText(memory);
     const actions = el("div", { class: "relic-actions" });
+    if (body && state.conversation && state.conversation.branch_id === state.branch) {
+      actions.append(el("button", {
+        type: "button", class: "revisit", text: t("memory.revisit"),
+        onclick: () => {
+          const input = $("#message-text");
+          if (input.disabled || state.streamBusy || state.conversation?.branch_id !== state.branch) return;
+          if ($("#inspector").classList.contains("expanded")) closePanel();
+          const end = input.value.length;
+          input.setRangeText((end ? "\n" : "") + t("memory.prompt", { body }), end, end, "end");
+          input.focus();
+        },
+      }));
+    }
     if (!tombstoned) {
       actions.append(
         el("button", {
@@ -1533,9 +1756,8 @@ function renderMemories() {
 
 function tombstoneLine(memory) {
   const meta = memory.meta || {};
-  const when = meta.deleted_at ? date(meta.deleted_at) : "an unknown date";
-  const reason = meta.tombstone_reason || "forgotten";
-  const line = el("p", { class: "relic-tombstone-line", text: `Tombstone · forgotten ${when} · ${reason}` });
+  const when = meta.deleted_at ? date(meta.deleted_at) : "";
+  const line = el("p", { class: "relic-tombstone-line", text: [t("memory.forgotten", { when }), meta.tombstone_reason].filter(Boolean).join(" · ") });
   const token = meta.undo_token;
   const expires = Number(meta.undo_expires_at);
   const open = Boolean(token) && (!Number.isFinite(expires) || expires > Date.now() / 1000);
@@ -1544,13 +1766,13 @@ function tombstoneLine(memory) {
     holder.append(
       el("button", {
         type: "button",
-        text: "undo",
-        "aria-label": "Undo forgotten relic",
+        text: t("memory.undo"),
+        "aria-label": t("memory.undo"),
         onclick: () => undoMemory(memory),
       }),
     );
   } else if (token) {
-    holder.append(el("span", { text: "undo window closed" }));
+    holder.append(el("span", { text: t("memory.expired") }));
   }
   line.append(" ", holder);
   return line;
@@ -1579,10 +1801,9 @@ async function deleteMemory(memory, button) {
   say(roomNote, t("note.forgetting"));
   try {
     await api(`/v1/memories/${encodeURIComponent(memory.id)}`, { method: "DELETE" });
-    await loadMemories(state.branch);
+    await refreshReceipts();
     say(roomNote, t("note.forgotten"));
-    const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
-    if (row) row.focus();
+    focusRelic(memory.id, { openPanel: false });
   } catch (error) {
     say(roomNote, error.message, { error: true });
     if (button && button.isConnected) button.disabled = false;
@@ -1599,10 +1820,9 @@ async function undoMemory(memory) {
   say(roomNote, t("note.restoring"));
   try {
     await api("/v1/memories/undo", { method: "POST", body: { undo_token: token } });
-    await loadMemories(state.branch);
+    await refreshReceipts();
     say(roomNote, t("note.restored"));
-    const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
-    if (row) row.focus();
+    focusRelic(memory.id, { openPanel: false });
   } catch (error) {
     say(roomNote, error.message, { error: true });
   } finally {
@@ -1626,7 +1846,7 @@ function openEdit(memory, item) {
           body: { text },
         });
         say(roomNote, t("note.corrected"));
-        await loadMemories(state.branch);
+        await refreshReceipts();
       } catch (error) {
         say(roomNote, error.message, { error: true });
         save.disabled = false;
@@ -1655,6 +1875,13 @@ async function pinMemory(memory, pinned) {
 
 function renderHearth() {
   const relationship = state.relationship;
+  const dateValue = relationship?.last_interaction_at || state.messages.at(-1)?.created_at;
+  const count = state.memories.filter(item => item.status === "active").length;
+  $("#room-history").textContent = [
+    dateValue && t("home.summary", { date: stamp(dateValue) }),
+    count === 1 ? t("home.one") : count ? t("home.count", { n: count }) : "",
+  ].filter(Boolean).join("   ·   ");
+  renderHome();
   const affinity = relationship ? Number(relationship.affinity) || 0 : 0;
   $("#affinity-fill").style.width = `${Math.round(affinity * 100)}%`;
   $("#affinity-meter").setAttribute("aria-label", t("hearth.meter", { pct: pct(affinity) }));
@@ -1686,7 +1913,7 @@ $("#consider").addEventListener("click", async () => {
       method: "POST",
       body: {
         character_id: state.characterId,
-        user_id: "keeper",
+        user_id: subject(),
         candidates: [
           {
             kind,
@@ -1775,10 +2002,6 @@ $("#rollback").addEventListener("click", async () => {
 
 /* ----------------------------------------------------------------- boot */
 
-async function reload() {
-  await loadCharacters();
-  if (state.characterId) await selectCharacter(state.characterId, { silent: true });
-}
 
 async function boot() {
   await loadCharacters();
@@ -1788,19 +2011,155 @@ async function boot() {
     return;
   }
   const hash = readHash();
-  const character =
-    (hash.lar && state.characters.find((item) => item.id === hash.lar)) ||
-    state.characters[0];
-  await selectCharacter(character.id, { silent: false, conversationHint: hash.conv });
+  let saved;
+  try { saved = new URLSearchParams(sessionStorage.getItem(lastRoomKey()) || ""); } catch { /* optional */ }
+  const wanted = hash.lar || saved?.get("lar");
+  const character = state.characters.find(item => item.id === wanted) || state.characters[0];
+  await selectCharacter(character.id, {
+    conversationHint: hash.lar ? hash.conv : saved?.get("conv"),
+  });
+  if (!hash.lar && state.character && !location.search) returnHome();
 }
 
 window.addEventListener("hashchange", () => {
   const hash = readHash();
-  if (hash.lar && hash.lar !== state.characterId) {
+  if (hash.lar && state.characters.some(item => item.id === hash.lar) && hash.lar !== state.characterId) {
     selectCharacter(hash.lar, { silent: true, conversationHint: hash.conv });
   } else if (hash.conv && hash.conv !== state.conversationId) {
     selectConversation(hash.conv, { silent: true });
   }
 });
 
-boot();
+
+/* Workspace lifecycle: never switch credentials under a mounted room. */
+const account = $("#account");
+bindDialog(account, $("#account-toggle"), $("#account .close"));
+
+function renderAccount() {
+  const title = identity ? `@${identity.login}` : t("space.local");
+  $("#account-label").textContent = title;
+  $("#account-title").textContent = title;
+  $("#space-description").textContent = identity
+    ? t("space.personal", { tenant: identity.tenant }) : t("space.localinfo");
+  $("#sign-out").hidden = !identity;
+  accessToggle.hidden = Boolean(identity);
+}
+
+function resetWorkspace() {
+  abortStream();
+  document.body.replaceChildren();
+  location.replace("/");
+}
+
+function showPanel(id) {
+  for (const button of document.querySelectorAll("[data-panel]")) {
+    const active = button.dataset.panel === id;
+    button.setAttribute("aria-pressed", String(active));
+    $("#" + button.dataset.panel).hidden = !active;
+  }
+  $("#panel-status").textContent = "";
+  if (window.matchMedia?.("(max-width: 1120px)").matches) {
+    $("#inspector").classList.add("expanded");
+    for (const section of [$(".masthead"), $(".shelf"), $(".room")]) section.inert = true;
+    $(".back").focus();
+  }
+}
+
+for (const button of document.querySelectorAll("[data-panel]")) {
+  button.addEventListener("click", () => showPanel(button.dataset.panel));
+}
+function closePanel() {
+  $("#inspector").classList.remove("expanded");
+  for (const section of [$(".masthead"), $(".shelf"), $(".room")]) section.inert = false;
+  $(".mobile-nav [aria-pressed=true]")?.focus();
+}
+window.matchMedia?.("(max-width: 1120px)").addEventListener("change", closePanel);
+$(".back").addEventListener("click", closePanel);
+$("#inspector").addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.target.tagName !== "INPUT") closePanel();
+});
+$("#memory-search").addEventListener("input", renderMemories);
+
+const channel = window.BroadcastChannel ? new BroadcastChannel("lares.login") : null;
+if (channel) channel.onmessage = () => resetWorkspace();
+
+$("#sign-out").addEventListener("click", async () => {
+  try {
+    const response = await fetch("/auth/logout", {
+      method: "POST", headers: { "X-Lares-Session": identity.csrf },
+    });
+    if (!response.ok && response.status !== 401) throw new Error();
+    channel?.postMessage("signed-out");
+    resetWorkspace();
+  } catch {
+    $("#account-error").textContent = t("space.logoutfailed");
+  }
+});
+
+async function readSession() {
+  const response = await fetch("/auth/me", { cache: "no-store" });
+  if (!response.ok) throw new Error();
+  return response.json();
+}
+
+async function enter() {
+  let auth;
+  try {
+    auth = await readSession();
+  } catch {
+    $("body").dataset.mode = "signin";
+    $("#signin").hidden = false;
+    $("#github-login").hidden = true;
+    $("#retry").hidden = false;
+    $("#login-error").textContent = t("login.error");
+    return;
+  }
+  identity = auth.session || null;
+  if (auth.github && !identity) {
+    $("body").dataset.mode = "signin";
+    $("#signin").hidden = false;
+    if (location.search === "?login=failed") $("#login-error").textContent = t("login.failed");
+    return;
+  }
+  if (identity) {
+    const end = auth.remaining * 1000;
+    if (end > 0) setTimeout(resetWorkspace, end);
+  }
+  renderAccount();
+  syncAiNotice();
+  await boot();
+  $("body").dataset.mode = identity ? "personal" : "local";
+  scrollToLatest();
+}
+
+$("#retry").addEventListener("click", resetWorkspace);
+window.addEventListener("pageshow", event => {
+  if (event.persisted) resetWorkspace();
+});
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden || !identity) return;
+  try {
+    const current = await readSession();
+    if (identity.csrf !== current.session?.csrf) resetWorkspace();
+  } catch {
+    resetWorkspace();
+  }
+});
+/* Test seam: the console fixture needs the module's real state and handlers to
+   exercise the home summary refresh paths (#889 review). */
+export {
+  state as __testState,
+  selectCharacter as __testSelectCharacter,
+  returnHome as __testReturnHome,
+  loadMemories as __testLoadMemories,
+  deleteMemory as __testDeleteMemory,
+  undoMemory as __testUndoMemory,
+  forgetCitation as __testForgetCitation,
+  hydrateReceipts as __testHydrateReceipts,
+  refreshReceipts as __testRefreshReceipts,
+  rememberTurn as __testRememberTurn,
+  refreshConversation as __testRefreshConversation,
+  selectConversation as __testSelectConversation,
+  submitCitationCorrection as __testSubmitCitationCorrection,
+};
+enter();

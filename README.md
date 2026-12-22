@@ -543,35 +543,32 @@ python3 -m lares serve --port 8787
 # open http://127.0.0.1:8787/
 ```
 
-The design is a lararium: characters sit in wall niches around one room, and
-opening a niche turns it into the room for that character — the conversation,
-the memories with their branch and provenance, the relationship state, and a
-relic ribbon where a memory can be pinned, corrected, rolled back, or forgotten
-behind an inline confirmation; a forgotten relic stays as a dated tombstone
-with a 24-hour undo while the service's window is open. The room streams a
-reply over SSE, shows the relics it used, the critic score and the citations
-behind the reply, and can regenerate the latest turn; the transcript and the
-ribbon page through the whole history instead of stopping at the first page. It
-uses the same `/v1` routes the CLI uses, including branch, rollback, pin and
-proactive decisions.
+Invite a Lar at the hearth. Select the Lares wordmark to return to a private
+overview. The current tab remembers the last room identifiers for each personal
+space. Search, pin, correct or forget memories in the inspector. “Talk about
+this” adds a memory from the current branch to an editable draft. The hearth
+panel previews proactive decisions. The interface supports English and Chinese,
+light and dark palettes, and reduced motion.
 
-The console is bilingual: a masthead switch (EN / 中) changes the chrome, the
-labels and every date and timestamp together, remembers the choice, and sets
-`<html lang>`. `lares/web/i18n.js` is the only dictionary; there is still no
-build step and no external request.
+### GitHub personal spaces
 
-It also has two rooms: a day palette and a warm hearth palette. The masthead
-toggle follows the system preference until you choose, remembers the choice,
-and sets `data-theme` before the stylesheet paints so the night page does not
-flash light.
+**Registration is open in GitHub mode.** Every GitHub account reaching the
+origin can create a personal tenant and consume model budget. For a private
+deployment, restrict access at the gateway before enabling login. Use a
+lowercase hostname and omit the default port in the registered callback.
 
-The lararium is drawn, not just labelled: an altar seal in the masthead, a
-monogram seal and meta chips in the room header, an ember strip instead of a
-plain progress bar, a turn rail down the transcript, diamonds and status marks
-in the relic archive, and line art for an empty room. On a phone the composer
-stays pinned to the bottom of the room so the conversation is always one
-gesture away. All of it is CSS and inline SVG inside the existing static
-files; there is no new asset, dependency or build step.
+Register a GitHub OAuth App with callback `<origin>/auth/github/callback`.
+Set `LARES_GITHUB_ORIGIN` to the public HTTPS origin without a path (HTTP on
+loopback for development), `LARES_GITHUB_CLIENT_ID`, `LARES_GITHUB_CLIENT_SECRET`
+and an independent random `LARES_AUTH_SECRET` of at least 32 characters.
+Reserve tenants named `gh_<numeric GitHub ID>` for these individual members.
+Sessions expire after eight hours or on restart. Use a single process until
+a shared session store is available. Preserve Origin, Cookie and X-Lares-Session
+at the proxy. Disable callback query logging and private response caching.
+Do not inject shared admin credentials in GitHub mode.
+
+Without GitHub configuration the local gateway mode remains available.
+An unauthenticated local demo shares one workspace.
 
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and
@@ -632,8 +629,9 @@ the parser into [`docs/reference/CLI.md`](docs/reference/CLI.md).
 All settings are environment variables with safe defaults. The service is
 loopback-first and only reaches a model provider when `LARES_MODEL_BASE_URL` is
 set. A commented template for the common settings lives in
-[`.env.example`](.env.example); every variable the service reads, with its
-default and its failure mode, is tabulated in
+[`.env.example`](.env.example); the main deployment settings — auth, model,
+embeddings, memory and maintenance, worlds, and spend — are
+tabulated with their defaults and failure modes in
 [`docs/OPERATIONS.md`](docs/OPERATIONS.md#configuration).
 
 ### Core
