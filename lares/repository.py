@@ -95,6 +95,7 @@ from .usage import (
     normalize_currency,
     normalize_model_price,
 )
+from .validation import MAX_TEXT
 from .webhooks import delivery_key
 
 # Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
@@ -233,6 +234,9 @@ MIGRATION_LOCK_KEY = 0x6C617265732D6D69
 # class and the priority column decides nothing.
 QUEUE_AGING_SECONDS = float(os.environ.get("LARES_QUEUE_AGING_SECONDS") or 300.0)
 QUEUE_AGING_CAP = float(os.environ.get("LARES_QUEUE_AGING_CAP") or 10.0)
+
+DEFAULT_MAX_IDS_PER_CALL = 200
+DEFAULT_MAX_FILTER_RESULTS = 500
 
 #: How many *distinct tenants* one claim rotation serves before it restarts.
 #: The rotation is the unit of tenant fairness: within it a tenant that has
@@ -1126,30 +1130,127 @@ def _meta_tenant(
     meta: Optional[Dict[str, Any]],
     character_tenant: Callable[[str], Optional[str]],
 ) -> str:
-    """The tenant of one memory path: ``meta`` -> character -> tenant."""
+    """The tenant of one memory: character path, explicit meta, default."""
 
     character_id = (meta or {}).get("character_id")
-    if not character_id:
-        return "default"
-    return str(character_tenant(str(character_id)) or "default")
+    if character_id:
+        return str(character_tenant(str(character_id)) or "default")
+    explicit = (meta or {}).get("tenant_id")
+    return str(explicit) if explicit not in (None, "") else "default"
 
 
 def memory_tenant(
     memory: Memory, character_tenant: Callable[[str], Optional[str]]
 ) -> str:
-    """The tenant stored on a memory's character path, or ``default``.
+    """The tenant of a memory: character path, explicit meta, or ``default``.
 
-    A memory row carries no tenant of its own: the path it was written under is
-    ``meta["character_id"]`` -> ``characters.tenant_id``. A row with no
-    character, or one whose character is gone, falls back to the same
-    ``default`` the write side uses (``auth.current_tenant``), so a dangling row
-    is never attributed to a tenant that merely asked for it.
+    A character path is authoritative: it was written under
+    ``meta["character_id"]`` -> ``characters.tenant_id``. A memory with no
+    character may carry an explicit ``meta["tenant_id"]``. A row that names
+    neither, or whose character is gone, falls back to the same ``default`` the
+    write side uses (``auth.current_tenant``), so a dangling row is never
+    attributed to a tenant that merely asked for it.
 
     ``character_tenant`` is the adapter's character lookup. Keeping the rule
     here means the SQL and in-memory adapters cannot drift apart.
     """
 
     return _meta_tenant(memory.meta, character_tenant)
+
+
+class _MemoryView(Memory):
+    def __getitem__(self, key: str) -> Any:
+        return {"pinned": bool(self.meta.get("pinned")), **self.to_dict()}[key]
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Memory) and self.to_dict() == other.to_dict()
+
+
+def _memory_input(value: Any) -> Memory:
+    if isinstance(value, Memory):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("memory must be a Memory or a mapping")
+    data = dict(value)
+    tenant_id = data.pop("tenant_id", None)
+    pinned = data.pop("pinned", None)
+    data.setdefault("kind", "fact")
+    memory = Memory.from_dict(data)
+    if tenant_id not in (None, ""):
+        memory.meta["tenant_id"] = str(tenant_id)
+    if pinned is not None:
+        memory.meta["pinned"] = bool(pinned)
+    return memory
+
+
+def _bulk_bound(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name}: must be a positive integer")
+    return value
+
+
+def _bulk_requested(tenant_id: Any, ids: Any, limit: int) -> List[str]:
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise ValueError("tenant_id: must be a non-empty string")
+    if isinstance(ids, (str, bytes)) or not isinstance(ids, Iterable):
+        raise ValueError("ids: must be a sequence of memory ids")
+    raw = list(ids)
+    if len(raw) > limit:
+        raise ValueError(f"max_ids_per_call: at most {limit} ids per call")
+    if not raw or any(not isinstance(i, str) or not i.strip() for i in raw):
+        raise ValueError("ids: must be non-empty strings")
+    return list(dict.fromkeys(raw))
+
+
+def _bulk_patch_fields(patch: Any) -> Dict[str, Any]:
+    if not isinstance(patch, Mapping):
+        raise ValueError("patch: must be a mapping")
+    unknown = sorted(set(patch) - {"text", "importance", "pinned"})
+    if unknown:
+        raise ValueError("patch: unknown fields: " + ", ".join(unknown))
+    clean: Dict[str, Any] = {}
+    if "text" in patch:
+        text = patch["text"]
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
+            raise ValueError("patch.text: must be a non-empty bounded string")
+        clean["text"] = text
+    if "importance" in patch:
+        importance = patch["importance"]
+        if (isinstance(importance, bool)
+                or not isinstance(importance, (int, float))
+                or not 0.0 <= float(importance) <= 1.0):
+            raise ValueError("patch.importance: must be within [0, 1]")
+        clean["importance"] = float(importance)
+    if "pinned" in patch:
+        if not isinstance(patch["pinned"], bool):
+            raise ValueError("patch.pinned: must be a boolean")
+        clean["pinned"] = patch["pinned"]
+    if not clean:
+        raise ValueError("patch: must name text, importance or pinned")
+    return clean
+
+
+def _apply_bulk_patch(memory: Memory, patch: Mapping[str, Any]) -> None:
+    for field in ("text", "importance"):
+        if field in patch:
+            setattr(memory, field, patch[field])
+    if "pinned" in patch:
+        if patch["pinned"]:
+            memory.meta["pinned"] = True
+        else:
+            memory.meta.pop("pinned", None)
+
+
+def _bulk_result(
+    updated: Sequence[str] = (),
+    deleted: Sequence[str] = (),
+    not_found: Sequence[str] = (),
+) -> Dict[str, Any]:
+    return {
+        "updated": list(updated), "deleted": list(deleted),
+        "not_found": list(not_found),
+        "rejected": [{"id": i, "reason": "not_found"} for i in not_found],
+    }
 
 
 def rank_embedding_rows(
@@ -3244,7 +3345,7 @@ class Repository(Protocol):
     ) -> bool: ...
 
     def save_memory(
-        self, memory: Memory, *, require_evidence: bool = False
+        self, memory: Memory | Mapping[str, Any], *, require_evidence: bool = False
     ) -> None: ...
     def save_memory_if_present(self, memory: Memory) -> bool: ...
     def grant_share(
@@ -3399,8 +3500,14 @@ class Repository(Protocol):
         """
 
     def get_memory(
-        self, memory_id: str, *, tenant_id: Optional[str]
+        self, memory_id: str, *, tenant_id: Optional[str] = None
     ) -> Optional[Memory]: ...
+    def bulk_patch(
+        self, *, tenant_id: str, ids: Sequence[str], patch: Mapping[str, Any]
+    ) -> Dict[str, Any]: ...
+    def bulk_delete(
+        self, *, tenant_id: str, ids: Sequence[str]
+    ) -> Dict[str, Any]: ...
     def get_memories(
         self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
     ) -> Dict[str, Memory]:
@@ -4071,7 +4178,16 @@ class InMemoryRepository(
     # A second process cannot see this adapter's frames or leases (#625).
     shares_state_across_processes = False
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_ids_per_call: int = DEFAULT_MAX_IDS_PER_CALL,
+        max_filter_results: int = DEFAULT_MAX_FILTER_RESULTS,
+    ) -> None:
+        self.max_ids_per_call = _bulk_bound("max_ids_per_call", max_ids_per_call)
+        self.max_filter_results = _bulk_bound(
+            "max_filter_results", max_filter_results
+        )
         self.characters: Dict[str, Dict[str, Any]] = {}
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.scenes: Dict[str, Dict[str, Any]] = {}
@@ -4525,8 +4641,9 @@ class InMemoryRepository(
             return True
 
     def save_memory(
-        self, memory: Memory, *, require_evidence: bool = False
+        self, memory: Memory | Mapping[str, Any], *, require_evidence: bool = False
     ) -> None:
+        memory = _memory_input(memory)
         if require_evidence:
             _assert_evidence(memory)
         self.memories[memory.id] = Memory.from_dict(memory.to_dict())
@@ -4817,7 +4934,7 @@ class InMemoryRepository(
         return True
 
     def get_memory(
-        self, memory_id: str, *, tenant_id: Optional[str]
+        self, memory_id: str, *, tenant_id: Optional[str] = None
     ) -> Optional[Memory]:
         memory = self.memories.get(memory_id)
         if memory is None:
@@ -4831,7 +4948,64 @@ class InMemoryRepository(
             )
             if owner != tenant_id:
                 return None
-        return Memory.from_dict(memory.to_dict())
+        return _MemoryView.from_dict(memory.to_dict())
+
+    def bulk_patch(
+        self, *, tenant_id: str, ids: Sequence[str], patch: Mapping[str, Any]
+    ) -> Dict[str, Any]:
+        requested = _bulk_requested(tenant_id, ids, self.max_ids_per_call)
+        clean = _bulk_patch_fields(patch)
+        with self._list_lock:
+            missing = [
+                memory_id for memory_id in requested
+                if self.get_memory(memory_id, tenant_id=tenant_id) is None
+            ]
+            if missing:
+                return _bulk_result(not_found=missing)
+            before = {
+                memory_id: copy.deepcopy(self.memories[memory_id])
+                for memory_id in requested
+            }
+            try:
+                for memory_id in requested:
+                    memory = self.memories[memory_id]
+                    _apply_bulk_patch(memory, clean)
+                    self.save_memory(memory)
+            except BaseException:
+                self.memories.update(before)
+                raise
+        return _bulk_result(updated=requested)
+
+    def bulk_delete(
+        self, *, tenant_id: str, ids: Sequence[str]
+    ) -> Dict[str, Any]:
+        requested = _bulk_requested(tenant_id, ids, self.max_ids_per_call)
+        with self._list_lock:
+            missing = [
+                memory_id for memory_id in requested
+                if self.get_memory(memory_id, tenant_id=tenant_id) is None
+            ]
+            if missing:
+                return _bulk_result(not_found=missing)
+            memories = {
+                memory_id: copy.deepcopy(self.memories[memory_id])
+                for memory_id in requested
+            }
+            embeddings = {
+                memory_id: copy.deepcopy(self.embeddings[memory_id])
+                for memory_id in requested
+                if memory_id in self.embeddings
+            }
+            shares = copy.deepcopy(self.memory_shares)
+            try:
+                for memory_id in requested:
+                    self.delete_memory(memory_id)
+            except BaseException:
+                self.memories.update(memories)
+                self.embeddings.update(embeddings)
+                self.memory_shares = shares
+                raise
+        return _bulk_result(deleted=requested)
 
     def get_memories(
         self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
@@ -7964,6 +8138,15 @@ class SqliteRepository(
     # what lets an atomic dispatch roll back a crashed handler's side effect.
     durable_transactions = True
 
+    # #20 P17a: same tenant order as ``_meta_tenant``, in one SQL predicate.
+    _BULK_MEMORY_TENANT_SQL = (
+        "CASE WHEN COALESCE(json_extract(m.meta, '$.character_id'), '') = '' "
+        "THEN COALESCE(NULLIF(json_extract(m.meta, '$.tenant_id'), ''), 'default') "
+        "ELSE COALESCE(NULLIF((SELECT c.tenant_id FROM characters c "
+        "WHERE c.id = json_extract(m.meta, '$.character_id')), ''), 'default') END"
+    )
+    _BULK_MEMORY_LOCK_SQL = ""
+
     @property
     def shares_state_across_processes(self) -> bool:
         """A file database is reachable by another process; ``:memory:`` is not.
@@ -7981,7 +8164,13 @@ class SqliteRepository(
         apply_migrations: bool = True,
         read_only: Optional[bool] = None,
         at_rest: Optional[Any] = None,
+        max_ids_per_call: int = DEFAULT_MAX_IDS_PER_CALL,
+        max_filter_results: int = DEFAULT_MAX_FILTER_RESULTS,
     ) -> None:
+        self.max_ids_per_call = _bulk_bound("max_ids_per_call", max_ids_per_call)
+        self.max_filter_results = _bulk_bound(
+            "max_filter_results", max_filter_results
+        )
         # ``read_only`` defaults to the ``apply_migrations`` negation so every
         # existing non-migrating caller (``db plan``) keeps its read-only view
         # (#225). ``db repair --apply`` is the one caller that needs a writable
@@ -8886,8 +9075,9 @@ class SqliteRepository(
 
     # ---------------------------------------------------------------- memories
     def save_memory(
-        self, memory: Memory, *, require_evidence: bool = False
+        self, memory: Memory | Mapping[str, Any], *, require_evidence: bool = False
     ) -> None:
+        memory = _memory_input(memory)
         if require_evidence:
             _assert_evidence(memory)
         self._execute(
@@ -9359,7 +9549,7 @@ class SqliteRepository(
         )
 
     def get_memory(
-        self, memory_id: str, *, tenant_id: Optional[str]
+        self, memory_id: str, *, tenant_id: Optional[str] = None
     ) -> Optional[Memory]:
         row = self._fetchone("SELECT * FROM memories WHERE id = ?", (memory_id,))
         if row is None:
@@ -9371,7 +9561,48 @@ class SqliteRepository(
         # callers; "" matches no owner and is therefore fail-closed.
         if tenant_id is not None and memory_tenant(memory, self._character_tenant) != tenant_id:
             return None
-        return memory
+        return _MemoryView.from_dict(memory.to_dict())
+
+    def _bulk_owned_rows(
+        self, ids: Sequence[str], tenant_id: str
+    ) -> Tuple[List[Any], List[str]]:
+        marks = ", ".join("?" for _ in ids)
+        sql = (
+            "SELECT m.* FROM memories m WHERE m.id IN (" + marks + ") "
+            "AND (" + self._BULK_MEMORY_TENANT_SQL + ") = ?"
+            + self._BULK_MEMORY_LOCK_SQL
+        )
+        rows = self._fetchall(sql, (*ids, tenant_id))
+        found = {str(row["id"]) for row in rows}
+        missing = [memory_id for memory_id in ids if memory_id not in found]
+        return rows, missing
+
+    def bulk_patch(
+        self, *, tenant_id: str, ids: Sequence[str], patch: Mapping[str, Any]
+    ) -> Dict[str, Any]:
+        requested = _bulk_requested(tenant_id, ids, self.max_ids_per_call)
+        clean = _bulk_patch_fields(patch)
+        with self.transaction():
+            rows, missing = self._bulk_owned_rows(requested, tenant_id)
+            if missing:
+                return _bulk_result(not_found=missing)
+            for row in rows:
+                memory = self._memory_from_row(row)
+                _apply_bulk_patch(memory, clean)
+                self.save_memory(memory)
+        return _bulk_result(updated=requested)
+
+    def bulk_delete(
+        self, *, tenant_id: str, ids: Sequence[str]
+    ) -> Dict[str, Any]:
+        requested = _bulk_requested(tenant_id, ids, self.max_ids_per_call)
+        with self.transaction():
+            _, missing = self._bulk_owned_rows(requested, tenant_id)
+            if missing:
+                return _bulk_result(not_found=missing)
+            for memory_id in requested:
+                self.delete_memory(memory_id)
+        return _bulk_result(deleted=requested)
 
     def get_memories(
         self, memory_ids: Sequence[str], *, tenant_id: Optional[str]

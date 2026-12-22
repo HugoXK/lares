@@ -2700,6 +2700,85 @@ class RepositoryContract:
         self.assertIsNone(self.repo.get_proactive_decision("pro-ledger"))
         self.assertEqual(self.repo.proactive_ips_report(since=0.0, tenant_id="t1")["decisions"], 0)
 
+    # -- #20 P17a: atomic, bounded, tenant-scoped repository bulk -----------
+    def test_bulk_patch_is_atomic_and_tenant_scoped(self):
+        for memory_id, tenant in (("p1", "t1"), ("p2", "t1"), ("p9", "t2")):
+            self.repo.save_memory({
+                "id": memory_id, "tenant_id": tenant, "text": memory_id,
+                "pinned": False,
+            })
+        result = self.repo.bulk_patch(
+            tenant_id="t1", ids=["p1", "p2"], patch={"pinned": True})
+        self.assertEqual(result, {
+            "updated": ["p1", "p2"], "deleted": [], "not_found": [],
+            "rejected": [],
+        })
+        self.assertTrue(self.repo.get_memory("p1")["pinned"])
+        bad = self.repo.bulk_patch(
+            tenant_id="t1", ids=["p1", "m404"], patch={"pinned": False})
+        self.assertEqual(bad["updated"], [])
+        self.assertEqual(bad["not_found"], ["m404"])
+        self.assertEqual(bad["rejected"], [
+            {"id": "m404", "reason": "not_found"}])
+        self.assertTrue(self.repo.get_memory("p1")["pinned"])
+        cross = self.repo.bulk_patch(
+            tenant_id="t1", ids=["p9"], patch={"pinned": True})
+        self.assertEqual(cross["not_found"], ["p9"])
+        self.assertFalse(self.repo.get_memory("p9")["pinned"])
+
+    def test_bulk_delete_is_atomic_and_tenant_scoped(self):
+        for memory_id, tenant in (("d1", "t1"), ("d2", "t1"), ("d9", "t2")):
+            self.repo.save_memory({
+                "id": memory_id, "tenant_id": tenant, "text": memory_id,
+            })
+        bad = self.repo.bulk_delete(tenant_id="t1", ids=["d1", "m404"])
+        self.assertEqual(bad["deleted"], [])
+        self.assertEqual(bad["not_found"], ["m404"])
+        self.assertIsNotNone(self.repo.get_memory("d1"))
+        cross = self.repo.bulk_delete(tenant_id="t1", ids=["d9"])
+        self.assertEqual(cross["not_found"], ["d9"])
+        self.assertIsNotNone(self.repo.get_memory("d9"))
+        done = self.repo.bulk_delete(tenant_id="t1", ids=["d1", "d2"])
+        self.assertEqual(done, {
+            "updated": [], "deleted": ["d1", "d2"], "not_found": [],
+            "rejected": [],
+        })
+        self.assertIsNone(self.repo.get_memory("d1"))
+        self.assertIsNone(self.repo.get_memory("d2"))
+        self.assertIsNotNone(self.repo.get_memory("d9"))
+
+    def test_bulk_patch_rolls_back_a_failing_write(self):
+        for memory_id in ("f1", "f2"):
+            self.repo.save_memory({
+                "id": memory_id, "tenant_id": "t1", "text": "before",
+                "pinned": False,
+            })
+        original = self.repo.save_memory
+        with mock.patch.object(
+            self.repo, "save_memory",
+            side_effect=[original, RuntimeError("bulk write failed")],
+        ):
+            with self.assertRaises(RuntimeError):
+                self.repo.bulk_patch(
+                    tenant_id="t1", ids=["f1", "f2"],
+                    patch={"text": "after", "pinned": True})
+        for memory_id in ("f1", "f2"):
+            stored = self.repo.get_memory(memory_id)
+            self.assertEqual(stored.text, "before")
+            self.assertFalse(stored["pinned"])
+
+    def test_bulk_uses_character_tenant_before_meta_tenant_override(self):
+        self.repo.save_character({"id": "c1", "name": "owner", "card": {},
+                                  "created_at": 1.0, "tenant_id": "ct1"})
+        self.repo.save_memory({"id": "cm1", "tenant_id": "ct2", "text": "owned",
+                               "meta": {"character_id": "c1"}})
+        self.assertEqual(self.repo.bulk_patch(
+            tenant_id="ct1", ids=["cm1"], patch={"pinned": True})["updated"],
+            ["cm1"])
+        self.assertEqual(self.repo.bulk_patch(
+            tenant_id="ct2", ids=["cm1"], patch={"pinned": False})["not_found"],
+            ["cm1"])
+
 class PersonaVersionContract:
     """#28: immutable versions and canonical reuse across all adapters."""
 
@@ -4313,6 +4392,37 @@ class WorldFactContract:
         order = [row["fact"] for row in self.repo.world_facts_for(
             "lar_1", self.NOW, tenant_id="tenant-a")]
         self.assertEqual(order, ["undated", "middle", "late"])
+
+class BulkMemoryBoundTests(unittest.TestCase):
+    def test_constructors_take_and_validate_bulk_bounds(self):
+        repos = [
+            InMemoryRepository(max_ids_per_call=3, max_filter_results=7),
+            SqliteRepository(
+                ":memory:", max_ids_per_call=3, max_filter_results=7),
+        ]
+        for repo in repos:
+            self.addCleanup(repo.close)
+            self.assertEqual(
+                (repo.max_ids_per_call, repo.max_filter_results), (3, 7))
+        with self.assertRaises(ValueError) as raised:
+            repos[0].bulk_patch(
+                tenant_id="t1", ids=["m1", "m2", "m3", "m4"],
+                patch={"pinned": True})
+        self.assertTrue(str(raised.exception).startswith("max_ids_per_call:"))
+        for kwargs in (
+            {"max_ids_per_call": 0}, {"max_ids_per_call": True},
+            {"max_filter_results": 0},
+        ):
+            name = next(iter(kwargs))
+            for build in (
+                lambda: InMemoryRepository(**kwargs),
+                lambda: SqliteRepository(":memory:", **kwargs),
+                lambda: PostgresRepository("postgresql://unused", **kwargs),
+            ):
+                with self.assertRaises(ValueError) as raised:
+                    build()
+                self.assertTrue(
+                    str(raised.exception).startswith(name + ":"))
 
 
 class PersonaExposureIntegrityTests(unittest.TestCase):
