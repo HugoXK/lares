@@ -16,10 +16,10 @@
   <a href="https://github.com/HugoXK/lares/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HugoXK/lares/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.11-3776AB?logo=python&logoColor=white">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-289-brightgreen">
-  <img alt="Coverage" src="https://img.shields.io/badge/coverage-87%25-green">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-5001-brightgreen">
+  <img alt="Coverage" src="https://img.shields.io/badge/coverage-91%25-green">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-green"></a>
-  <img alt="Status" src="https://img.shields.io/badge/status-v0.1%20in%20development-f59e0b">
+  <img alt="Status" src="https://img.shields.io/badge/status-v0.2.0-blue">
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@
 
 ---
 
-> **状态：** `v0.1.0` 开发中（2026-11）。引擎、HTTP 服务与参考适配器已实现并通过测试：**289 个测试**、**87% 覆盖率**、CompanionBench v0 + v1 通过、`ruff` 干净。DeepSeek Harness 插件、移动端和模型侧评审器是下一步。这是生产形态的参考实现，不是完成态的消费级 App。
+> **状态：** `v0.2.0`（2026-12-21）。引擎、HTTP 服务、运维 CLI 与参考适配器均已实现并通过测试：**5,001 个测试**、**91% 分支覆盖率**，CompanionBench v0 + v1 及 memory、drift、media、controls、multilingual、adversarial、long-horizon 套件全部通过，`ruff` 干净。下一步是移动客户端、托管产品和基于分类器的安全级联。这是生产形态的参考实现，不是完成态的消费级 App。
 
 Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住三件大多数聊天产品保不住的事：
 
@@ -118,6 +118,10 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 
 - **卡片 → spec → 提示词。** SillyTavern V2/V3 与原生角色卡编译为 `PersonaSpec`，包含身份、性格、声音、边界、关系、canon 和示例。提示词分节在字符预算内渲染。
 - **确定性评审器。** 回复会针对 OOC 标记、禁忌话题、长度和 canon 引用打分；模型评审器可插入同一端口。
+- **版本，而不是编辑。** 每次保存角色卡都按结构化 semver 策略追加一条 `persona_versions`，会话固定在它开始时的版本上。`lares persona diff` 报告两个版本之间改了什么，`lares persona rollback` 以 `rollback:<id>` 来源把旧 spec 追加回来，批量升级先对不匹配的固定版本预览一个签名批次再应用。
+- **可度量的声音。** 确定性的七维风格向量针对角色的"已同意示例库"给回复打分。一条被认可的 turn 只有带显式同意标记才会被提升进示例库，注入时最多三条、以分隔的 few-shot 数据呈现、并受渲染 token 上限约束；`lares voice audit` 打印示例库、风格档案和背后的每一次决策。
+- **Canon 是可执行的。** 结构化规则编译成带类型的检查，`hard`/`soft` 两种严重级别加每角色策略，`shadow` 让违规只报告不拦截。每个修复候选都记录一条 `canon.evaluate` span；`lares audit persona --turn` 渲染规则、违规与修复，且不含回复正文。
+- **人格实验。** 加权、顺序无关的 A/B 分配在会话开始时固定所在组的版本，记录曝光，并按带完整性校验的曝光账本报告每组的产出。
 - **有生活的运行时。** `LarState` 跨会话跟踪心情、精力和亲密度，并在交互之间推进（`tick`、`interact`）。
 
 ### 有分寸的主动
@@ -132,6 +136,32 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 - **生成后筛查。** 助手输出在返回和落库前经过同一套策略。
 - **租户隔离与 RBAC。** 会话 claim 携带 `tenant_id` 和 `roles`；跨租户读取返回 `404`，管理端路由要求 `admin` 角色，签发会话必须已有认证主体。普通成员只能为自己的 subject、在自己租户内续签；跨租户或跨用户签发仅限管理员，且会写入审计。
 - **DSAR 与保留期。** 按用户导出和硬删除所有表的数据，包括向量；`dsar.erased` 审计事件按设计保留。事件和已完成任务超过可配置保留期后清理。
+
+### 有防剧透守卫的世界知识
+
+- **事实有受众与时间线。** `worlds`、`world_facts`（`public|faction|private|secret`、`valid_from`/`valid_to`）与 `character_knowledge` 在所有适配器上都是 schema v32。角色只有在租户、世界、可见性、时间和显式 `knows` 边全部一致时才能看到一条事实；写入事实不会授予知识，`knows=False` 的行会撤销它而不删除历史。
+- **提示词只携带角色可以知道的内容。** 每轮在 `LARES_WORLD_FACT_MAX_TOKENS` 预算内渲染允许的事实，在注入边界重新校验每个候选，并记录一条可以从该轮自身快照重放的 `world_knowledge` 决策。
+- **回复会被扫描"不该知道的内容"。** `lares.worldguard` 匹配英文与 CJK 的逐字和转述泄漏。`LARES_WORLD_SPOILER_GUARD` 为 `block`（默认：`422 world_spoiler`，只带事实 id）、`audit` 或 `off`。流式回复在每个 delta 上重新扫描，泄漏在写出剩余回复之前就会被截断。
+- **运维可以读取世界。** `lares world show --world <id> [--character] [--as-of]` 打印带可见性、有效期与 `can_know` 结论的事实；`GET /v1/worlds/{worldId}/facts` 对管理会话或 `world:read` key 返回同样的行。
+
+### 记得住的关系
+
+- **三个维度加一份事件日志。** 信任、亲密与张力被限制在 `[0, 1]`，在写入事件的 commit 上打戳，并在显式时钟下确定性衰减。重放的 turn 只算它自己会话内的重放，一对角色的两个会话不会在 turn 3 上相撞。
+- **姿态会进入提示词与策略。** 每轮把衰减后的姿态渲染成一段简短的非数值指令，并在 `chat.turn` trace 上记录 `relationship_mode`。主动效用加上已赢得的信任、减去未解决的张力，一对角色的有效阈值由两者共同决定。
+- **可审计、可撤销。** `GET /v1/relationships/{id}` 返回存储状态、请求时钟的衰减视图与近期事件。`lares relationships show` 与 `lares audit relationship` 渲染同一历史，重置需要显式 `RESET` 确认加理由。
+
+### 媒体、静态加密与可验证的审计
+
+- **媒体在审核通过前处于隔离。** 上传以 `quarantined` 落库，由 scanner 端口决定，`GET /v1/media/{id}` 在状态变为 `approved` 前返回 `409`。供应商故障或 `unknown` 结论绝不放行，每次审核追加一行 `media_reviews`。
+- **载荷可以在静态时封存。** 可选的 `crypto` extra 用租户绑定的 AEAD key 封存存储载荷与 trace span。`lares crypto check` 报告覆盖率，`lares crypto backfill` 封存历史明文行，被篡改或跨租户的 blob 会抛错而不是被解析。
+- **审计账本是哈希链。** schema v35 为每个审计事件存一行不可变记录，带全局序列与每租户链，在锁下分配，两次追加不可能分叉。`lares audit verify` 重走一段区间，`lares audit export` 写出按租户过滤的导出，保留期清理绝不触碰这张表。
+- **证据包锚定到 commit。** `lares evidence create` 写出签名的 bundle，固定特性、commit、配置哈希与前后指标；`lares evidence verify` 指出不一致的字段。
+
+### 可运维性
+
+- **带燃尽告警的 SLO。** `lares slo report` 和 `lares slo check` 计算 30 天预算，`ops/prometheus/slo.rules.yml` 配了 1 小时快燃与 6 小时慢燃两条规则，资产门禁会在规则引用服务并不发射的计数器时报错。
+- **探测、混沌与备份。** `lares probe` 用一个绝不打印的 token 走完整用户路径并在失败步骤非零退出，`lares chaos run` 注入种子化故障，`lares backup snapshot|verify|drill` 把快照恢复到临时数据库来证明可用。
+- **密钥、任务与 outbox。** `lares keys` 签发、轮换、吊销并销毁带作用域的 API key，`lares jobs dead|replay` 排空死信队列，`lares events` 与 `lares webhooks` 驱动按租户隔离的 outbox 及其投递。
 
 ### 生产形态的服务
 
@@ -153,11 +183,13 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 
 | 指标 | 数值 |
 | --- | --- |
-| 运行时依赖 | 0（仅标准库） |
-| 测试套件 | 289 个测试，本地跳过 14 个可选集成测试 |
-| 覆盖率 | 87%（门槛 80%） |
-| Schema | SQLite v8（`outbox`、`outbox_consumers`、`memory_embeddings`、租户、任务、幂等）；Postgres 保留自己的列表，停在 v7 |
-| CompanionBench | v0 + v1 通过 |
+| 运行时依赖 | 0（仅标准库）；`postgres`、`crypto`、`oidc`、`dev` 为可选 extras |
+| 测试套件 | 5,001 个测试；无 Postgres 数据库或可选 extra 时跳过 298 个 |
+| 覆盖率 | `lares` 上 91% 分支覆盖率（门槛 80%） |
+| Schema | SQLite 与 Postgres 都是 v41，走同一套只前进、带校验和的迁移注册表 |
+| HTTP API | 71 条路径上的 80 个操作，生成到 [`docs/reference/API.md`](docs/reference/API.md) 与 Python SDK |
+| 命令行 | 39 个顶层命令（含子命令共 131 条命令路径），生成到 [`docs/reference/CLI.md`](docs/reference/CLI.md) |
+| CompanionBench | v0 + v1 通过，另有 memory、drift、media、controls、multilingual、adversarial、long-horizon 套件 |
 | Lint | `ruff check .` 干净 |
 
 ## 核心概念
