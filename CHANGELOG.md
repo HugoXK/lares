@@ -5,7 +5,15 @@
 The second public release: everything that landed on `main` after `v0.1.0`
 (2026-12-04). The record runs newest first.
 
-- **Adaptive pgvector `ef_search` escalation (#869, #16)**:
+- **ANN index builds run as background jobs with progress and safe abort (#16,
+  #871)**: `lares db reindex --index --background` enqueues
+  `embedding.index_build` and prints its id (JSON adds `index_job: {id, stage,
+  index}`); without `--index` it exits 2. Pending/running builds deduplicate on
+  `(dimension, tenant_id, kind)`; payload tracks `stage`/`progress`/
+  `abort_requested`. `jobs show`/`jobs abort` inspect and cooperatively abort
+  (exit 2 for other job types; only `created: true` is dropped); failures mark
+  stage failed and dead-letter after one attempt.
+- **Adaptive pgvector `ef_search` escalation (#869, #873, #16)**:
   `LARES_EMBEDDING_HNSW_EF_SEARCH_MAX` (default 200) is the ceiling for
   `lares embeddings verify --adaptive`. Each sampled pgvector query starts at
   `--ef-search` (default the configured `LARES_EMBEDDING_HNSW_EF_SEARCH`) and
@@ -15,7 +23,9 @@ The second public release: everything that landed on `main` after `v0.1.0`
   keeps its existing values, and SQLite/in-memory never retry. The repository
   port's `exact_embedding_scan(..., ef_search=...)` applies an explicit
   transaction-local `SET LOCAL hnsw.ef_search` on pgvector, while `None` keeps
-  the configured value; `audit embeddings` is unchanged.
+  the configured value; `audit embeddings` is unchanged. The two CLI width
+  overrides require `--adaptive`; without it, `embeddings verify` exits `2`
+  naming the flag.
 
 - **A large tenant can build its own partial ANN index (#860)**: `lares db reindex --tenant t1 --index` creates `idx_memory_embeddings_<kind>_<dim>_t<sha256(tenant_id)[:12]>`, filtered `WHERE tenant_id = '<escaped>' AND embedding_dim = <dim>`, so that tenant's vectors do not share the global index; `--index` without `--tenant` still builds the global per-dimension index. The tenant id is escaped and an empty one is refused; the adapter's validity check and invalid-index drop use the tenant-named index only, so the global and other tenants' indexes are untouched. SQLite and the in-memory store still report `mode: json` with `created: false` and never claim an ANN. The choice is the operator's: no row-count threshold and no automatic planner heuristic; OPERATIONS shows the `EXPLAIN` check.
 - **The embedding index has an audit view (#861, #16)**: `lares audit
@@ -638,18 +648,6 @@ The second public release: everything that landed on `main` after `v0.1.0`
   can leak key bytes. This is
   custody only: data encryption still needs the AEAD adapter proposed in ADR
   0012, and `DevCipher` remains framing-only.
-
-- **The audit ledger is a schema table with a per-tenant chain in every adapter
-  (#47)**: schema v24 adds `audit_ledger`. `append_audit` validates the
-  caller's half, then allocates the global `seq` and the hash in one serialised
-  step - `BEGIN IMMEDIATE` under SQLite, a per-tenant
-  `pg_advisory_xact_lock` under Postgres, an `RLock` in memory - so two appends
-  cannot fork a tenant's chain, including the first two rows of a tenant with
-  no tail to lock. `iter_audit` filters by sequence range, tenant and limit.
-  `prune_events` never touches the table, pinned by the shared contract test.
-  The events are not wired to it yet; that is the next slice. `lares audit
-  verify` and `lares audit export` provide the read-only CLI over the ledger
-  range.
 
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
@@ -1347,10 +1345,13 @@ The second public release: everything that landed on `main` after `v0.1.0`
 ### Per-change notes
 
 These entries were recorded per change under `changelog.d/` and are folded
-into this section by the release, which empties the ledger. They are listed
-by issue number, not by merge date.
+into this section by the release, which empties the ledger. They are in
+ledger issue order — the fragment files' own numbers — not by merge date.
 
 Already recorded above and therefore not repeated: `738.trace-spans-at-rest.changed.md`.
+`585.ledger-store.changed.md` superseded an older summary of the same slice in
+the running list; that bullet was removed there, and this note's closing
+sentence was corrected to the facts that landed later in the release.
 
 - **The outbox relay honours tenant, type and time filters (#3)**: `claim_outbox_events`, `list_outbox_events`, `replay_outbox_event` and the new `replay_outbox_events` accept a `tenant_id` (blank is rejected) and the readers accept `event_type` / `since`, so one tenant's consumer can never claim or replay another tenant's payload. Storage and queries share one `default` sentinel for an omitted tenant, and `list_outbox_events(all_tenants=True)` is the explicit all-tenant read. `lares events list|dlq|replay` gain `--tenant`, `--type` and `--since`; filtered replay selects pending rows in `(available_at, id)` order, resets only the rows it returns, and still relies on the `(consumer, event_id)` offset for idempotence. `Dispatcher(tenant_id=...)` is now a required constructor argument and forwards the scope to the claim; `lares events dispatch` requires `--tenant` and refuses an unscoped run with `tenant_required`. `Dispatcher(atomic=True)` runs the handler, its offset and row completion in one repository transaction, so a crash mid-handler leaves neither effect nor offset and the redelivery stays exactly-once; an adapter without `durable_transactions` is refused instead of silently downgraded. Migration v21 adds `(tenant_id, type, occurred_at)` and `(tenant_id, available_at)` indexes for the new predicates.
 
@@ -1561,8 +1562,10 @@ Already recorded above and therefore not repeated: `738.trace-spans-at-rest.chan
   tenant-filtered export, whose global sequence has holes by construction,
   while a global range still reports a hole as a deleted row. `iter_audit`
   filters by sequence range, tenant and limit. `prune_events` never touches the
-  table, pinned by the shared contract test. The events are not wired to it yet
-  and no CLI exists; those are the next slices.
+  table, pinned by the shared contract test. The event wiring and the
+  read-only CLI landed later in this release, and the running list above
+  records both; the superseded earlier summary of this slice — which said the
+  ledger was schema v24 — was removed there when this note was folded in.
 
 - **The retention sweep runs on the Postgres adapter too (#47)**:
   `prune_events` and `prune_jobs` were inherited from the SQLite adapter, whose

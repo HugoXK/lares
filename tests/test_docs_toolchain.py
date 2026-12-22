@@ -296,5 +296,24 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("dependencies = []", project)
 
 
+class EnvTemplateTests(unittest.TestCase):
+    def test_every_operations_variable_is_in_the_env_template(self):
+        # docs/OPERATIONS.md is the complete configuration table; .env.example
+        # is the copy-paste template. A variable documented in one and absent
+        # from the other is a reader finding two different products.
+        operations = (ROOT / "docs" / "OPERATIONS.md").read_text()
+        template = (ROOT / ".env.example").read_text()
+        documented = set(
+            re.findall(r"(?m)^\| `(LARES_[A-Z0-9_]+)` \|", operations)
+        )
+        templated = set(re.findall(r"LARES_[A-Z0-9_]+", template))
+        self.assertTrue(documented, "the OPERATIONS table vanished")
+        self.assertEqual(
+            sorted(documented - templated),
+            [],
+            ".env.example is missing documented variables",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
