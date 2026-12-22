@@ -933,6 +933,7 @@ class StaticConsoleTests(unittest.TestCase):
             "/assets/locale.js": "text/javascript",
             "/assets/theme.js": "text/javascript",
             "/assets/style.css": "text/css",
+            "/assets/hearth.webp": "image/webp",
             "/assets/favicon.svg": "image/svg+xml",
         }
         for path, expected in types.items():
@@ -1366,7 +1367,7 @@ main().catch((error) => {
         self.assertIn("/v1/memories/undo", script)
         self.assertIn("undo_token", script)
         self.assertIn("undo_expires_at", script)
-        self.assertIn("undo window closed", script)
+        self.assertIn('t("memory.expired")', script)
 
     def test_console_tombstone_row_omits_the_forgotten_body(self):
         status, body, _ = self._get("/assets/app.js")

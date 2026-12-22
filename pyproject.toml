@@ -67,6 +67,7 @@ lares = [
     "web/*.css",
     "web/*.js",
     "web/*.svg",
+    "web/*.webp",
 ]
 
 [tool.coverage.run]
