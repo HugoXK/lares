@@ -738,6 +738,13 @@ MMR_ENV = "LARES_MMR_LAMBDA"
 MMR_VERSION = 1
 MMR_TOP_N = 32
 
+# P13d (#882): the lexical leg can come from the repository's own FTS5/tsvector
+# index behind BM25. ``python`` keeps the reference tokenizer and scoring as the
+# default; ``fts`` supplies the backend's lexical ranking to RRF.
+LEXICAL_BACKEND_ENV = "LARES_LEXICAL_BACKEND"
+LEXICAL_PYTHON = "python"
+LEXICAL_FTS = "fts"
+
 RRF_K = 60
 # ``quality`` carries the non-lexical signals (importance, recency, trust and
 # scope); lexical and dense carry the two relevance views. Weighting quality
@@ -1033,6 +1040,20 @@ def resolve_mmr_lambda(value: Optional[str]) -> Optional[float]:
     return weight
 
 
+def resolve_lexical_backend(value: Optional[str]) -> str:
+    """The configured lexical backend; an unknown value refuses to start."""
+
+    text = str(value).strip().lower() if value is not None else ""
+    if not text:
+        return LEXICAL_PYTHON
+    if text not in (LEXICAL_PYTHON, LEXICAL_FTS):
+        raise ValueError(
+            f"{LEXICAL_BACKEND_ENV} must be '{LEXICAL_PYTHON}' or "
+            f"'{LEXICAL_FTS}'"
+        )
+    return text
+
+
 def _mmr_similarity(
     left: Set[str],
     right: Set[str],
@@ -1171,6 +1192,7 @@ def rank_candidates(
     rerank_timeout: float = RERANK_TIMEOUT,
     mmr_lambda: Optional[float] = None,
     mmr_top_n: int = MMR_TOP_N,
+    lexical_scores: Optional[Mapping[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -1190,6 +1212,11 @@ def rank_candidates(
     head, balancing fused relevance against redundancy with everything already
     chosen. ``1.0`` is a no-op (pure relevance); ``None`` leaves the order and
     the payload untouched.
+
+    ``lexical_scores`` supplies the lexical leg from the repository's FTS5 or
+    tsvector index (P13d, #882): when given, those per-memory scores replace
+    the reference BM25 table in the fusion, and the default ``None`` keeps the
+    byte-for-byte Python path.
 
     ``rerank`` opts into P15a-2: a bounded reranker scores only the fused head
     (``rerank_top_n``), and a provider error, a timeout or a malformed answer
@@ -1239,17 +1266,21 @@ def rank_candidates(
     # defaults so an unspecified scope keeps its documented weight rather than
     # silently jumping to 1.0.
     weights_for_scope = resolve_scope_weights(scope_weights, source="scope_weights")
-    bm25 = (
-        bm25_scores(
+    if fusion and lexical_scores is not None:
+        bm25 = {
+            memory.id: max(0.0, float(lexical_scores.get(memory.id, 0.0)))
+            for memory in pool
+        }
+    elif fusion:
+        bm25 = bm25_scores(
             {
                 memory.id: tuple(tokens(memory.text)) + tuple(memory.keywords)
                 for memory in pool
             },
             query_tokens,
         )
-        if fusion
-        else {}
-    )
+    else:
+        bm25 = {}
     rows: List[Dict[str, Any]] = []
     for memory in pool:
         scope = memory_scope(memory)
@@ -1465,6 +1496,7 @@ def retrieve_with_candidates(
     rerank_timeout: float = RERANK_TIMEOUT,
     mmr_lambda: Optional[float] = None,
     mmr_top_n: int = MMR_TOP_N,
+    lexical_scores: Optional[Mapping[str, float]] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -1516,6 +1548,7 @@ def retrieve_with_candidates(
         rerank_timeout=rerank_timeout,
         mmr_lambda=mmr_lambda,
         mmr_top_n=mmr_top_n,
+        lexical_scores=lexical_scores,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [

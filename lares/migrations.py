@@ -1055,6 +1055,19 @@ def _sqlite_up_v41(conn: SqliteMigrationConnection) -> None:
         conn.execute(statement)
 
 
+def _sqlite_up_v42(conn: SqliteMigrationConnection) -> None:
+    """Build the FTS5 lexical index and backfill every active relic (#882).
+
+    Each statement is executed on its own: the triggers contain internal
+    semicolons, so the generic ``executescript`` splitter would cut them in
+    half. Replaying the step is harmless (``IF NOT EXISTS`` plus a full
+    rebuild of the index from ``memories``).
+    """
+
+    for statement in MIGRATION_V42_MEMORY_FTS:
+        conn.execute(statement)
+
+
 # P53a (#56): one replayable record per settled turn. The hashes cover the
 # stored (redacted) text, and the unique key is the turn identity, so a retried
 # finalisation updates the record instead of leaving two answers. JSON payloads
@@ -1367,6 +1380,102 @@ $$"""
 POSTGRES_V41_TURN_TRACES = (
     _POSTGRES_V41_ORPHAN_DELETE,
     _POSTGRES_V41_CASCADE_FK,
+)
+
+# #882 / P13d: the lexical leg can be served by the store's own index behind
+# BM25. SQLite gets an FTS5 table kept in sync by triggers on the memory and
+# character write paths, so create, text/status/tenant updates, tombstone,
+# restore, delete and erase never leave a stale row behind. The default
+# retrieval path stays on the Python tokenizer until an operator opts in.
+MEMORY_FTS_TABLE_SQL = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5("
+    "memory_id UNINDEXED, tenant_id UNINDEXED, text, "
+    "tokenize='porter unicode61')"
+)
+
+
+def _v42_tenant_expr(alias: str) -> str:
+    """SQL for the tenant a memory path resolves to, matching memory_tenant."""
+
+    return (
+        "COALESCE(NULLIF((SELECT c.tenant_id FROM characters c "
+        "WHERE c.id = CAST(json_extract("
+        f"{alias}.meta, '$.character_id') AS TEXT)), ''), 'default')"
+    )
+
+
+_V42_MEMORY_FTS_TRIGGERS = (
+    f"""CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories
+BEGIN
+  DELETE FROM memory_fts WHERE memory_id = NEW.id;
+  INSERT INTO memory_fts(memory_id, tenant_id, text)
+  SELECT NEW.id, {_v42_tenant_expr('NEW')}, NEW.text
+  WHERE NEW.status = 'active';
+END""",
+    f"""CREATE TRIGGER IF NOT EXISTS memories_fts_au
+AFTER UPDATE OF text, meta, character_id, status ON memories
+BEGIN
+  DELETE FROM memory_fts WHERE memory_id = NEW.id;
+  INSERT INTO memory_fts(memory_id, tenant_id, text)
+  SELECT NEW.id, {_v42_tenant_expr('NEW')}, NEW.text
+  WHERE NEW.status = 'active';
+END""",
+    """CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories
+BEGIN
+  DELETE FROM memory_fts WHERE memory_id = OLD.id;
+END""",
+    """CREATE TRIGGER IF NOT EXISTS characters_fts_ai AFTER INSERT ON characters
+BEGIN
+  UPDATE memory_fts
+     SET tenant_id = COALESCE(NULLIF(NEW.tenant_id, ''), 'default')
+   WHERE memory_id IN (
+       SELECT m.id FROM memories m
+       WHERE m.status = 'active'
+         AND CAST(json_extract(m.meta, '$.character_id') AS TEXT) = NEW.id
+   );
+END""",
+    """CREATE TRIGGER IF NOT EXISTS characters_fts_au
+AFTER UPDATE OF tenant_id ON characters
+BEGIN
+  UPDATE memory_fts
+     SET tenant_id = COALESCE(NULLIF(NEW.tenant_id, ''), 'default')
+   WHERE memory_id IN (
+       SELECT m.id FROM memories m
+       WHERE m.status = 'active'
+         AND CAST(json_extract(m.meta, '$.character_id') AS TEXT) = NEW.id
+   );
+END""",
+    """CREATE TRIGGER IF NOT EXISTS characters_fts_ad AFTER DELETE ON characters
+BEGIN
+  UPDATE memory_fts SET tenant_id = 'default'
+   WHERE memory_id IN (
+       SELECT m.id FROM memories m
+       WHERE m.status = 'active'
+         AND CAST(json_extract(m.meta, '$.character_id') AS TEXT) = OLD.id
+   );
+END""",
+)
+_V42_FTS_TRIGGER_NAMES = (
+    "memories_fts_ai",
+    "memories_fts_au",
+    "memories_fts_ad",
+    "characters_fts_ai",
+    "characters_fts_au",
+    "characters_fts_ad",
+)
+MIGRATION_V42_MEMORY_FTS = (
+    MEMORY_FTS_TABLE_SQL,
+) + _V42_MEMORY_FTS_TRIGGERS + (
+    "DELETE FROM memory_fts",
+    "INSERT INTO memory_fts(memory_id, tenant_id, text) "
+    f"SELECT m.id, {_v42_tenant_expr('m')}, m.text "
+    "FROM memories m WHERE m.status = 'active'",
+)
+POSTGRES_V42_LEXICAL = (
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS text_tsv tsvector "
+    "GENERATED ALWAYS AS (to_tsvector('english', COALESCE(text, ''))) STORED",
+    "CREATE INDEX IF NOT EXISTS idx_memories_text_tsv "
+    "ON memories USING GIN (text_tsv)",
 )
 
 POSTGRES_V19_MEMORY_TRUST = (
@@ -2518,6 +2627,45 @@ def _turn_traces_cascade_exists(conn: Any) -> None:
         )
 
 
+def _lexical_backend_exists(conn: Any) -> None:
+    """v42 post-check: the SQLite FTS index or the Postgres tsvector exists."""
+
+    if hasattr(conn, "executescript"):
+        table_rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        if "memory_fts" not in {row[0] for row in table_rows}:
+            raise RuntimeError("v42 post-check: memory_fts table is missing")
+        trigger_rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+        names = {row[0] for row in trigger_rows}
+        missing = [name for name in _V42_FTS_TRIGGER_NAMES if name not in names]
+        if missing:
+            raise RuntimeError(
+                f"v42 post-check: missing FTS trigger(s) {missing}"
+            )
+    else:
+        conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() "
+            "AND table_name = 'memories' AND column_name = 'text_tsv'"
+        )
+        if not conn.fetchall():
+            raise RuntimeError(
+                "v42 post-check: memories.text_tsv column is missing"
+            )
+        conn.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
+            "AND tablename = 'memories' "
+            "AND indexname = 'idx_memories_text_tsv'"
+        )
+        if not conn.fetchall():
+            raise RuntimeError(
+                "v42 post-check: idx_memories_text_tsv index is missing"
+            )
+
+
 def _inbox_items_exist(conn: Any) -> None:
     """v28 post-check: the step recorded last really built ``inbox_items``."""
 
@@ -2577,7 +2725,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2836,6 +2984,14 @@ STEPS: Tuple[Migration, ...] = (
         POSTGRES_V41_TURN_TRACES,
         sqlite_up=_sqlite_up_v41,
         check_fn=_turn_traces_cascade_exists,
+    ),
+    Migration(
+        42,
+        "lexical memory search backend",
+        MIGRATION_V42_MEMORY_FTS,
+        POSTGRES_V42_LEXICAL,
+        sqlite_up=_sqlite_up_v42,
+        check_fn=_lexical_backend_exists,
     ),
 )
 

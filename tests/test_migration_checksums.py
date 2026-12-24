@@ -155,7 +155,7 @@ class ChecksumMigrationTests(unittest.TestCase):
             "fc5f8ff8db0e49e9c853467e9a99dfa07941acea49e4a210b8b52012b24b5040",
         )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 41)
+        self.assertEqual(SCHEMA_VERSION, 42)
         # v37 (#46): the media quarantine store, pinned by its own literal so
         # appending it cannot hide behind the registry digest map.
         self.assertEqual(
@@ -173,6 +173,8 @@ class ChecksumMigrationTests(unittest.TestCase):
         self.assertEqual(rows[39]["checksum"], "367c87ba8624a40bf889a4d2d61ab926a0518fe22bd34aa6b64fdad468d1ef9a")
         # v41 (#603): the turn_traces conversation FK rebuild.
         self.assertEqual(rows[40]["checksum"], "c48ab26b1d3c3b34c2aae83f216531358e709a6a110589747dd3a1420b4c56e7")
+        # v42 (#882): the FTS5 lexical index and its write-path triggers.
+        self.assertEqual(rows[41]["checksum"], "247f8034e6ebf31f5f7fc408b47b649fe3dc7f4e85d4ae242a21fb1951f99d0f")
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

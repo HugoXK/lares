@@ -1610,7 +1610,7 @@ class PostgresEraseWindowTests(unittest.TestCase):
             "ALTER TABLE turn_traces "
             "DROP CONSTRAINT IF EXISTS turn_traces_conversation_fk"
         )
-        repository._execute("DELETE FROM schema_migrations WHERE version = 41")
+        repository._execute("DELETE FROM schema_migrations WHERE version >= 41")
         columns = (
             "turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
             "spans_json, prompt_hash, prompt_preview, status, created_at, "

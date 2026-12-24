@@ -207,11 +207,11 @@ class SchemaVersionTests(unittest.TestCase):
             # v23, #67 to v24, #623 to v25, #712 to v26, #714 to v27,
             # #710 to v28 and #55 to v29, #34 to v30, #28 to v31, #30 to
             # v32, #29 to v33 and #56 to v34, #47 to v35, #27 to v36 and #46 to v37,
-            # #28 to v39, #33's scene cast to v40 and #603's turn-trace
-            # cascade to v41; keep
+            # #28 to v39, #33's scene cast to v40, #603's turn-trace
+            # cascade to v41 and #882's lexical index to v42; keep
             # the pin exact so a later step must extend it deliberately, and keep
             # this checked.
-            self.assertEqual(SCHEMA_VERSION, 41)
+            self.assertEqual(SCHEMA_VERSION, 42)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]

@@ -11,13 +11,21 @@ import time
 import unittest
 from unittest import mock
 
-from lares import migrations, repository
+from lares import cli, migrations, repository
 from lares.audit import GENESIS, verify_chain
 from lares.embeddings import DeterministicEmbedder
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.experiments import assign_arm, parse_experiment
 from lares.lore import entries_from_card
-from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
+from lares.memory import (
+    admit_write,
+    bm25_scores,
+    new_memory,
+    resolve_lexical_backend,
+    shared_scope_ids,
+    tokens,
+    visible_in_scope,
+)
 from lares.postgres import POSTGRES_SCHEMA, PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
@@ -2700,6 +2708,159 @@ class RepositoryContract:
         self.assertIsNone(self.repo.get_proactive_decision("pro-ledger"))
         self.assertEqual(self.repo.proactive_ips_report(since=0.0, tenant_id="t1")["decisions"], 0)
 
+    # ------------------------------------------------ lexical backend (#882)
+    def _lexical_character(self, character_id, tenant_id):
+        self.repo.save_character({
+            "id": character_id,
+            "name": character_id,
+            "card": {"name": character_id},
+            "created_at": 1.0,
+            "tenant_id": tenant_id,
+        })
+
+    def test_lexical_search_top10_matches_reference_bm25_on_forty_docs(self):
+        self._lexical_character("chr_lex", "acme")
+        fillers = ("cedar", "stone", "river", "ember", "willow", "maple")
+        documents = {}
+        for index in range(40):
+            if index < 12:
+                terms = ["lantern"] * (index + 1)
+                terms += [
+                    fillers[(index + offset) % len(fillers)]
+                    for offset in range(12 - len(terms))
+                ]
+            else:
+                terms = [
+                    fillers[(index + offset) % len(fillers)]
+                    for offset in range(12)
+                ]
+            memory_id = "mem_lex_%02d" % index
+            text = " ".join(terms)
+            documents[memory_id] = tuple(tokens(text))
+            self.repo.save_memory(new_memory(
+                "fact", text, id=memory_id,
+                meta={"character_id": "chr_lex"},
+            ))
+        scores = bm25_scores(documents, tokens("lantern"))
+        expected = [
+            memory_id
+            for memory_id, score in sorted(
+                scores.items(), key=lambda item: (-item[1], item[0])
+            )
+            if score > 0.0
+        ][:10]
+        rows = self.repo.lexical_search("acme", "lantern", limit=10)
+        self.assertEqual([row["memory_id"] for row in rows], expected)
+        self.assertEqual(len(rows), 10)
+        self.assertTrue(all(row["score"] > 0.0 for row in rows))
+        self.assertEqual(
+            [row["score"] for row in rows],
+            sorted((row["score"] for row in rows), reverse=True),
+        )
+        self.assertEqual(
+            [
+                row["memory_id"]
+                for row in self.repo.lexical_search("acme", "lantern", limit=3)
+            ],
+            expected[:3],
+        )
+
+    def test_lexical_search_enforces_tenant_and_tracks_memory_writes(self):
+        self._lexical_character("chr_acme", "acme")
+        self._lexical_character("chr_bravo", "bravo")
+        self.repo.save_memory(new_memory(
+            "fact", "the lantern glows in the harbour",
+            id="mem_acme_lantern", meta={"character_id": "chr_acme"},
+        ))
+        self.repo.save_memory(new_memory(
+            "fact", "zephyr lantern", id="mem_bravo_lantern",
+            meta={"character_id": "chr_bravo"},
+        ))
+        self.assertEqual(
+            [
+                row["memory_id"]
+                for row in self.repo.lexical_search("acme", "lantern")
+            ],
+            ["mem_acme_lantern"],
+        )
+        self.assertEqual(
+            [
+                row["memory_id"]
+                for row in self.repo.lexical_search("bravo", "lantern")
+            ],
+            ["mem_bravo_lantern"],
+        )
+        # A term only tenant B's memory carries never returns tenant A rows.
+        self.assertEqual(self.repo.lexical_search("acme", "zephyr"), [])
+        # Text update: the new term is found and the removed one is gone.
+        memory = self.repo.get_memory("mem_acme_lantern", tenant_id="acme")
+        memory.text = "fresh cedar marker"
+        self.repo.save_memory(memory)
+        self.assertEqual(
+            [
+                row["memory_id"]
+                for row in self.repo.lexical_search("acme", "cedar")
+            ],
+            ["mem_acme_lantern"],
+        )
+        self.assertEqual(self.repo.lexical_search("acme", "lantern"), [])
+        # Tombstone hides it, restore brings it back, delete removes it.
+        memory.status = "tombstoned"
+        self.repo.save_memory(memory)
+        self.assertEqual(self.repo.lexical_search("acme", "cedar"), [])
+        memory.status = "active"
+        self.repo.save_memory(memory)
+        self.assertEqual(
+            [
+                row["memory_id"]
+                for row in self.repo.lexical_search("acme", "cedar")
+            ],
+            ["mem_acme_lantern"],
+        )
+        self.repo.delete_memory("mem_acme_lantern")
+        self.assertEqual(self.repo.lexical_search("acme", "cedar"), [])
+        # Empty, stopword-only and punctuation queries stay empty.
+        self.assertEqual(self.repo.lexical_search("acme", ""), [])
+        self.assertEqual(self.repo.lexical_search("acme", "the and of"), [])
+        self.assertEqual(self.repo.lexical_search("acme", "!!! ... ???"), [])
+
+    def test_lexical_search_follows_a_character_tenant_change(self):
+        self._lexical_character("chr_move", "acme")
+        self.repo.save_memory(new_memory(
+            "fact", "cobalt feather", id="mem_move",
+            meta={"character_id": "chr_move"},
+        ))
+        self.assertEqual(
+            [
+                row["memory_id"]
+                for row in self.repo.lexical_search("acme", "cobalt")
+            ],
+            ["mem_move"],
+        )
+        self._lexical_character("chr_move", "bravo")
+        self.assertEqual(self.repo.lexical_search("acme", "cobalt"), [])
+        self.assertEqual(
+            [
+                row["memory_id"]
+                for row in self.repo.lexical_search("bravo", "cobalt")
+            ],
+            ["mem_move"],
+        )
+
+    def test_lexical_search_matches_a_cjk_bigram_inside_a_sentence(self):
+        self._lexical_character("chr_cjk", "acme")
+        self.repo.save_memory(new_memory(
+            "fact", "我收养了一只名叫味增的猫", id="mem_cjk",
+            meta={"character_id": "chr_cjk"},
+        ))
+        self.repo.save_memory(new_memory(
+            "fact", "the lantern glows", id="mem_other",
+            meta={"character_id": "chr_cjk"},
+        ))
+        rows = self.repo.lexical_search("acme", "味增")
+        self.assertEqual([row["memory_id"] for row in rows], ["mem_cjk"])
+        self.assertGreater(rows[0]["score"], 0.0)
+
 class PersonaVersionContract:
     """#28: immutable versions and canonical reuse across all adapters."""
 
@@ -4399,6 +4560,58 @@ class SqliteRepositoryTests(
     def make_repo(self):
         return SqliteRepository(":memory:")
 
+    def test_lexical_fts_index_matches_active_rows_through_writes(self):
+        self.repo.save_character({
+            "id": "chr_fts", "name": "FTS",
+            "card": {"name": "FTS"}, "created_at": 1.0,
+            "tenant_id": "acme",
+        })
+        for memory_id in ("mem_fts_1", "mem_fts_2", "mem_fts_3"):
+            self.repo.save_memory(new_memory(
+                "fact", f"lantern {memory_id}", id=memory_id,
+                meta={"character_id": "chr_fts"},
+            ))
+        self.repo.save_memory(new_memory(
+            "fact", "tombstoned lantern", id="mem_fts_gone",
+            status="tombstoned", meta={"character_id": "chr_fts"},
+        ))
+
+        def counts():
+            fts = self.repo._fetchone(
+                "SELECT COUNT(*) AS n FROM memory_fts"
+            )["n"]
+            active = self.repo._fetchone(
+                "SELECT COUNT(*) AS n FROM memories WHERE status = 'active'"
+            )["n"]
+            return fts, active
+
+        self.assertEqual(counts(), (3, 3))
+        memory = self.repo.get_memory("mem_fts_1", tenant_id="acme")
+        memory.status = "tombstoned"
+        self.repo.save_memory(memory)
+        self.assertEqual(counts(), (2, 2))
+        memory.status = "active"
+        self.repo.save_memory(memory)
+        self.assertEqual(counts(), (3, 3))
+        self.repo.delete_memory("mem_fts_2")
+        self.assertEqual(counts(), (2, 2))
+        # A DSAR erase deletes rows with plain SQL; the delete trigger keeps
+        # the index in step.
+        self.repo.save_memory(new_memory(
+            "fact", "erase lantern", id="mem_fts_erase",
+            meta={"character_id": "chr_fts", "user_id": "u_fts_erase"},
+        ))
+        self.assertEqual(counts(), (3, 3))
+        self.repo.hard_delete_user_data("u_fts_erase")
+        self.assertEqual(counts(), (2, 2))
+        self.assertEqual(
+            sorted(
+                row["memory_id"]
+                for row in self.repo.lexical_search("acme", "lantern")
+            ),
+            ["mem_fts_1", "mem_fts_3"],
+        )
+
     def test_concurrent_patch_apply_keeps_one_reviewed_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "lares.db")
@@ -5323,18 +5536,24 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION,
-             "cascading turn traces"),
+            (migrations.SCHEMA_VERSION, "lexical memory search backend"),
         )
-        # v41 rebuilds ``turn_traces`` in a custom SQLite step, so the SQLite
-        # script is not a one-statement-per-element list; assert the Postgres
-        # ladder carries the orphan cleanup and the cascade FK, and that the
-        # SQLite step declares the same constraint.
+        # v42 ships the FTS5 index/triggers on SQLite and the generated
+        # tsvector plus GIN index on Postgres.
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 2)
         newest_postgres = "\n".join(migrations.POSTGRES_MIGRATION_STEPS[newest.version])
-        self.assertIn("DELETE FROM turn_traces", newest_postgres)
-        self.assertIn("ON DELETE CASCADE", newest_postgres)
-        self.assertIn("ON DELETE CASCADE", newest.statements[0])
+        self.assertIn("text_tsv tsvector", newest_postgres)
+        self.assertIn("GIN (text_tsv)", newest_postgres)
+        self.assertIn("memory_fts", newest.statements[0])
+        # v41 still rebuilds ``turn_traces`` with the cascade FK on both
+        # dialects, asserted by version so adding a step cannot hide it.
+        v41 = next(item for item in migrations.STEPS if item.version == 41)
+        self.assertEqual(v41.name, "cascading turn traces")
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[41]), 2)
+        v41_postgres = "\n".join(migrations.POSTGRES_MIGRATION_STEPS[41])
+        self.assertIn("DELETE FROM turn_traces", v41_postgres)
+        self.assertIn("ON DELETE CASCADE", v41_postgres)
+        self.assertIn("ON DELETE CASCADE", v41.statements[0])
         # #30 review: one command per element, because ``Migration.up``
         # executes each statement on its own connection call.
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[32]), 4)
@@ -5512,3 +5731,159 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         selects = [sql for sql in seen if "FROM lore_entries" in sql]
         self.assertTrue(selects)
         self.assertIn("ORDER BY priority DESC, ordinal ASC, id ASC", selects[-1])
+
+class LexicalBackendMigrationTests(unittest.TestCase):
+    """#882: v42 upgrades a v41 store and keeps ``lares db check`` clean."""
+
+    def _downgrade_to_v41(self, path):
+        connection = sqlite3.connect(path)
+        try:
+            for trigger in migrations._V42_FTS_TRIGGER_NAMES:
+                connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            connection.execute("DROP TABLE IF EXISTS memory_fts")
+            connection.execute(
+                "DELETE FROM schema_migrations WHERE version = 42"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def test_v41_database_migrates_and_backfills_the_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo = SqliteRepository(path)
+            repo.save_character({
+                "id": "chr_v42", "name": "V42",
+                "card": {"name": "V42"}, "created_at": 1.0,
+                "tenant_id": "acme",
+            })
+            repo.save_memory(new_memory(
+                "fact", "lantern kept", id="mem_v42_active",
+                meta={"character_id": "chr_v42"},
+            ))
+            repo.save_memory(new_memory(
+                "fact", "lantern gone", id="mem_v42_gone",
+                status="tombstoned", meta={"character_id": "chr_v42"},
+            ))
+            repo.close()
+            self._downgrade_to_v41(path)
+
+            reopened = SqliteRepository(path)
+            self.addCleanup(reopened.close)
+            self.assertEqual(reopened.schema_version(), 42)
+            self.assertEqual(reopened.pending_migrations(), [])
+            self.assertEqual(
+                [
+                    row["memory_id"]
+                    for row in reopened.lexical_search("acme", "lantern")
+                ],
+                ["mem_v42_active"],
+            )
+            self.assertEqual(
+                reopened._fetchone(
+                    "SELECT COUNT(*) AS n FROM memory_fts"
+                )["n"],
+                1,
+            )
+            status = reopened.schema_status()
+            self.assertEqual(status["schema_version"], 42)
+            self.assertEqual(status["pending_steps"], 0)
+            self.assertEqual(
+                {row["checksum"] for row in status["migrations"]}, {"ok"}
+            )
+
+    def test_db_check_reports_the_v42_store_clean(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            SqliteRepository(path).close()
+            buffer = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"LARES_DATABASE_URL": "sqlite:///" + path},
+                clear=False,
+            ), contextlib.redirect_stdout(buffer):
+                self.assertEqual(cli.main(["db", "check"]), 0)
+            report = buffer.getvalue()
+            self.assertIn("'schema_version': 42", report)
+            self.assertIn("'latest_version': 42", report)
+            self.assertIn("'pending_steps': 0", report)
+            self.assertIn("'checksum': 'ok'", report)
+
+
+class LexicalBackendWiringTests(unittest.TestCase):
+    """#882: LARES_LEXICAL_BACKEND selects the repository lexical leg."""
+
+    def test_resolver_defaults_to_python_and_refuses_unknown(self):
+        self.assertEqual(resolve_lexical_backend(None), "python")
+        self.assertEqual(resolve_lexical_backend(""), "python")
+        self.assertEqual(resolve_lexical_backend("python"), "python")
+        self.assertEqual(resolve_lexical_backend(" FTS "), "fts")
+        with self.assertRaises(ValueError):
+            resolve_lexical_backend("sqlite")
+
+    def test_app_refuses_an_unknown_lexical_backend(self):
+        from lares.app import App
+
+        with mock.patch.dict(
+            os.environ, {"LARES_LEXICAL_BACKEND": "bogus"}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                App()
+
+    def _run_retrieve(self, backend):
+        from lares.app import App
+
+        with mock.patch.dict(
+            os.environ, {"LARES_LEXICAL_BACKEND": backend}, clear=False
+        ):
+            app = App(repository=SqliteRepository(":memory:"))
+        self.addCleanup(app.repo.close)
+        character = app.create_character({
+            "name": "Aurelia",
+            "description": "A quiet archivist.",
+            "system_prompt": "You are Aurelia.",
+            "greeting": "You're back.",
+            "canon": [],
+        })
+        fillers = ("cedar", "stone", "river", "ember", "willow", "maple")
+        for index in range(12):
+            tf = index + 1
+            terms = ["lantern"] * tf
+            terms += [
+                fillers[(index + offset) % len(fillers)]
+                for offset in range(12 - tf)
+            ]
+            app.repo.save_memory(new_memory(
+                "fact", " ".join(terms), id="mem_app_%02d" % index,
+                created_at=1000.0,
+                meta={
+                    "character_id": character["id"],
+                    "scope": "character",
+                    "scope_id": character["id"],
+                    "branch_id": "main",
+                },
+            ))
+        calls = []
+        original = app.repo.lexical_search
+
+        def counted(*args, **kwargs):
+            calls.append(args)
+            return original(*args, **kwargs)
+
+        app.repo.lexical_search = counted
+        payload = app.retrieve({
+            "character_id": character["id"],
+            "query": "lantern",
+            "top_k": 5,
+        })
+        return [item["id"] for item in payload["items"]], calls
+
+    def test_fts_backend_keeps_the_fused_top_k_and_uses_the_index(self):
+        python_ids, python_calls = self._run_retrieve("python")
+        fts_ids, fts_calls = self._run_retrieve("fts")
+        self.assertEqual(python_ids, fts_ids)
+        self.assertEqual(python_calls, [])
+        self.assertTrue(fts_calls)

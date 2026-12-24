@@ -50,10 +50,12 @@ from .experiments import assignment_record, parse_experiment
 from .extractor import evidence_error
 from .memory import (
     Memory,
+    bm25_scores,
     cosine,
     memory_scope,
     memory_scope_id,
     memory_trust_tier,
+    tokens,
 )
 
 # ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
@@ -1150,6 +1152,48 @@ def memory_tenant(
     """
 
     return _meta_tenant(memory.meta, character_tenant)
+
+
+# #882 / P13d: the lexical query text is built from the same word and CJK
+# boundaries as ``memory.tokens`` (kept in step deliberately, without importing
+# the private patterns). Latin terms are left for the backend tokenizer (FTS5
+# porter / Postgres english); CJK queries fall back to the Python bigram
+# scoring because neither SQL index reproduces the bigram semantics.
+_LEXICAL_WORD_RE = re.compile(r"[a-z0-9']+")
+_LEXICAL_CJK_RE = re.compile(
+    "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+"
+)
+
+
+def _lexical_word_terms(query: str) -> List[str]:
+    """Query words that survive the stopword filter, in first-seen order."""
+
+    words = _LEXICAL_WORD_RE.findall(str(query or "").lower())
+    return list(dict.fromkeys(word for word in words if tokens(word)))
+
+
+def _lexical_ranking(
+    documents: Mapping[str, Sequence[str]], query: str, limit: int
+) -> List[Dict[str, Any]]:
+    """Rank documents with the reference BM25 and keep positive scores only."""
+
+    if limit <= 0:
+        return []
+    scores = bm25_scores(documents, tokens(query))
+    ranked = [
+        {"memory_id": str(memory_id), "score": float(score)}
+        for memory_id, score in scores.items()
+        if float(score) > 0.0
+    ]
+    ranked.sort(key=lambda row: (-row["score"], row["memory_id"]))
+    return ranked[:limit]
+
+
+def _fts5_match_query(query: str) -> str:
+    """A safe FTS5 OR query: every surviving word is a quoted phrase."""
+
+    terms = _lexical_word_terms(query)
+    return " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
 
 
 def rank_embedding_rows(
@@ -3442,6 +3486,17 @@ class Repository(Protocol):
         Implementations return copies, not the stored objects.
         """
 
+    def lexical_search(
+        self, tenant_id: str, query: str, limit: int = 32
+    ) -> List[Dict[str, Any]]:
+        """Rank one tenant's active relics for ``query`` with BM25.
+
+        Returns ``[{"memory_id", "score"}]``, ordered by descending score then
+        ascending memory id, at most ``limit`` rows. Only active rows of
+        ``tenant_id`` enter the corpus and the tenant filter is applied by the
+        store (SQL for the durable adapters), never by trimming a wider result.
+        """
+
     def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]: ...
     def list_write_decisions(
         self,
@@ -4892,6 +4947,25 @@ class InMemoryRepository(
             result.append(Memory.from_dict(memory.to_dict()))
         result.sort(key=lambda item: (item.status != "active", -item.importance))
         return result
+
+    def lexical_search(
+        self, tenant_id: str, query: str, limit: int = 32
+    ) -> List[Dict[str, Any]]:
+        limit = int(limit)
+        if limit <= 0:
+            return []
+        tenant = str(tenant_id or "default")
+
+        def character_tenant(character_id: str) -> Optional[str]:
+            return (self.characters.get(character_id) or {}).get("tenant_id")
+
+        documents = {
+            memory.id: tuple(tokens(memory.text))
+            for memory in list(self.memories.values())
+            if memory.status == "active"
+            and memory_tenant(memory, character_tenant) == tenant
+        }
+        return _lexical_ranking(documents, str(query or ""), limit)
 
     def _shared_memory_readable(
         self,
@@ -9463,6 +9537,82 @@ class SqliteRepository(
                 )
             ]
         return memories
+
+    def lexical_search(
+        self, tenant_id: str, query: str, limit: int = 32
+    ) -> List[Dict[str, Any]]:
+        limit = int(limit)
+        if limit <= 0:
+            return []
+        tenant = str(tenant_id or "default")
+        text = str(query or "")
+        if _LEXICAL_CJK_RE.search(text.lower()):
+            if getattr(self, "dsn", None):
+                join = "c.id = (m.meta::jsonb ->> 'character_id')"
+            else:
+                join = (
+                    "c.id = CAST(json_extract(m.meta, '$.character_id') AS TEXT)"
+                )
+            rows = self._fetchall(
+                "SELECT m.id AS memory_id, m.text AS text FROM memories m "
+                f"LEFT JOIN characters c ON {join} "
+                "WHERE m.status = 'active' "
+                "AND COALESCE(NULLIF(c.tenant_id, ''), 'default') = ?",
+                (tenant,),
+            )
+            documents = {
+                str(row["memory_id"]): tuple(tokens(str(row["text"] or "")))
+                for row in rows
+            }
+            return _lexical_ranking(documents, text, limit)
+        if getattr(self, "dsn", None):
+            return self._postgres_lexical_search(tenant, text, limit)
+        match = _fts5_match_query(text)
+        if not match:
+            return []
+        rows = self._fetchall(
+            "SELECT memory_fts.memory_id AS memory_id, "
+            "-bm25(memory_fts) AS score "
+            "FROM memory_fts "
+            "JOIN memories m ON m.id = memory_fts.memory_id "
+            "WHERE memory_fts MATCH ? "
+            "AND memory_fts.tenant_id = ? "
+            "AND m.status = 'active' "
+            "ORDER BY score DESC, memory_fts.memory_id ASC LIMIT ?",
+            (match, tenant, limit),
+        )
+        return [
+            {"memory_id": str(row["memory_id"]), "score": float(row["score"])}
+            for row in rows
+        ]
+
+    def _postgres_lexical_search(
+        self, tenant: str, query: str, limit: int
+    ) -> List[Dict[str, Any]]:
+        terms = _lexical_word_terms(query)
+        if not terms:
+            return []
+        tsquery = " | ".join(
+            "'" + term.replace("'", "''") + "'" for term in terms
+        )
+        rows = self._fetchall(
+            "SELECT m.id AS memory_id, "
+            "ts_rank(m.text_tsv, to_tsquery('english', ?)) AS score "
+            "FROM memories m "
+            "LEFT JOIN characters c ON c.id = (m.meta::jsonb ->> 'character_id') "
+            "WHERE m.status = 'active' "
+            "AND m.text_tsv @@ to_tsquery('english', ?) "
+            "AND COALESCE(NULLIF(c.tenant_id, ''), 'default') = ? "
+            "ORDER BY score DESC, m.id ASC LIMIT ?",
+            (tsquery, tsquery, tenant, limit),
+        )
+        return [
+            {
+                "memory_id": str(row["memory_id"]),
+                "score": float(row["score"] or 0.0),
+            }
+            for row in rows
+        ]
 
     # ---------------------------------------------------- write decisions
     def _replace_row(

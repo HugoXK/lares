@@ -177,6 +177,8 @@ from .media import (
 from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
+    LEXICAL_BACKEND_ENV,
+    LEXICAL_FTS,
     MAX_CANDIDATE_TEXT,
     MMR_ENV,
     RERANK_ENV,
@@ -194,6 +196,7 @@ from .memory import (
     new_memory,
     plan_writes,
     resolve_candidate_text,
+    resolve_lexical_backend,
     resolve_mmr_lambda,
     resolve_scope_weights,
     retrieve_with_candidates,
@@ -1025,6 +1028,11 @@ class App:
         # P15a-3 (#624): the diversity balance is fixed for the process, like
         # the other retrieval knobs, and a bad value refuses to start.
         self.mmr_lambda = resolve_mmr_lambda(os.environ.get(MMR_ENV))
+        # P13d (#882): the lexical leg's backend is fixed for the process; the
+        # default ``python`` keeps the reference tokenizer and scoring path.
+        self.lexical_backend = resolve_lexical_backend(
+            os.environ.get(LEXICAL_BACKEND_ENV)
+        )
         self.scope_weights = resolve_scope_weights(scope_weights)
         # #46: the scanner port stays optional; ``None`` is the deny-unknown
         # adapter, so a deployment that configures nothing quarantines.
@@ -1508,6 +1516,26 @@ class App:
             self._scope_weights_raw = raw
         return self.scope_weights
 
+    def _lexical_scores(
+        self, tenant_id: str, query: str, pool: Sequence[Memory]
+    ) -> Optional[Dict[str, float]]:
+        """Per-memory lexical scores from the repository when ``fts`` is on.
+
+        ``None`` on the default Python path keeps ``rank_candidates`` on its
+        reference BM25 exactly as before. With ``fts`` the whole pool is
+        searched (never a smaller default cap), so a pool wider than 32 keeps
+        its complete lexical table in RRF.
+        """
+
+        if self.lexical_backend != LEXICAL_FTS:
+            return None
+        if not pool:
+            return {}
+        rows = self.repo.lexical_search(
+            tenant_id, query, limit=max(32, len(pool))
+        )
+        return {str(row["memory_id"]): float(row["score"]) for row in rows}
+
     def _retrieve_memories(
         self,
         character_id: str,
@@ -1657,6 +1685,7 @@ class App:
                 # port falls back to fusion order on any failure.
                 rerank=self.reranker,
                 mmr_lambda=self.mmr_lambda,
+                lexical_scores=self._lexical_scores(tenant_id, text, pool),
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -3664,6 +3693,7 @@ class App:
             scope_weights=self._retrieval_scope_weights(),
             rerank=self.reranker,
             mmr_lambda=self.mmr_lambda,
+            lexical_scores=self._lexical_scores(tenant_id, text, pool),
         )
         return {
             "as_of": instant,

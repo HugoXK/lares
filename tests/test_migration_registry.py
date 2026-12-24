@@ -65,6 +65,7 @@ PINNED_DIGESTS = {
     39: "71518b957d1e2697b948c600c9978ef625ad4150fdad84ac69c13534751b73ab",
     40: "367c87ba8624a40bf889a4d2d61ab926a0518fe22bd34aa6b64fdad468d1ef9a",
     41: "c48ab26b1d3c3b34c2aae83f216531358e709a6a110589747dd3a1420b4c56e7",
+    42: "247f8034e6ebf31f5f7fc408b47b649fe3dc7f4e85d4ae242a21fb1951f99d0f",
 }
 
 # The Postgres ladder is not a textual clone: v1 has no counterpart, so a step
@@ -111,6 +112,7 @@ PINNED_POSTGRES_DIGESTS = {
     39: "78b791a4e43b858d7f1effe67dbf212a5f8e120ae87c8059d04de14414bdd762",
     40: "12b904b7bb233fcd27eca2dbbbfe4256cbc8b67bb4f18b41325cd5972e7ba452",
     41: "b43b42849320b70dd50b1f293100dfce3ddd346331a36089211249f3fe96395b",
+    42: "27959fb5cd55933dfa668c0fec4898fff9be55bec21f59f44188b7926ffae208",
 }
 
 
@@ -167,7 +169,7 @@ class RegistryShapeTests(unittest.TestCase):
             [
                 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
                 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-                39, 40, 41,
+                39, 40, 41, 42,
             ],
             "v1 (core schema) has no Postgres step",
         )
@@ -209,6 +211,7 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 39, "name": "persona experiments and exposure ledger"},
                 {"version": 40, "name": "scene cast"},
                 {"version": 41, "name": "cascading turn traces"},
+                {"version": 42, "name": "lexical memory search backend"},
             ],
         )
         self.assertEqual(pending_migrations(()), [
@@ -936,7 +939,7 @@ CREATE INDEX idx_turn_traces_trace
                     ("loose:1", None, "c" * 32),
                 ],
             )
-            connection.execute("DELETE FROM schema_migrations WHERE version = 41")
+            connection.execute("DELETE FROM schema_migrations WHERE version >= 41")
             connection.commit()
             connection.close()
 
@@ -964,7 +967,7 @@ CREATE INDEX idx_turn_traces_trace
 
             # Replaying v41 on an already-cascading table is a no-op for data.
             connection = sqlite3.connect(path)
-            connection.execute("DELETE FROM schema_migrations WHERE version = 41")
+            connection.execute("DELETE FROM schema_migrations WHERE version >= 41")
             connection.commit()
             connection.close()
             replayed = SqliteRepository(path)
