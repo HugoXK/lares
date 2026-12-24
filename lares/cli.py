@@ -3706,6 +3706,82 @@ SCAN_CAP_NOTE = "note: scan cap reached; narrow the window with --since"
 DECISION_SCAN_LIMIT = 5000
 
 
+def _audit_world(args: argparse.Namespace) -> int:
+    """List world_knowledge decisions for one world, newest first (#881).
+
+    Only the resolved tenant's decision records are read. Matching parses the
+    stored ``inputs.world_id`` as a comma-joined set, so multi-world decisions
+    are listed by each member world; legacy rows without the field are skipped.
+    """
+
+    from .config import Config
+    from .decision import DECISION_EVENT_TYPE
+    from .factory import build_repository
+
+    tenant = (args.tenant or os.environ.get("LARES_TENANT_ID") or "default").strip() or "default"
+    limit = max(0, int(args.limit))
+    repository = build_repository(Config.from_env())
+    try:
+        events = repository.list_events(
+            event_type=DECISION_EVENT_TYPE, limit=max(limit, DECISION_SCAN_LIMIT)
+        ) if limit else []
+    finally:
+        repository.close()
+
+    rows: List[Dict[str, Any]] = []
+    for event in events:
+        payload = event.get("payload") or {}
+        inputs = payload.get("inputs")
+        if payload.get("action") != "world_knowledge" or payload.get("tenant_id") != tenant:
+            continue
+        if not isinstance(inputs, dict):
+            continue
+        raw_world = inputs.get("world_id")
+        world_ids = (
+            {part.strip() for part in raw_world.split(",") if part.strip()}
+            if isinstance(raw_world, str) else set()
+        )
+        if args.world_id not in world_ids:
+            continue
+        scores = payload.get("scores") or {}
+        rows.append({
+            "created_at": payload.get("created_at"),
+            "decision_id": payload.get("decision_id"),
+            "outcome": payload.get("outcome"),
+            "character_id": inputs.get("character_id") or payload.get("subject"),
+            "conversation_id": inputs.get("conversation_id") or event.get("session_id"),
+            "candidate_count": scores.get("candidate_count", 0),
+            "selected_count": scores.get("selected_count", 0),
+            "selected_tokens": scores.get("selected_tokens", 0),
+            "dropped_count": scores.get("dropped_count", 0),
+            "rejected_count": scores.get("rejected_count", 0),
+        })
+        if len(rows) >= limit:
+            break
+
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print("world decisions: {}  world={}  tenant={}".format(len(rows), args.world_id, tenant))
+    if not rows:
+        print("[]")
+        return 0
+    for row in rows:
+        print(
+            "{}  {}  outcome={}  character={}  conversation={}  "
+            "candidate_count={:g}  selected_count={:g}  selected_tokens={:g}  "
+            "dropped_count={:g}  rejected_count={:g}".format(
+                _format_stamp(float(row["created_at"] or 0.0)),
+                row["decision_id"], row["outcome"],
+                row["character_id"] or "-", row["conversation_id"] or "-",
+                float(row["candidate_count"] or 0), float(row["selected_count"] or 0),
+                float(row["selected_tokens"] or 0), float(row["dropped_count"] or 0),
+                float(row["rejected_count"] or 0),
+            )
+        )
+    return 0
+
+
 def _audit_decisions(args: argparse.Namespace) -> int:
     """Print the decision journal: one line per record, or the payloads.
 
@@ -6245,6 +6321,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_decisions_parser.add_argument("--json", action="store_true")
 
+    audit_world_parser = audit_sub.add_parser(
+        "world", help="world_knowledge decisions for one world, newest first"
+    )
+    audit_world_parser.add_argument("--id", dest="world_id", required=True, help="world id")
+    audit_world_parser.add_argument(
+        "--tenant", default=None,
+        help="tenant whose decisions to read (default: LARES_TENANT_ID or default)",
+    )
+    audit_world_parser.add_argument("--limit", type=int, default=100)
+    audit_world_parser.add_argument("--json", action="store_true")
+
     audit_embeddings_parser = audit_sub.add_parser(
         "embeddings",
         help="embedding index mode, dims, model, coverage and recall",
@@ -7432,6 +7519,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "decisions":
             return _audit_decisions(args)
+
+        if args.action == "world":
+            return _audit_world(args)
 
         if args.action == "mcp":
             return _audit_mcp(args)

@@ -743,6 +743,29 @@ def safety_refusal_inputs(
     }
 
 
+class _InputsDecision:
+    """A decision whose stored payload also carries its inputs (#881).
+
+    ``DecisionRecord.to_document`` stays at its 13-key contract and stores only
+    ``inputs_hash``; the world audit filters on ``inputs.world_id``, and no
+    world_knowledge input holds user content, so this adds ``inputs`` for that
+    action while still using ``record_decision`` and its failure accounting.
+    """
+
+    def __init__(self, record: DecisionRecord, inputs: Mapping[str, Any]) -> None:
+        self._record = record
+        self._inputs = inputs
+
+    def validated(self) -> "_InputsDecision":
+        self._record.validated()
+        return self
+
+    def to_document(self) -> Dict[str, Any]:
+        document = self._record.to_document()
+        document["inputs"] = dict(self._inputs)
+        return document
+
+
 LOGGER = logging.getLogger("lares.service")
 
 # #47: existing event types whose payload already carries ids and metadata,
@@ -4361,6 +4384,7 @@ class App:
         ).hexdigest()
         header_cost = world_fact_header_cost()
         selected: List[Dict[str, str]] = []
+        selected_worlds = set()
         used, dropped, rejected = 0, 0, 0
         for row in rows:
             fact_id = str(row.get("id") or "")
@@ -4378,21 +4402,24 @@ class App:
                 dropped += 1
                 continue
             selected.append({"id": fact_id, "text": text})
+            selected_worlds.add(str(row.get("world_id") or ""))
             used += cost + overhead
         spec.world_facts = selected
         selected_tokens = used
         collector = current_collector()
+        inputs = {
+            "script": "world_knowledge", "character_id": character_id,
+            "conversation_id": conversation_id, "as_of": float(now),
+            "token_budget": self.world_fact_max_tokens,
+            "candidates_hash": candidates_hash,
+            "world_id": ",".join(sorted(w for w in selected_worlds if w)),
+        }
         decision = DecisionRecord.build(
             tenant_id=str(getattr(collector, "tenant_id", None) or tenant_id or "default"),
             actor="system",
             action="world_knowledge",
             subject=character_id,
-            inputs={
-                "script": "world_knowledge", "character_id": character_id,
-                "conversation_id": conversation_id, "as_of": float(now),
-                "token_budget": self.world_fact_max_tokens,
-                "candidates_hash": candidates_hash,
-            },
+            inputs=inputs,
             policy_version=self.policy_version,
             model_version=self.model_version,
             scores={
@@ -4406,7 +4433,10 @@ class App:
             trace_id=getattr(collector, "trace_id", None) or new_request_id(),
             created_at=self.now(),
         )
-        record_decision(self.repo, decision, session_id=conversation_id)
+        record_decision(
+            self.repo, _InputsDecision(decision, inputs),
+            session_id=conversation_id,
+        )
         return selected
 
     @staticmethod
