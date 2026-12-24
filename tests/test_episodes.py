@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from lares import cli
 from lares.episodes import (
@@ -470,6 +470,32 @@ class EpisodeSummaryTests(unittest.TestCase):
 
 
 class EpisodeCliTests(unittest.TestCase):
+    def _run(self, url, *argv, env=None):
+        out, err = io.StringIO(), io.StringIO()
+        overrides = {"LARES_DATABASE_URL": url, **(env or {})}
+        with patch.dict(os.environ, overrides, clear=False), patch(
+            "lares.factory.build_app", side_effect=AssertionError("build_app")
+        ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def _seed(self, database, conversation_id="conv_episodes", relic=True):
+        repo = SqliteRepository(database)
+        repo.create_conversation({"id": conversation_id, "character_id": "lar_cli", "tenant_id": "default"})
+        for number in (1, 2):
+            msg = message(f"{conversation_id}-m{number}", number,
+                          "user" if number % 2 else "assistant", "I like tea.",
+                          BASE + number * 60)
+            msg["conversation_id"] = conversation_id
+            repo.append_message(msg)
+        if relic:
+            from lares.memory import new_memory
+            repo.save_memory(new_memory(
+                "preference", "The keeper likes tea.", created_at=BASE + 60,
+                source_id=f"{conversation_id}-m1", source_turn=1,
+                meta={"character_id": "lar_cli", "user_id": "keeper"}))
+        return repo
+
     def test_rebuild_and_list_read_back_from_the_tables(self):
         with tempfile.TemporaryDirectory() as tmp:
             database = os.path.join(tmp, "lares.db")
@@ -578,6 +604,88 @@ class EpisodeCliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("stale:", stale.getvalue())
             self.assertNotIn("The keeper likes tea.", stale.getvalue())
+
+    def test_audit_episodes_json_reports_health_and_staleness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "lares.db")
+            url = "sqlite:///" + db
+            self._seed(db).close()
+            code, out, err = self._run(
+                url, "episodes", "rebuild", "--conversation", "conv_episodes",
+                "--character", "lar_cli", "--json")
+            self.assertEqual((code, err), (0, ""))
+            code, out, err = self._run(
+                url, "audit", "episodes", "--tenant", "default", "--json")
+            self.assertEqual((code, err), (0, ""))
+            report = json.loads(out)
+            self.assertEqual(report["totals"], {"conversations": 1, "episodes": 1, "stale": 0, "missing_summary": 0})
+            conv, row = report["conversations"][0], report["conversations"][0]["rows"][0]
+            self.assertEqual((conv["conversation_id"], conv["episodes"], conv["stale"]), ("conv_episodes", 1, 0))
+            self.assertEqual((row["ordinal"], row["turn_start"], row["turn_end"], row["boundary_reason"], row["stale"], row["has_summary"]), (0, 1, 2, "conversation_start", False, True))
+            self.assertEqual(row["summary_source"]["turns"], [1])
+            self.assertEqual(set(row["summary_source"]), {"turns", "relic_ids", "dropped"})
+            repo = SqliteRepository(db)
+            saved = repo.list_memories("lar_cli", "main", include_all=True)[0]
+            saved.status = "superseded"
+            repo.save_memory(saved)
+            repo.close()
+            code, out, err = self._run(url, "audit", "episodes", "--json")
+            report = json.loads(out)
+            conv, row = report["conversations"][0], report["conversations"][0]["rows"][0]
+            self.assertEqual((report["totals"]["stale"], report["totals"]["missing_summary"], conv["stale"], row["stale"], row["has_summary"]), (1, 0, 1, True, False))
+            code, out, err = self._run(url, "audit", "episodes")
+            self.assertIn("stale: run 'lares episodes rebuild --conversation conv_episodes'", out)
+
+    def test_audit_episodes_reports_missing_and_empty_conversations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "lares.db")
+            url = "sqlite:///" + db
+            for cid, relic in (("conv_no_rows", False), ("conv_episodes", True), ("conv_missing", False)):
+                self._seed(db, cid, relic=relic).close()
+            code, out, err = self._run(
+                url, "episodes", "rebuild", "--conversation", "conv_missing",
+                "--character", "lar_cli", env={"LARES_EPISODES": "0"})
+            self.assertEqual((code, err), (0, ""))
+            code, out, err = self._run(url, "audit", "episodes", "--tenant", "default", "--json")
+            report = json.loads(out)
+            self.assertEqual([c["conversation_id"] for c in report["conversations"]], ["conv_episodes", "conv_missing", "conv_no_rows"])
+            by_id = {c["conversation_id"]: c for c in report["conversations"]}
+            self.assertEqual((by_id["conv_no_rows"]["episodes"], by_id["conv_no_rows"]["missing_summary"]), (0, 0))
+            missing = by_id["conv_missing"]
+            self.assertEqual((missing["episodes"], missing["stale"], missing["missing_summary"], missing["rows"][0]["stale"], missing["rows"][0]["has_summary"]), (1, 0, 1, False, False))
+            self.assertEqual(report["totals"], {"conversations": 3, "episodes": 1, "stale": 0, "missing_summary": 1})
+            code, out, err = self._run(url, "audit", "episodes", "--tenant", "other", "--json")
+            self.assertEqual((json.loads(out)["conversations"], json.loads(out)["totals"]), ([], {"conversations": 0, "episodes": 0, "stale": 0, "missing_summary": 0}))
+            code, out, err = self._run(url, "audit", "episodes", "--tenant", "other")
+            self.assertEqual(out, "audit episodes: 0 conversation(s), 0 episode(s), 0 stale, 0 missing\n")
+
+    def test_audit_episodes_unknown_conversation_and_closed_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "lares.db")
+            url = "sqlite:///" + db
+            self._seed(db).close()
+            tracked = MagicMock(wraps=SqliteRepository(db))
+            with patch("lares.factory.build_repository", return_value=tracked):
+                result = self._run(url, "audit", "episodes", "--conversation", "nope")
+            self.assertEqual(result, (2, "", "error: conversation not found\n"))
+            tracked.close.assert_called_once_with()
+
+    def test_audit_episodes_human_output_and_closed_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "lares.db")
+            url = "sqlite:///" + db
+            self._seed(db).close()
+            code, out, err = self._run(url, "episodes", "rebuild", "--conversation", "conv_episodes", "--character", "lar_cli")
+            self.assertEqual((code, err), (0, ""))
+            tracked = MagicMock(wraps=SqliteRepository(db))
+            with patch("lares.factory.build_repository", return_value=tracked):
+                code, out, err = self._run(url, "audit", "episodes", "--tenant", "default")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("audit episodes: 1 conversation(s), 1 episode(s), 0 stale, 0 missing", out)
+            self.assertIn("  conv_episodes: 1 episode(s), 0 stale, 0 missing", out)
+            self.assertIn("    #0 turns 1-2 conversation_start fresh", out)
+            self.assertNotIn("stale: run", out)
+            tracked.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

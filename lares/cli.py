@@ -2750,6 +2750,87 @@ def _audit_replay(args: argparse.Namespace) -> int:
     return replay_audit_exit(report)
 
 
+def _audit_episodes(args: argparse.Namespace) -> int:
+    """Report episode health, staleness and missing summaries for a tenant."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .service import App
+
+    repository = build_repository(Config.from_env())
+    try:
+        app = App(repository=repository)
+        if args.conversation is not None:
+            found = repository.get_conversation(
+                args.conversation, tenant_id=args.tenant)
+            if found is None:
+                print("error: conversation not found", file=sys.stderr)
+                return 2
+            conversations = [found]
+        else:
+            conversations = repository.list_conversations(tenant_id=args.tenant)
+        result = []
+        for conv in sorted(conversations, key=lambda item: item["id"]):
+            rows = []
+            for row in app.episode_summaries(conv["id"], tenant_id=args.tenant):
+                entry = {
+                    "ordinal": int(row["ordinal"]),
+                    "turn_start": int(row["turn_start"]),
+                    "turn_end": int(row["turn_end"]),
+                    "boundary_reason": row["boundary_reason"],
+                    "stale": bool(row.get("stale")),
+                    "has_summary": row.get("summary") is not None,
+                }
+                source = (row.get("meta") or {}).get("summary_source")
+                if isinstance(source, dict):
+                    entry["summary_source"] = dict(source)
+                rows.append(entry)
+            result.append({
+                "conversation_id": conv["id"],
+                "episodes": len(rows),
+                "stale": sum(row["stale"] for row in rows),
+                "missing_summary": sum(
+                    not row["has_summary"] and not row["stale"]
+                    for row in rows
+                ),
+                "rows": rows,
+            })
+        totals = {
+            key: sum(item[key] for item in result)
+            for key in ("episodes", "stale", "missing_summary")
+        }
+        totals["conversations"] = len(result)
+        report = {"conversations": result, "totals": totals}
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    lines = [
+        "audit episodes: {conversations} conversation(s), {episodes} "
+        "episode(s), {stale} stale, {missing_summary} missing".format(**totals)
+    ]
+    for conv in result:
+        lines.append(
+            "  {conversation_id}: {episodes} episode(s), {stale} stale, "
+            "{missing_summary} missing".format(**conv))
+        for row in conv["rows"]:
+            state = (
+                "stale" if row["stale"]
+                else ("fresh" if row["has_summary"] else "missing")
+            )
+            lines.append("    #{} turns {}-{} {} {}".format(
+                row["ordinal"], row["turn_start"], row["turn_end"],
+                row["boundary_reason"], state))
+    for conv in result:
+        if conv["stale"]:
+            lines.append(
+                "stale: run 'lares episodes rebuild --conversation {}'".format(
+                    conv["conversation_id"]))
+    print("\n".join(lines))
+    return 0
+
+
 def _audit_writes(args: argparse.Namespace) -> int:
     """Answer "why was this written / why was it dropped" from the table."""
 
@@ -6360,6 +6441,12 @@ def build_parser() -> argparse.ArgumentParser:
     audit_writes_parser.add_argument("--memory", default=None)
     audit_writes_parser.add_argument("--limit", type=int, default=200)
     audit_writes_parser.add_argument("--json", action="store_true")
+    audit_episodes_parser = audit_sub.add_parser(
+        "episodes", help="episode health, staleness and missing summaries"
+    )
+    audit_episodes_parser.add_argument("--conversation", default=None)
+    audit_episodes_parser.add_argument("--tenant", default=None)
+    audit_episodes_parser.add_argument("--json", action="store_true")
 
     episodes_parser = subparsers.add_parser(
         "episodes", help="read or rebuild deterministic episode boundaries"
@@ -7442,6 +7529,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_jobs(args)
         if args.action == "writes":
             return _audit_writes(args)
+        if args.action == "episodes":
+            return _audit_episodes(args)
 
         if args.action == "memory":
             return _audit_memory(args)
