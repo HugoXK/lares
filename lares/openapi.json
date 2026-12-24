@@ -1630,6 +1630,216 @@
         }
       }
     },
+    "/v1/inbox": {
+      "get": {
+        "tags": [
+          "proactive"
+        ],
+        "summary": "List the user's proactive inbox",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "unread",
+                "read",
+                "dismissed",
+                "snoozed",
+                "started"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of inbox items",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/InboxItem"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{id}/read": {
+      "post": {
+        "tags": [
+          "proactive"
+        ],
+        "summary": "Mark an inbox item read",
+        "description": "Idempotent: reading a read item leaves read_at unchanged. A dismissed or started item is refused with 409.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated inbox item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "invalid_state: the item is dismissed or started"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{id}/dismiss": {
+      "post": {
+        "tags": [
+          "proactive"
+        ],
+        "summary": "Dismiss an inbox item",
+        "description": "Idempotent: dismissing a dismissed item leaves dismissed_at unchanged. A started item is refused with 409.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated inbox item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "invalid_state: the item is started"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{id}/snooze": {
+      "post": {
+        "tags": [
+          "proactive"
+        ],
+        "summary": "Snooze an inbox item until an instant",
+        "description": "until must be a finite number of epoch seconds after now. A dismissed or started item is refused with 409.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "until"
+                ],
+                "properties": {
+                  "until": {
+                    "type": "number",
+                    "description": "Epoch seconds when the item should reappear; must be after now."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated inbox item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "invalid_state: the item is dismissed or started"
+          }
+        }
+      }
+    },
     "/v1/events": {
       "get": {
         "tags": [
@@ -3668,6 +3878,63 @@
               "active",
               "superseded",
               "tombstoned"
+            ]
+          }
+        }
+      },
+      "InboxItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "decision_id",
+          "tenant_id",
+          "user_id",
+          "character_id",
+          "created_at",
+          "read_at",
+          "dismissed_at",
+          "snoozed_until",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "character_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "number"
+          },
+          "read_at": {
+            "type": "number",
+            "nullable": true
+          },
+          "dismissed_at": {
+            "type": "number",
+            "nullable": true
+          },
+          "snoozed_until": {
+            "type": "number",
+            "nullable": true
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "unread",
+              "read",
+              "dismissed",
+              "snoozed",
+              "started"
             ]
           }
         }

@@ -17,6 +17,7 @@ from lares.app import App
 from lares.auth import sign_session
 from lares.config import Config
 from lares.observability import Metrics
+from lares.repository import INBOX_STATES
 from lares.server import LaresServer
 from lares.service import PUBLIC_CITATION_FIELDS
 
@@ -445,6 +446,347 @@ class ServerTests(unittest.TestCase):
                 "GET", "/v1/memories/do-not-remember", headers=headers
             )[1]["count"],
             0,
+        )
+
+
+    # ------------------------------------------------------------------ inbox
+    def _seed_inbox_item(self, decision_id, **fields):
+        item = {
+            "decision_id": decision_id,
+            "tenant_id": "default",
+            "user_id": "local",
+            "character_id": self.character["id"],
+        }
+        item.update(fields)
+        return self.server.app.repo.save_inbox_item(item)
+
+    def test_inbox_list_hides_state_filters_and_paginates(self):
+        live_snooze = time.time() + 3600
+        self._seed_inbox_item(
+            "dec_1", id="inb_1", created_at=1001.0
+        )
+        self._seed_inbox_item(
+            "dec_2",
+            id="inb_2",
+            created_at=1002.0,
+            state="read",
+            read_at=1002.5,
+        )
+        self._seed_inbox_item(
+            "dec_3",
+            id="inb_3",
+            created_at=1003.0,
+            state="snoozed",
+            snoozed_until=live_snooze,
+        )
+        self._seed_inbox_item(
+            "dec_4",
+            id="inb_4",
+            created_at=1004.0,
+            state="snoozed",
+            snoozed_until=1.0,
+        )
+        self._seed_inbox_item(
+            "dec_5",
+            id="inb_5",
+            created_at=1005.0,
+            state="dismissed",
+            dismissed_at=1005.0,
+        )
+        self._seed_inbox_item("dec_6", id="inb_6", created_at=1006.0)
+        self._seed_inbox_item(
+            "dec_other_user",
+            id="inb_ou",
+            user_id="other",
+            created_at=2001.0,
+        )
+        self._seed_inbox_item(
+            "dec_other_tenant",
+            id="inb_ot",
+            tenant_id="other",
+            created_at=2002.0,
+        )
+
+        status, payload = self._request("GET", "/v1/inbox")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["id"] for item in payload["items"]],
+            ["inb_6", "inb_4", "inb_2", "inb_1"],
+        )
+        self.assertIsNone(payload["next_cursor"])
+        self.assertEqual(
+            set(payload["items"][0]),
+            {
+                "id",
+                "decision_id",
+                "tenant_id",
+                "user_id",
+                "character_id",
+                "created_at",
+                "read_at",
+                "dismissed_at",
+                "snoozed_until",
+                "state",
+            },
+        )
+
+        status, snoozed = self._request("GET", "/v1/inbox?state=snoozed")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["id"] for item in snoozed["items"]], ["inb_4", "inb_3"]
+        )
+        status, dismissed = self._request("GET", "/v1/inbox?state=dismissed")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in dismissed["items"]], ["inb_5"])
+        status, read = self._request("GET", "/v1/inbox?state=read")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in read["items"]], ["inb_2"])
+
+        status, bad = self._request("GET", "/v1/inbox?state=archived")
+        self.assertEqual(status, 400)
+        self.assertEqual(bad["error"]["code"], "bad_request")
+
+        seen = []
+        cursor = None
+        for _ in range(10):
+            path = "/v1/inbox?limit=1"
+            if cursor is not None:
+                path += "&cursor=" + cursor
+            status, page = self._request("GET", path)
+            self.assertEqual(status, 200)
+            self.assertLessEqual(len(page["items"]), 1)
+            seen.extend(item["id"] for item in page["items"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual(seen, ["inb_6", "inb_4", "inb_2", "inb_1"])
+
+    def test_inbox_transitions_are_scoped_idempotent_and_state_checked(self):
+        unread = self._seed_inbox_item("dec_u", id="inb_u", created_at=1001.0)
+        snoozed = self._seed_inbox_item(
+            "dec_z", id="inb_z", created_at=1002.0
+        )
+        dismissed = self._seed_inbox_item(
+            "dec_d",
+            id="inb_d",
+            created_at=1003.0,
+            state="dismissed",
+            dismissed_at=1003.0,
+        )
+        started = self._seed_inbox_item(
+            "dec_s", id="inb_s", created_at=1004.0, state="started"
+        )
+        foreign_user = self._seed_inbox_item(
+            "dec_fu", id="inb_fu", user_id="other", created_at=1005.0
+        )
+        foreign_tenant = self._seed_inbox_item(
+            "dec_ft", id="inb_ft", tenant_id="other", created_at=1006.0
+        )
+
+        status, item = self._request(
+            "POST", f"/v1/inbox/{unread['id']}/read"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(item["state"], "read")
+        self.assertIsInstance(item["read_at"], (int, float))
+        first_read_at = item["read_at"]
+        status, again = self._request(
+            "POST", f"/v1/inbox/{unread['id']}/read"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(again["read_at"], first_read_at)
+
+        for item in (dismissed, started):
+            status, payload = self._request(
+                "POST", f"/v1/inbox/{item['id']}/read"
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"]["code"], "invalid_state")
+
+        status, item = self._request(
+            "POST", f"/v1/inbox/{unread['id']}/dismiss"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(item["state"], "dismissed")
+        self.assertIsInstance(item["dismissed_at"], (int, float))
+        first_dismissed_at = item["dismissed_at"]
+        status, again = self._request(
+            "POST", f"/v1/inbox/{unread['id']}/dismiss"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(again["dismissed_at"], first_dismissed_at)
+        status, default_list = self._request("GET", "/v1/inbox")
+        self.assertNotIn(
+            unread["id"], [row["id"] for row in default_list["items"]]
+        )
+        status, dismissed_list = self._request(
+            "GET", "/v1/inbox?state=dismissed"
+        )
+        self.assertIn(
+            unread["id"], [row["id"] for row in dismissed_list["items"]]
+        )
+        status, payload = self._request(
+            "POST", f"/v1/inbox/{started['id']}/dismiss"
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "invalid_state")
+
+        until = time.time() + 3600
+        status, item = self._request(
+            "POST", f"/v1/inbox/{snoozed['id']}/snooze", {"until": until}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(item["state"], "snoozed")
+        self.assertAlmostEqual(item["snoozed_until"], until, places=3)
+        status, default_list = self._request("GET", "/v1/inbox")
+        self.assertNotIn(
+            snoozed["id"], [row["id"] for row in default_list["items"]]
+        )
+        status, snoozed_list = self._request("GET", "/v1/inbox?state=snoozed")
+        self.assertIn(
+            snoozed["id"], [row["id"] for row in snoozed_list["items"]]
+        )
+        for item in (dismissed, started):
+            status, payload = self._request(
+                "POST",
+                f"/v1/inbox/{item['id']}/snooze",
+                {"until": until},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"]["code"], "invalid_state")
+
+        for item in (foreign_user, foreign_tenant):
+            for action, body in (
+                ("read", None),
+                ("dismiss", None),
+                ("snooze", {"until": until}),
+            ):
+                status, payload = self._request(
+                    "POST", f"/v1/inbox/{item['id']}/{action}", body
+                )
+                self.assertEqual(status, 404)
+                self.assertEqual(payload["error"]["code"], "not_found")
+                self.assertEqual(
+                    payload["error"]["message"], "inbox item not found"
+                )
+            self.assertEqual(
+                self.server.app.repo.get_inbox_item(item["id"])["state"],
+                "unread",
+            )
+
+        for action, body in (
+            ("read", None),
+            ("dismiss", None),
+            ("snooze", {"until": until}),
+        ):
+            status, payload = self._request(
+                "POST", f"/v1/inbox/inb_missing/{action}", body
+            )
+            self.assertEqual(status, 404)
+            self.assertEqual(payload["error"]["code"], "not_found")
+
+    def test_inbox_snooze_validates_until_after_scope(self):
+        item = self._seed_inbox_item("dec_v", id="inb_v", created_at=1001.0)
+        malformed = [
+            None,
+            {},
+            {"until": "123"},
+            {"until": True},
+            {"until": [123]},
+            [1],
+        ]
+        for body in malformed:
+            status, payload = self._request(
+                "POST", f"/v1/inbox/{item['id']}/snooze", body
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(payload["error"]["code"], "bad_request")
+            self.assertEqual(
+                payload["error"]["message"],
+                "until must be a finite number of epoch seconds",
+            )
+        status, payload = self._request(
+            "POST", f"/v1/inbox/{item['id']}/snooze", {"until": 1}
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "bad_request")
+        self.assertEqual(payload["error"]["message"], "until must be after now")
+
+        status, payload = self._request(
+            "POST", "/v1/inbox/inb_missing/snooze", {"until": "bad"}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"]["code"], "not_found")
+        self.assertEqual(
+            self.server.app.repo.get_inbox_item(item["id"])["state"], "unread"
+        )
+
+    def test_inbox_routes_require_a_principal_subject(self):
+        principal = {
+            "sub": "",
+            "mode": "static",
+            "tenant_id": "default",
+            "roles": ["admin"],
+        }
+        with mock.patch.object(
+            self.server.app, "_authenticate", return_value=principal
+        ):
+            for method, path, body in (
+                ("GET", "/v1/inbox", None),
+                ("POST", "/v1/inbox/inb_x/read", None),
+                ("POST", "/v1/inbox/inb_x/dismiss", None),
+                ("POST", "/v1/inbox/inb_x/snooze", {"until": 1}),
+            ):
+                status, payload = self.server.app.dispatch(
+                    method, path, body=body
+                )
+                self.assertEqual(status, 401)
+                self.assertEqual(payload["error"]["code"], "unauthorized")
+
+    def test_openapi_documents_inbox_routes_and_item_schema(self):
+        status, spec = self._request("GET", "/openapi.json")
+        self.assertEqual(status, 200)
+        paths = spec["paths"]
+        self.assertIn("get", paths["/v1/inbox"])
+        for action in ("read", "dismiss", "snooze"):
+            path = f"/v1/inbox/{{id}}/{action}"
+            self.assertIn(path, paths)
+            self.assertIn("post", paths[path])
+            parameters = paths[path]["post"]["parameters"]
+            self.assertEqual(
+                [(p["name"], p["in"], p["required"]) for p in parameters],
+                [("id", "path", True)],
+            )
+        params = {
+            p["name"]: p for p in paths["/v1/inbox"]["get"]["parameters"]
+        }
+        self.assertEqual(
+            params["state"]["schema"]["enum"], list(INBOX_STATES)
+        )
+        self.assertEqual(params["limit"]["schema"]["type"], "integer")
+        self.assertEqual(params["cursor"]["schema"]["type"], "string")
+        snooze_body = paths["/v1/inbox/{id}/snooze"]["post"]["requestBody"]
+        snooze_schema = snooze_body["content"]["application/json"]["schema"]
+        self.assertEqual(snooze_schema["required"], ["until"])
+        self.assertEqual(snooze_schema["properties"]["until"]["type"], "number")
+        schema = spec["components"]["schemas"]["InboxItem"]
+        self.assertEqual(
+            set(schema["properties"]),
+            {
+                "id",
+                "decision_id",
+                "tenant_id",
+                "user_id",
+                "character_id",
+                "created_at",
+                "read_at",
+                "dismissed_at",
+                "snoozed_until",
+                "state",
+            },
+        )
+        self.assertEqual(
+            schema["properties"]["state"]["enum"], list(INBOX_STATES)
         )
 
 

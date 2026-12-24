@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -254,6 +255,7 @@ from .relationships import (
     relationship_view,
 )
 from .repository import (
+    INBOX_STATES,
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
     PersonaExperimentConflict,
@@ -573,6 +575,10 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "worlds", "{world_id}", "facts"),
     ("v1", "proactive"),
     ("v1", "proactive", "decide"),
+    ("v1", "inbox"),
+    ("v1", "inbox", "{inbox_id}", "read"),
+    ("v1", "inbox", "{inbox_id}", "dismiss"),
+    ("v1", "inbox", "{inbox_id}", "snooze"),
     ("v1", "events"),
     ("v1", "billing", "subscribe"),
     ("v1", "billing", "coins"),
@@ -11057,6 +11063,104 @@ class App:
         self._require_character(character_id)
         return self.repo.list_proactive(character_id, limit)
 
+    # ---------------------------------------------------------------- inbox
+    @staticmethod
+    def _inbox_scope() -> Tuple[str, str]:
+        """The authenticated tenant and principal subject for inbox routes."""
+
+        user_id = str(current_principal().get("sub") or "")
+        if not user_id:
+            raise Unauthorized("an authenticated principal is required")
+        return current_tenant(), user_id
+
+    def _scoped_inbox_item(
+        self, inbox_id: str, tenant_id: str, user_id: str
+    ) -> Dict[str, Any]:
+        item = self.repo.get_inbox_item(
+            inbox_id, tenant_id=tenant_id, user_id=user_id
+        )
+        if item is None:
+            raise ApiError(404, "not_found", "inbox item not found")
+        return item
+
+    def list_inbox(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        tenant_id, user_id = self._inbox_scope()
+        state = query.get("state", [None])[0]
+        if state is not None and state not in INBOX_STATES:
+            raise ApiError(400, "bad_request", "invalid inbox state")
+        rows = self.repo.list_inbox_items(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            state=state,
+            now=self.now(),
+        )
+        items, next_cursor = paginate(
+            rows,
+            limit=self._query_int(query, "limit", 20),
+            cursor=query.get("cursor", [None])[0],
+            sort_key="inbox",
+            reverse=True,
+        )
+        return {"items": items, "next_cursor": next_cursor}
+
+    def read_inbox_item(self, inbox_id: str) -> Dict[str, Any]:
+        tenant_id, user_id = self._inbox_scope()
+        item = self._scoped_inbox_item(inbox_id, tenant_id, user_id)
+        if item["state"] == "read":
+            return item
+        if item["state"] in ("dismissed", "started"):
+            raise ApiError(
+                409,
+                "invalid_state",
+                f"cannot read an inbox item in state {item['state']}",
+            )
+        self.repo.mark_inbox_read(inbox_id, now=self.now())
+        return self._scoped_inbox_item(inbox_id, tenant_id, user_id)
+
+    def dismiss_inbox_item(self, inbox_id: str) -> Dict[str, Any]:
+        tenant_id, user_id = self._inbox_scope()
+        item = self._scoped_inbox_item(inbox_id, tenant_id, user_id)
+        if item["state"] == "dismissed":
+            return item
+        if item["state"] == "started":
+            raise ApiError(
+                409, "invalid_state", "cannot dismiss a started inbox item"
+            )
+        self.repo.dismiss_inbox_item(inbox_id, now=self.now())
+        return self._scoped_inbox_item(inbox_id, tenant_id, user_id)
+
+    def snooze_inbox_item(
+        self, inbox_id: str, body: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        tenant_id, user_id = self._inbox_scope()
+        item = self._scoped_inbox_item(inbox_id, tenant_id, user_id)
+        if item["state"] in ("dismissed", "started"):
+            raise ApiError(
+                409,
+                "invalid_state",
+                f"cannot snooze an inbox item in state {item['state']}",
+            )
+        until = body.get("until") if isinstance(body, dict) else None
+        if (
+            isinstance(until, bool)
+            or not isinstance(until, (int, float))
+            or not math.isfinite(float(until))
+        ):
+            raise ApiError(
+                400,
+                "bad_request",
+                "until must be a finite number of epoch seconds",
+            )
+        now = self.now()
+        until = float(until)
+        if until <= now:
+            raise ApiError(400, "bad_request", "until must be after now")
+        try:
+            self.repo.snooze_inbox_item(inbox_id, until, now=now)
+        except ValueError as error:
+            raise ApiError(400, "bad_request", str(error)) from error
+        return self._scoped_inbox_item(inbox_id, tenant_id, user_id)
+
     # -------------------------------------------------------------------- auth
     # Session issuance is an authorization boundary, not a public login form.
     # A caller must already be authenticated by a static operator token, a
@@ -13285,6 +13389,22 @@ class App:
                     reverse=True,
                 )
                 return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "GET" and parts == ["v1", "inbox"]:
+                return 200, self.list_inbox(query)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "inbox"]
+                and parts[3] in ("read", "dismiss", "snooze")
+            ):
+                inbox_id = unquote(parts[2])
+                if parts[3] == "read":
+                    return 200, self.read_inbox_item(inbox_id)
+                if parts[3] == "dismiss":
+                    return 200, self.dismiss_inbox_item(inbox_id)
+                return 200, self.snooze_inbox_item(inbox_id, body)
 
             if method == "GET" and parts == ["v1", "events"]:
                 session_id = query.get("session_id", [None])[0]

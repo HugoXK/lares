@@ -377,6 +377,54 @@ Decision history
 
 **Responses**: `200`
 
+## GET /v1/inbox
+
+List the user's proactive inbox
+
+**Parameters**
+
+- `state` in `query`
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `400`
+
+## POST /v1/inbox/{id}/read
+
+Mark an inbox item read
+
+Idempotent: reading a read item leaves read_at unchanged. A dismissed or started item is refused with 409.
+
+**Parameters**
+
+- `id` in `path` (required)
+
+**Responses**: `200`, `400`, `404`, `409`
+
+## POST /v1/inbox/{id}/dismiss
+
+Dismiss an inbox item
+
+Idempotent: dismissing a dismissed item leaves dismissed_at unchanged. A started item is refused with 409.
+
+**Parameters**
+
+- `id` in `path` (required)
+
+**Responses**: `200`, `400`, `404`, `409`
+
+## POST /v1/inbox/{id}/snooze
+
+Snooze an inbox item until an instant
+
+until must be a finite number of epoch seconds after now. A dismissed or started item is refused with 409.
+
+**Parameters**
+
+- `id` in `path` (required)
+
+**Responses**: `200`, `400`, `404`, `409`
+
 ## GET /v1/events
 
 Life-log events

@@ -174,6 +174,19 @@ class InProcessContractTests(unittest.TestCase):
             },
             tenant_id="default",
         )
+        # #886 P37b: the static token's principal is ``service`` in the
+        # default tenant; the inbox calls below walk read -> snooze -> dismiss
+        # on this one row so each transition is legal.
+        self.app.repo.save_inbox_item(
+            {
+                "id": "inb_sdk",
+                "decision_id": "dec_sdk",
+                "tenant_id": "default",
+                "user_id": "service",
+                "character_id": character_id,
+                "created_at": 1000.0,
+            }
+        )
         return {
             "get_health": lambda: c.get_health(),
             "get_ready": lambda: c.get_ready(),
@@ -277,6 +290,16 @@ class InProcessContractTests(unittest.TestCase):
             ),
             "get_proactive": lambda: c.get_proactive(character_id=character_id),
             "get_events": lambda: c.get_events(),
+            "get_inbox": lambda: c.get_inbox(),
+            "post_inbox_by_id_read": lambda: c.post_inbox_by_id_read(
+                id="inb_sdk"
+            ),
+            "post_inbox_by_id_snooze": lambda: c.post_inbox_by_id_snooze(
+                id="inb_sdk", body={"until": time.time() + 3600}
+            ),
+            "post_inbox_by_id_dismiss": lambda: c.post_inbox_by_id_dismiss(
+                id="inb_sdk"
+            ),
             "get_worlds_by_world_id_facts": lambda: c.get_worlds_by_world_id_facts(
                 world_id=world["id"]
             ),
