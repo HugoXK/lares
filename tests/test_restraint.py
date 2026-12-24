@@ -462,5 +462,155 @@ class AuditCliTests(unittest.TestCase):
             self.assertIn("error: --since", err)
 
 
+class ReportCliTests(unittest.TestCase):
+    def _seed(self, path, *, second_tenant=False):
+        repo = SqliteRepository(path)
+        base = dict(
+            tenant_id="t1",
+            user_id="u1",
+            character_id="c1",
+            context_json={"idle_hours": 30},
+            utility=0.71,
+            model_version="rules-v1",
+            created_at=1000.0,
+        )
+        d1 = repo.log_proactive_decision(dict(base, action="nudge"))
+        d2 = repo.log_proactive_decision(
+            dict(base, action="wait", utility=0.2)
+        )
+        d3 = repo.log_proactive_decision(
+            dict(base, action="nudge", created_at=1060.0)
+        )
+        repo.record_proactive_outcome(d1["id"], outcome="reply", latency=12.5)
+        repo.record_proactive_outcome(d2["id"], outcome="ignore", latency=4.0)
+        if second_tenant:
+            other = repo.log_proactive_decision(
+                dict(
+                    base,
+                    tenant_id="t2",
+                    user_id="u2",
+                    action="nudge",
+                    created_at=1100.0,
+                )
+            )
+            repo.record_proactive_outcome(
+                other["id"], outcome="reply", latency=1.0
+            )
+        return repo, d1, d2, d3
+
+    def _run(self, env, *argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(
+            stdout
+        ), contextlib.redirect_stderr(stderr):
+            code = main(["proactive", "report", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_report_json_matches_repository_and_human_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo, _, _, _ = self._seed(path)
+            expected = repo.proactive_ips_report(since=0.0)
+            repo.close()
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+
+            code, out, err = self._run(env, "--since", "0", "--json")
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            for key in (
+                "decisions",
+                "decided",
+                "pending",
+                "outcome_rate",
+                "ips",
+                "weights_version",
+                "outcomes",
+            ):
+                self.assertEqual(report[key], expected[key])
+            self.assertEqual(report["ips_ci"], list(expected["ips_ci"]))
+            self.assertEqual(report["since"], 0.0)
+            self.assertIsNone(report["until"])
+
+            code, out, err = self._run(env, "--since", "0")
+            self.assertEqual(code, 0, err)
+            self.assertIn(
+                "proactive report: 3 decisions, 2 decided, 1 pending", out
+            )
+            self.assertIn("realised outcome rate: 0.500", out)
+            self.assertIn("ips estimate: 0.500", out)
+            self.assertIn("ips ci: ", out)
+            self.assertIn("weights version: 1", out)
+            self.assertIn(
+                "outcomes: reply=1, ignore=1, mute=0, unsubscribe=0", out
+            )
+
+    def test_report_tenant_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo, _, _, _ = self._seed(path, second_tenant=True)
+            expected = repo.proactive_ips_report(since=0.0, tenant_id="t1")
+            repo.close()
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+
+            code, out, err = self._run(
+                env, "--since", "0", "--tenant", "t1", "--json"
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["decisions"], 3)
+            self.assertEqual(report["decided"], 2)
+            self.assertEqual(report["outcomes"]["reply"], 1)
+            self.assertEqual(report["decisions"], expected["decisions"])
+            self.assertEqual(report["ips"], expected["ips"])
+
+    def test_report_bounds_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo, _, _, _ = self._seed(path)
+            repo.close()
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+
+            code, out, err = self._run(
+                env,
+                "--since",
+                "1970-01-01",
+                "--until",
+                "2100-01-01",
+                "--json",
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["decisions"], 3)
+
+            code, out, err = self._run(env, "--until", "999", "--json")
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual(report["decisions"], 0)
+            self.assertEqual(report["decided"], 0)
+            self.assertEqual(report["pending"], 0)
+            self.assertEqual(report["outcome_rate"], 0.0)
+            self.assertEqual(report["ips"], 0.0)
+            self.assertEqual(report["ips_ci"], [0.0, 0.0])
+            self.assertEqual(sum(report["outcomes"].values()), 0)
+
+            code, out, err = self._run(env, "--since", "nan", "--json")
+            self.assertEqual(code, 2)
+            self.assertIn("error:", err)
+            self.assertNotIn("Traceback", err)
+
+            code, out, err = self._run(env, "--until", "nan", "--json")
+            self.assertEqual(code, 2)
+            self.assertIn("error:", err)
+            self.assertNotIn("Traceback", err)
+
+            code, out, err = self._run(
+                env, "--since", "1000", "--until", "1000", "--json"
+            )
+            self.assertEqual(code, 2)
+            self.assertIn(
+                "error: --until must be after --since", err
+            )
+            self.assertNotIn("Traceback", err)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

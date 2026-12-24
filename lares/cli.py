@@ -307,6 +307,8 @@ def _since_epoch(value: Optional[str]) -> Optional[float]:
 def proactive(args: argparse.Namespace) -> int:
     """Account for every recorded proactive candidate for one user."""
 
+    if getattr(args, "action", None) == "report":
+        return _proactive_report(args)
     if getattr(args, "action", None) != "audit":
         print(
             "usage: lares proactive audit --user <id> [--since] [--json]",
@@ -362,6 +364,61 @@ def proactive(args: argparse.Namespace) -> int:
             )
         )
     return 0
+
+
+def _proactive_report(args: argparse.Namespace) -> int:
+    """Print the off-policy evaluation report for the selected bounds."""
+
+    from .config import Config
+    from .factory import build_app
+
+    try:
+        since = _since_epoch(getattr(args, "since", None))
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    if since is None:
+        since = 0.0
+    try:
+        until = _since_epoch(getattr(args, "until", None))
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    if until is not None and until <= since:
+        print("error: --until must be after --since", file=sys.stderr)
+        return 2
+    app = build_app(Config.from_env())
+    try:
+        report = app.repo.proactive_ips_report(
+            since=since, until=until, tenant_id=getattr(args, "tenant", None)
+        )
+    finally:
+        close = getattr(app.repo, "close", None)
+        if close is not None:
+            close()
+    report["since"] = since
+    report["until"] = until
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    print(
+        "proactive report: %d decisions, %d decided, %d pending"
+        % (report["decisions"], report["decided"], report["pending"])
+    )
+    print("realised outcome rate: %.3f" % report["outcome_rate"])
+    print("ips estimate: %.3f" % report["ips"])
+    print("ips ci: %.3f..%.3f" % (report["ips_ci"][0], report["ips_ci"][1]))
+    print("weights version: %s" % report["weights_version"])
+    print(
+        "outcomes: "
+        + ", ".join(
+            "%s=%s" % (name, count)
+            for name, count in report["outcomes"].items()
+        )
+    )
+    return 0
+
+
 def _bench_memory(args: Optional[argparse.Namespace]) -> int:
     """``bench memory`` and ``bench --suite memory`` share one path.
 
@@ -5545,6 +5602,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="epoch seconds or an ISO date (YYYY-MM-DD); default: all recorded rows",
     )
     proactive_audit.add_argument("--json", action="store_true")
+    proactive_report = proactive_sub.add_parser(
+        "report", help="print the off-policy evaluation report"
+    )
+    proactive_report.add_argument(
+        "--since",
+        default=None,
+        help="epoch seconds or an ISO date (YYYY-MM-DD); default: all recorded rows",
+    )
+    proactive_report.add_argument(
+        "--until",
+        default=None,
+        help="epoch seconds or an ISO date (YYYY-MM-DD); default: no upper bound",
+    )
+    proactive_report.add_argument(
+        "--tenant",
+        default=None,
+        help="restrict the report to one tenant id",
+    )
+    proactive_report.add_argument("--json", action="store_true")
     db_parser = subparsers.add_parser(
         "db", help="inspect, plan, or migrate the database"
     )
