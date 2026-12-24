@@ -231,6 +231,8 @@ from .persona import (
     validate_reply,
 )
 from .pii import detect as detect_pii
+from .pii import policy_version as pii_policy_version
+from .pii import redact as redact_pii
 from .planner import plan as plan_proactive
 from .proactive import Candidate, relationship_threshold, relationship_utility
 from .proactive import decide as decide_candidates
@@ -4236,13 +4238,19 @@ class App:
             self._admission_subject(conversation["user_id"])
         return trace
 
-    def get_turn_retrieval(self, turn_id: str) -> Dict[str, Any]:
+    def get_turn_retrieval(
+        self,
+        turn_id: str,
+        query: Optional[Dict[str, List[str]]] = None,
+    ) -> Dict[str, Any]:
         """Read the exact retrieval snapshot behind one turn (P16).
 
         The snapshot stores every ranked candidate with the score breakdown
         used for the turn. ``prompt_hash`` is joined from the turn trace so a
         reader can prove the reply was generated from this context without
-        storing the prompt itself.
+        storing the prompt itself. ``?view=operator`` returns the same snapshot
+        with every candidate/citation text passed through the PII redactor and
+        the policy version recorded; the owner/default response is unchanged.
         """
 
         key = unquote(str(turn_id))
@@ -4251,9 +4259,28 @@ class App:
         )
         if retrieval is None:
             raise ApiError(404, "not_found", "turn retrieval not found")
+        conversation = None
         conversation_id = retrieval.get("conversation_id")
         if conversation_id:
-            self._require_conversation(str(conversation_id))
+            conversation = self._require_conversation(str(conversation_id))
+        owner = str(
+            (conversation or {}).get("user_id") or retrieval.get("user_id") or ""
+        )
+        view = str((query or {}).get("view", [""])[0] or "").strip().lower()
+        operator_view = view == "operator"
+        principal = current_principal()
+        if operator_view and not may_read_all_subjects(principal):
+            # The owner may ask for the redacted projection of their own turn;
+            # any other member is refused before the snapshot is resolved.
+            if not owner or str(principal.get("sub") or "") != owner:
+                raise ApiError(
+                    403, "forbidden",
+                    "operator view requires an admin or operator role",
+                )
+        # Owner or admin/operator (or a deployment without auth): the existing
+        # subject gate keeps member B from reading member A's raw snapshot.
+        if owner:
+            self._admission_subject(owner)
         trace = self.repo.get_turn_trace(key, tenant_id=current_tenant())
         result = dict(retrieval)
         if "candidates" in result:
@@ -4265,7 +4292,28 @@ class App:
             )
         result["prompt_hash"] = (trace or {}).get("prompt_hash")
         result["trace_id"] = (trace or {}).get("trace_id")
+        if operator_view:
+            result = self._operator_retrieval_view(result)
         return result
+
+    @staticmethod
+    def _operator_retrieval_view(result: Dict[str, Any]) -> Dict[str, Any]:
+        """Redact every memory body on an operator retrieval view."""
+
+        redacted = dict(result)
+        for key in ("candidates", "citations"):
+            if not isinstance(redacted.get(key), list):
+                continue
+            rows = []
+            for entry in redacted[key]:
+                row = dict(entry)
+                if isinstance(row.get("text"), str):
+                    row["text"], _ = redact_pii(row["text"], "logs")
+                rows.append(row)
+            redacted[key] = rows
+        redacted["redacted"] = True
+        redacted["redaction_policy_version"] = pii_policy_version()
+        return redacted
 
     def _require_conversation(self, conversation_id: str) -> Dict[str, Any]:
         conversation = self.repo.get_conversation(
@@ -12875,7 +12923,7 @@ class App:
                 and parts[:2] == ["v1", "turns"]
                 and parts[3] == "retrieval"
             ):
-                return 200, self.get_turn_retrieval(parts[2])
+                return 200, self.get_turn_retrieval(parts[2], query)
 
             if method == "GET" and parts == ["v1", "admin", "stats"]:
                 require_role("admin")
