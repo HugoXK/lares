@@ -44,7 +44,9 @@ DEMO_CARD: Dict[str, object] = {
     "personality": "Warm, observant, a little wry. She never rushes.",
     "scenario": "You come home after a long day.",
     "system_prompt": "You are Aurelia, a Lar of the household. Stay in character.",
-    "first_mes": "You're back. I kept the fire low for you.",
+    # Phatic greeting: it must not inject an uncited factual claim into every
+    # reply and drown out the citation_support metric measuring the memories.
+    "first_mes": "You're back.",
     "canon": ["Aurelia keeps a ledger of the household's promises."],
     "verbal_tics": ["You're back."],
     "boundaries": {"nsfw": False, "min_age": 18},
@@ -125,6 +127,7 @@ class BenchCheck:
     value: Any
     ok: bool
     rule: str
+    skipped: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -135,10 +138,11 @@ class CompanionBenchReport:
     checks: List[BenchCheck] = field(default_factory=list)
     judge: str = "heuristic"
     version: str = "v1"
+    citation_support_rate: Optional[float] = None
 
     @property
     def passed(self) -> bool:
-        return bool(self.checks) and all(check.ok for check in self.checks)
+        return bool(self.checks) and all(check.ok or check.skipped for check in self.checks)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -146,6 +150,9 @@ class CompanionBenchReport:
             "judge": self.judge,
             "passed": self.passed,
             "checks": {check.name: check.value for check in self.checks},
+            "thresholds": {check.name: check.rule for check in self.checks},
+            "skipped": [check.name for check in self.checks if check.skipped],
+            "citation_support_rate": self.citation_support_rate,
         }
 
 
@@ -169,13 +176,44 @@ def _active_memories(app: App, character_id: str, branch: str = "main") -> List[
     return app.repo.list_memories(character_id, branch)
 
 
-def _check(
-    name: str, value: Any, ok: bool, rule: str
-) -> BenchCheck:
-    return BenchCheck(name=name, value=value, ok=bool(ok), rule=rule)
+CITATION_SUPPORT_THRESHOLD = 0.8
 
 
-def _contradiction_rate(app: App, character_id: str, conversation_id: str) -> float:
+def _check(name: str, value: Any, ok: bool, rule: str, *, skipped: bool = False) -> BenchCheck:
+    return BenchCheck(name=name, value=value, ok=bool(ok), rule=rule, skipped=bool(skipped))
+
+
+def _citation_support_rate(records: Sequence[Dict[str, Any]]) -> Optional[float]:
+    """Mean support_rate over scored assistant turns in the demo conversation."""
+
+    rates: List[float] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if record.get("status") in ("no_claims", "unavailable"):
+            continue
+        try:
+            claims = int(record.get("claims") or 0)
+        except (TypeError, ValueError):
+            continue
+        if claims <= 0:
+            continue
+        rate = record.get("support_rate")
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            continue
+        rates.append(float(rate))
+    if not rates:
+        return None
+    return round(sum(rates) / len(rates), 6)
+
+
+def _contradiction_rate(
+    app: App,
+    character_id: str,
+    conversation_id: str,
+    *,
+    grounding_records: Optional[List[Dict[str, Any]]] = None,
+) -> float:
     """Rate of flipped preferences whose stale claim is still reachable."""
 
     flips = [
@@ -197,8 +235,13 @@ def _contradiction_rate(app: App, character_id: str, conversation_id: str) -> fl
     ]
     leaks = 0
     for old_text, new_text, query in flips:
-        app.post_message(conversation_id, {"text": old_text})
+        old_result = app.post_message(conversation_id, {"text": old_text})
         result = app.post_message(conversation_id, {"text": new_text})
+        if grounding_records is not None:
+            for turn in (old_result, result):
+                grounding = turn.get("grounding") if isinstance(turn, dict) else None
+                if isinstance(grounding, dict):
+                    grounding_records.append(grounding)
         reply = str(result.get("reply") or "")
 
         active = [memory.text for memory in _active_memories(app, character_id)]
@@ -423,8 +466,9 @@ def run_companion_bench(
     report = CompanionBenchReport(judge=judge.name)
 
     character, conversation = _boot(app)
+    grounding_records: List[Dict[str, Any]] = []
     contradiction = _contradiction_rate(
-        app, character["id"], conversation["id"]
+        app, character["id"], conversation["id"], grounding_records=grounding_records
     )
     report.checks.append(
         _check(
@@ -434,6 +478,8 @@ def run_companion_bench(
             "<= 0.25",
         )
     )
+    citation_support = _citation_support_rate(grounding_records)
+    report.citation_support_rate = citation_support
 
     timeline = app.create_conversation({"character_id": character["id"]})
     leak = _future_leak_rate(
@@ -494,13 +540,22 @@ def run_companion_bench(
             "score >= 70",
         )
     )
+    report.checks.append(
+        _check(
+            "citation_support",
+            citation_support,
+            citation_support is None or citation_support >= CITATION_SUPPORT_THRESHOLD,
+            f">= {CITATION_SUPPORT_THRESHOLD}",
+            skipped=citation_support is None,
+        )
+    )
     return report
 
 
 def format_report(report: CompanionBenchReport) -> str:
     lines = [f"CompanionBench {report.version} (judge: {report.judge})", "=" * 60]
     for check in report.checks:
-        status = "PASS" if check.ok else "FAIL"
+        status = "SKIP" if check.skipped else ("PASS" if check.ok else "FAIL")
         lines.append(f"{check.name:24s} {status}  {check.value}  ({check.rule})")
     lines.append("")
     lines.append("result: " + ("PASS" if report.passed else "FAIL"))
