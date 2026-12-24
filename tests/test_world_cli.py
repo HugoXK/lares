@@ -162,5 +162,135 @@ class WorldShowTests(unittest.TestCase):
         self.assertIn("show", out)
 
 
+class WorldExportImportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.paths = {name: os.path.join(tmp.name, name + ".db")
+                      for name in ("a", "b")}
+        repo = SqliteRepository(self.paths["a"])
+        repo.save_world({"id": "wld_exp", "tenant_id": TENANT, "name": "Ashfall"})
+        for fid, vis, start in (("wfact_b", "public", 0.0),
+                                ("wfact_a", "secret", 1.0),
+                                ("wfact_c", "faction", None)):
+            _fact(repo, "wld_exp", fid, "Fact " + fid, visibility=vis,
+                  valid_from=start)
+        for fid, knows in (("wfact_a", True), ("wfact_b", False)):
+            repo.save_character_knowledge({
+                "character_id": CHARACTER, "fact_id": fid,
+                "knows": knows, "source": "turn:12"})
+        repo.close()
+
+    def run_cli(self, db, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        env = {"LARES_DATABASE_URL": "sqlite:///" + self.paths[db]}
+        with patch.dict(os.environ, env, clear=False), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = cli.main(["world", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def export(self, db, world="wld_exp", tenant=TENANT):
+        return self.run_cli(db, "export", "--world", world, "--tenant", tenant)
+
+    def import_file(self, db, payload, *mode):
+        path = os.path.join(os.path.dirname(self.paths[db]), "payload.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return self.run_cli(db, "import", "--file", path,
+                            "--tenant", TENANT, *mode)
+
+    def test_round_trip_dry_run_and_idempotent_apply(self):
+        code, exported, err = self.export("a")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(exported)
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual([f["id"] for f in payload["facts"]],
+                         ["wfact_a", "wfact_b", "wfact_c"])
+        self.assertEqual([k["fact_id"] for k in payload["knowledge"]],
+                         ["wfact_a", "wfact_b"])
+        code, out, err = self.import_file("b", payload)
+        self.assertEqual((code, out.strip()),
+                         (0, "world=1 facts=3 knowledge=2"), err)
+        self.assertEqual(self.export("b")[:2], (2, ""))
+        for expected in ("new world=1 facts=3 knowledge=2",
+                         "new world=0 facts=0 knowledge=0"):
+            code, out, err = self.import_file("b", payload, "--apply")
+            self.assertEqual(code, 0, err)
+            self.assertIn(expected, out)
+            self.assertEqual(self.export("b")[1], exported)
+
+    def test_invalid_payloads_exit_2_and_leave_the_target_unchanged(self):
+        payload = json.loads(self.export("a")[1])
+        repo = SqliteRepository(self.paths["b"])
+        repo.save_world({"id": "wld_keep", "tenant_id": TENANT, "name": "Keep"})
+        _fact(repo, "wld_keep", "wfact_keep", "Unchanged.")
+        repo.close()
+        before = self.export("b", "wld_keep")[1]
+        cases = {
+            "version": lambda p: p.update(version=2),
+            "visibility": lambda p: p["facts"][0].update(visibility="cosmic"),
+            "window": lambda p: p["facts"][0].update(
+                valid_from=9.0, valid_to=1.0),
+            "missing": lambda p: p["knowledge"].append({
+                "character_id": CHARACTER, "fact_id": "wfact_gone",
+                "knows": True, "source": "turn:x"}),
+            "tenant": lambda p: p["world"].update(tenant_id="other"),
+        }
+        for name, mutate in cases.items():
+            variant = json.loads(json.dumps(payload))
+            mutate(variant)
+            code, out, _err = self.import_file("b", variant, "--apply")
+            self.assertEqual((code, out), (2, ""), name)
+            self.assertEqual(self.export("b", "wld_keep")[1], before, name)
+            self.assertEqual(self.export("b")[:2], (2, ""), name)
+
+    def test_cross_tenant_export_and_id_collisions_are_refused(self):
+        for world, tenant in (("wld_exp", "other"), ("wld_none", TENANT)):
+            code, out, err = self.export("a", world, tenant)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("world not found", err)
+        payload = json.loads(self.export("a")[1])
+        repo = SqliteRepository(self.paths["b"])
+        repo.save_world({"id": "wld_exp", "tenant_id": "other", "name": "Other"})
+        repo.close()
+        code, out, _err = self.import_file("b", payload, "--apply")
+        self.assertEqual((code, out), (2, ""))
+        os.remove(self.paths["b"])
+        repo = SqliteRepository(self.paths["b"])
+        repo.save_world({"id": "wld_other", "tenant_id": "other",
+                         "name": "Other"})
+        repo.save_world_fact({
+            "id": "wfact_a", "world_id": "wld_other", "fact": "Other.",
+            "visibility": "public", "valid_from": None, "valid_to": None,
+        }, tenant_id="other")
+        repo.close()
+        code, out, _err = self.import_file("b", payload, "--apply")
+        self.assertEqual((code, out), (2, ""))
+        repo = SqliteRepository(self.paths["b"])
+        self.assertIsNone(repo.get_world("wld_exp"))
+        self.assertEqual(
+            [f["fact"] for f in repo.list_world_facts(
+                "wld_other", tenant_id="other")], ["Other."])
+        repo.close()
+
+    def test_knowledge_can_reference_an_existing_target_fact(self):
+        payload = json.loads(self.export("a")[1])
+        payload["facts"] = [f for f in payload["facts"] if f["id"] != "wfact_c"]
+        payload["knowledge"] = [{"character_id": CHARACTER, "fact_id": "wfact_c",
+                                 "knows": True, "source": "turn:9"}]
+        repo = SqliteRepository(self.paths["b"])
+        repo.save_world({"id": "wld_target", "tenant_id": TENANT,
+                         "name": "Target"})
+        _fact(repo, "wld_target", "wfact_c", "Existing.", visibility="secret")
+        repo.close()
+        code, out, err = self.import_file("b", payload, "--apply")
+        self.assertEqual(code, 0, err)
+        repo = SqliteRepository(self.paths["b"])
+        self.assertTrue(repo.can_know(CHARACTER, "wfact_c", 2.0,
+                                      tenant_id=TENANT))
+        repo.close()
+
+
 if __name__ == "__main__":
     unittest.main()

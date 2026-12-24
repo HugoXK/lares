@@ -4140,6 +4140,63 @@ def _world(args: argparse.Namespace) -> int:
         repository.close()
 
 
+def _world_export(args: argparse.Namespace) -> int:
+    """Print one versioned world document on stdout (#30 P27e)."""
+    from .config import Config
+    from .factory import build_repository
+
+    tenant = args.tenant or os.environ.get("LARES_TENANT_ID") or "default"
+    repository = build_repository(Config.from_env())
+    try:
+        world = repository.get_world(args.world_id, tenant_id=tenant)
+        if world is None:
+            print("error: world not found", file=sys.stderr)
+            return 2
+        facts = sorted(
+            repository.list_world_facts(args.world_id, tenant_id=tenant),
+            key=lambda row: str(row["id"]),
+        )
+        knowledge = repository.list_world_knowledge(
+            args.world_id, tenant_id=tenant)
+        print(json.dumps({
+            "version": 1, "world": world, "facts": facts,
+            "knowledge": knowledge,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        return 0
+    finally:
+        repository.close()
+
+
+def _world_import(args: argparse.Namespace) -> int:
+    """Validate a world document, then optionally apply it atomically (#30 P27e)."""
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+
+    try:
+        text = (sys.stdin.read() if args.file == "-"
+                else pathlib.Path(args.file).read_text(encoding="utf-8"))
+        payload = json.loads(text)
+    except (OSError, TypeError, ValueError) as error:
+        print("error: " + " ".join(str(error).split()), file=sys.stderr)
+        return 2
+    repository = build_repository(Config.from_env())
+    try:
+        report = repository.import_world(
+            payload, tenant_id=args.tenant, dry_run=not args.apply)
+    except (BadRequest, TypeError, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    finally:
+        repository.close()
+    print("world={} facts={} knowledge={}".format(
+        report["world"], report["facts"], report["knowledge"]))
+    if args.apply:
+        print("new world={} facts={} knowledge={}".format(
+            report["new_world"], report["new_facts"], report["new_knowledge"]))
+    return 0
+
+
 def _export_mode(target: str) -> int:
     """An export keeps an existing target's mode, else applies the umask (#884)."""
 
@@ -6565,6 +6622,17 @@ def build_parser() -> argparse.ArgumentParser:
                                  "(default: now)")
     world_show.add_argument("--tenant", default=None)
     world_show.add_argument("--json", action="store_true")
+    world_export = world_sub.add_parser(
+        "export", help="print one world, its facts, and knowledge as JSON")
+    world_export.add_argument("--world", dest="world_id", required=True)
+    world_export.add_argument("--tenant", default=None)
+    world_import = world_sub.add_parser(
+        "import", help="validate and import a world export document")
+    world_import.add_argument("--file", required=True)
+    world_import.add_argument("--tenant", required=True)
+    world_import_mode = world_import.add_mutually_exclusive_group()
+    world_import_mode.add_argument("--dry-run", action="store_true")
+    world_import_mode.add_argument("--apply", action="store_true")
 
     crypto_parser = subparsers.add_parser(
         "crypto", help="inspect tenant-payload sealing (no decryption)"
@@ -7381,6 +7449,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "world":
         if args.action == "show":
             return _world(args)
+        if args.action == "export":
+            return _world_export(args)
+        if args.action == "import":
+            return _world_import(args)
         _subparser(parser, "world").print_help()
         return 2
 

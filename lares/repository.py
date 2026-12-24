@@ -1840,6 +1840,84 @@ def _knowledge_row(knowledge: Dict[str, Any]) -> Dict[str, Any]:
             "knows": bool(knowledge.get("knows")), "source": source}
 
 
+def _world_import_rows(payload, *, tenant_id):
+    """Validate a world export payload before any adapter writes."""
+    if (not isinstance(payload, dict) or payload.get("version") != 1
+            or isinstance(payload.get("version"), bool)
+            or not isinstance(payload.get("world"), dict)
+            or not isinstance(payload.get("facts"), list)
+            or not isinstance(payload.get("knowledge"), list)):
+        raise BadRequest("invalid world export")
+    raw = payload["world"]
+    if not str(raw.get("id") or "").strip():
+        raise BadRequest("world needs an id")
+    world = _world_row(raw)
+    if world["tenant_id"] != tenant_id:
+        raise BadRequest("tenant mismatch")
+    facts, ids = [], set()
+    for item in payload["facts"]:
+        if not isinstance(item, dict) or not str(item.get("id") or "").strip():
+            raise BadRequest("invalid fact row")
+        fact = _world_fact_row(item)
+        if fact["world_id"] != world["id"] or fact["id"] in ids:
+            raise BadRequest("fact does not belong to world or is duplicated")
+        ids.add(fact["id"])
+        facts.append(fact)
+    knowledge, seen = [], set()
+    for item in payload["knowledge"]:
+        if not isinstance(item, dict):
+            raise BadRequest("invalid knowledge row")
+        edge = _knowledge_row(item)
+        key = (edge["character_id"], edge["fact_id"])
+        if key in seen:
+            raise BadRequest("duplicate knowledge row")
+        seen.add(key)
+        knowledge.append(edge)
+    return world, facts, knowledge, ids
+
+
+def _apply_world_import(repository, payload, tenant_id, write):
+    """Validate collisions, report counts, and optionally write one world."""
+    world, facts, knowledge, ids = _world_import_rows(
+        payload, tenant_id=tenant_id)
+    existing = repository.get_world(world["id"])
+    if existing is not None and existing["tenant_id"] != tenant_id:
+        raise BadRequest("world id already exists for another tenant")
+    for fact in facts:
+        current = repository.get_world_fact(fact["id"])
+        if current is not None and current["world_id"] != fact["world_id"]:
+            raise BadRequest("fact id already exists in another world")
+    for edge in knowledge:
+        if edge["fact_id"] in ids:
+            continue
+        fact = repository.get_world_fact(edge["fact_id"])
+        owner = repository.get_world(fact["world_id"]) if fact else None
+        if owner is None or owner["tenant_id"] != tenant_id:
+            raise BadRequest("knowledge fact_id not found")
+    old = {row["id"] for row in repository.list_world_facts(
+        world["id"], tenant_id=tenant_id)}
+    edges = {
+        (edge["character_id"], edge["fact_id"])
+        for cid in {edge["character_id"] for edge in knowledge}
+        for edge in repository.list_character_knowledge(cid)
+    }
+    report = {
+        "world": 1, "facts": len(facts), "knowledge": len(knowledge),
+        "new_world": int(existing is None),
+        "new_facts": sum(fact["id"] not in old for fact in facts),
+        "new_knowledge": sum(
+            (edge["character_id"], edge["fact_id"]) not in edges
+            for edge in knowledge),
+    }
+    if write:
+        repository.save_world(world)
+        for fact in facts:
+            repository.save_world_fact(fact, tenant_id=tenant_id)
+        for edge in knowledge:
+            repository.save_character_knowledge(edge)
+    return report
+
+
 def _timeline_order(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows.sort(key=lambda row: (
         row.get("valid_from") is not None, row.get("valid_from") or 0.0, row["id"]))
@@ -3523,10 +3601,17 @@ class Repository(Protocol):
 
     def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]: ...
+    def get_world_fact(self, fact_id: str) -> Optional[Dict[str, Any]]: ...
+    def import_world(
+        self, payload: Dict[str, Any], *, tenant_id: str, dry_run: bool = False
+    ) -> Dict[str, Any]: ...
     def save_world_fact(
         self, fact: Dict[str, Any], *, tenant_id: str
     ) -> Dict[str, Any]: ...
     def list_world_facts(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]: ...
+    def list_world_knowledge(
         self, world_id: str, *, tenant_id: str
     ) -> List[Dict[str, Any]]: ...
     def save_character_knowledge(self, knowledge: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -5099,6 +5184,28 @@ class InMemoryRepository(
                 if owner == character_id]
         rows.sort(key=lambda row: row["fact_id"])
         return rows
+
+    def list_world_knowledge(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]:
+        ids = {
+            row["id"] for row in self.list_world_facts(world_id, tenant_id=tenant_id)
+        }
+        rows = [copy.deepcopy(row) for row in self.character_knowledge.values()
+                if row["fact_id"] in ids]
+        return sorted(rows, key=lambda row: (row["character_id"], row["fact_id"]))
+
+    def get_world_fact(self, fact_id: str) -> Optional[Dict[str, Any]]:
+        fact = self.world_facts.get(fact_id)
+        return copy.deepcopy(fact) if fact is not None else None
+
+    def import_world(
+        self, payload: Dict[str, Any], *, tenant_id: str, dry_run: bool = False
+    ) -> Dict[str, Any]:
+        if dry_run:
+            return _apply_world_import(self, payload, tenant_id, False)
+        with self._list_lock:
+            return _apply_world_import(self, payload, tenant_id, True)
 
     def can_know(
         self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
@@ -9756,6 +9863,32 @@ class SqliteRepository(
             value["knows"] = bool(value["knows"])
             rows.append(value)
         return rows
+
+    def list_world_knowledge(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT k.* FROM character_knowledge k "
+            "JOIN world_facts f ON f.id = k.fact_id "
+            "JOIN worlds w ON w.id = f.world_id "
+            "WHERE w.tenant_id = ? AND f.world_id = ? "
+            "ORDER BY k.character_id, k.fact_id",
+            (tenant_id, world_id),
+        )
+        return [{**dict(row), "knows": bool(row["knows"])} for row in rows]
+
+    def get_world_fact(self, fact_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM world_facts WHERE id = ?", (fact_id,))
+        return dict(row) if row is not None else None
+
+    def import_world(
+        self, payload: Dict[str, Any], *, tenant_id: str, dry_run: bool = False
+    ) -> Dict[str, Any]:
+        if dry_run:
+            return _apply_world_import(self, payload, tenant_id, False)
+        with self.transaction():
+            return _apply_world_import(self, payload, tenant_id, True)
 
     def can_know(
         self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
