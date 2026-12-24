@@ -1217,6 +1217,32 @@ def ground_reply(
     }
 
 
+SOFTEN_FALLBACK = "I'm not sure about that."
+
+
+def _kept_rows(sentences: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    return [row for row in sentences if row.get("supported") is not False]
+
+
+def soften_reply(reply: str, sentences: Sequence[Mapping[str, Any]]) -> str:
+    rows = list(sentences)
+    kept_rows = _kept_rows(rows)
+    if len(kept_rows) == len(rows):
+        return reply
+    kept = [str(row.get("text") or "") for row in kept_rows if row.get("text")]
+    return " ".join(kept) if kept else SOFTEN_FALLBACK
+
+
+def surviving_citation_ids(sentences: Sequence[Mapping[str, Any]]) -> List[str]:
+    ids: List[str] = []
+    for row in _kept_rows(sentences):
+        for citation in row.get("citations") or []:
+            memory_id = str(citation.get("memory_id"))
+            if memory_id not in ids:
+                ids.append(memory_id)
+    return ids
+
+
 # The labelled set behind `make grounding` (#255 review A3). The gate is
 # unsupported precision, the risky class: flagging a grounded claim erodes
 # trust just as much as certifying a confabulation. The fixtures are replies in

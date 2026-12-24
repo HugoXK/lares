@@ -140,6 +140,8 @@ from .grounding import (
     GROUNDING_POLICY_VERSION,
     SUPPORT_THRESHOLD,
     ground_reply,
+    soften_reply,
+    surviving_citation_ids,
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .keyring import KEY_DIR_ENV, Keyring
@@ -438,6 +440,10 @@ GROUNDING_RECORD_FIELDS = frozenset(
     "sentences".split()
 )
 GROUNDING_STATUSES = frozenset("grounded partial unsupported no_claims unavailable".split())
+
+# P16d: repair is opt-in; an unknown mode warns once and behaves as off.
+GROUNDING_REPAIR_ENV = "LARES_GROUNDING_REPAIR"
+GROUNDING_REPAIR_MODES = frozenset(("off", "soften", "regenerate"))
 
 
 def _json_servable(payload: Any) -> bool:
@@ -1008,6 +1014,9 @@ class App:
         self.require_api_keys = (
             api_keys_required() if require_api_keys is None else bool(require_api_keys)
         )
+        # P16d: an unknown repair mode warns once and never stops startup.
+        self._grounding_repair_warned: Set[str] = set()
+        self._grounding_repair_mode()
         # #49: one policy object for the life of the process. A tenant's pin is
         # read from configuration today; swapping in a stored tenant row is a
         # constructor change, not a route change.
@@ -2664,6 +2673,80 @@ class App:
                 "created_at": self.now(),
             }
         )
+
+    def _grounding_repair_mode(self) -> str:
+        raw = os.environ.get(GROUNDING_REPAIR_ENV)
+        value = "off" if raw is None else str(raw).strip().lower()
+        if value and value not in GROUNDING_REPAIR_MODES:
+            if value not in self._grounding_repair_warned:
+                LOGGER.warning(
+                    "unknown %s=%r; treating grounding repair as off",
+                    GROUNDING_REPAIR_ENV,
+                    raw,
+                )
+                self._grounding_repair_warned.add(value)
+            return "off"
+        return value or "off"
+
+    def _softened_attribution(self, attribution, repair):
+        """Keep the grounded record, drop citations the surviving text lost."""
+
+        grounding = dict(attribution["grounding"])
+        survivors = set(surviving_citation_ids(grounding.get("sentences") or []))
+        grounding["repair"] = repair
+        return {
+            "citations": [
+                citation for citation in attribution.get("citations") or []
+                if str(citation.get("memory_id")) in survivors
+            ],
+            "grounding": grounding,
+        }
+
+    def _grounding_repaired_reply(
+        self, reply: str, candidates: Optional[List[Dict[str, Any]]],
+        prompt_ids: Set[str], branch: str, generate: Callable[[], str],
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Run the opted-in repair before the reply is persisted or delivered."""
+
+        mode = self._grounding_repair_mode()
+        if mode == "off":
+            return reply, None
+        attribution = self._attribution(reply, candidates, prompt_ids, branch)
+        grounding = attribution["grounding"]
+        unsupported = int(grounding.get("unsupported") or 0)
+        if mode == "soften":
+            if unsupported <= 0:
+                return reply, attribution
+            softened = soften_reply(reply, grounding.get("sentences") or [])
+            repair = {
+                "mode": "soften", "removed": unsupported,
+                "delivered_input_hash": hashlib.sha256(
+                    softened.encode("utf-8")
+                ).hexdigest(),
+            }
+            return softened, self._softened_attribution(attribution, repair)
+        second: Optional[str] = None
+        if unsupported > 0:
+            try:
+                second = generate()
+            except Exception:  # noqa: BLE001 - a failed retry falls back
+                second = None
+        if second is not None:
+            attribution = self._attribution(
+                second, candidates, prompt_ids, branch
+            )
+            reply, grounding = second, attribution["grounding"]
+            unsupported = int(grounding.get("unsupported") or 0)
+        repair = {"mode": "regenerate",
+                  "attempts": 2 if second is not None else 1}
+        if unsupported > 0:
+            softened = soften_reply(reply, grounding.get("sentences") or [])
+            return softened, self._softened_attribution(attribution, repair)
+        grounding = dict(grounding)
+        grounding["repair"] = repair
+        return reply, {
+            "citations": attribution["citations"], "grounding": grounding,
+        }
 
     def _attribution(
         self,
@@ -6140,17 +6223,19 @@ class App:
             )
         if fallback:
             context["canon_fallback"] = True
+        prompt_ids = {str(memory.id) for memory in used}
+        reply, attribution = self._grounding_repaired_reply(
+            reply, candidates, prompt_ids, context["branch"],
+            lambda: generate(context["spec"]),
+        )
         result = self._finalize_reply(
             context, reply, context["turn"], extraction=extraction, used=used
         )
-        result.update(
-            self._attribution(
-                result["reply"],
-                candidates,
-                {str(memory.id) for memory in used},
-                context["branch"],
+        if attribution is None or result["reply"] != reply:
+            attribution = self._attribution(
+                result["reply"], candidates, prompt_ids, context["branch"]
             )
-        )
+        result.update(attribution)
         result["memories_used"] = [memory.to_dict() for memory in used]
         result["memory_written"] = [
             memory
@@ -7876,6 +7961,11 @@ class App:
                     generate,
                     canary=spec.canary,
                 )
+                reply, planned_attribution = self._grounding_repaired_reply(
+                    reply, candidates,
+                    {str(memory.id) for memory in used},
+                    conversation["branch_id"], lambda: generate(spec),
+                )
                 delivered, screen_verdict = self._screen_reply(reply)
                 spoiler_hits = self._world_spoiler_hits(
                     character_id=character["id"],
@@ -7963,6 +8053,13 @@ class App:
                 raise
             finally:
                 self._finish_trace(trace)
+        if planned_attribution is None or delivered != reply:
+            planned_attribution = self._attribution(
+                delivered,
+                candidates,
+                {str(memory.id) for memory in used},
+                conversation["branch_id"],
+            )
         return {
             "reply": delivered,
             "engine": self._engine_name(),
@@ -7971,12 +8068,7 @@ class App:
             "turn": turn,
             "message_id": messages[assistant_index]["id"],
             **({"canon_violations": canon_violations} if canon_violations else {}),
-            **self._attribution(
-                delivered,
-                candidates,
-                {str(memory.id) for memory in used},
-                conversation["branch_id"],
-            ),
+            **planned_attribution,
         }
 
     def _save_turn_record(

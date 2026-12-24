@@ -1,3 +1,5 @@
+import hashlib
+import os
 import unittest
 from unittest import mock
 
@@ -12,8 +14,10 @@ from lares.grounding import (
     is_claim,
     residue_remainder,
     run_grounding_suite,
+    soften_reply,
     split_sentences,
 )
+from lares.service import App
 
 
 def candidate(memory_id, text, **overrides):
@@ -1958,3 +1962,55 @@ class GroundingSuiteTests(unittest.TestCase):
             }
         ]
         self.assertIn("MISS       expected=True predicted=False", format_grounding(report))
+
+
+class GroundingRepairTests(unittest.TestCase):
+    class _Gateway:
+        name = "sequence"
+        def __init__(self, replies):
+            self.replies, self.calls = list(replies), 0
+        def reply(self, spec, memories, user_text, history=()):
+            self.calls += 1
+            return self.replies[min(self.calls - 1, len(self.replies) - 1)]
+    def _post(self, mode, replies):
+        with mock.patch.dict(os.environ, {"LARES_GROUNDING_REPAIR": mode}):
+            gw = self._Gateway(["I'm here."])
+            app = App(gateway=gw)
+            ch = app.create_character({"name": "Aurelia", "system_prompt": "You are Aurelia."})
+            conv = app.create_conversation({"character_id": ch["id"]})
+            app.post_message(conv["id"], {"text": "I prefer tea over coffee."})
+            gw.calls, gw.replies = 0, list(replies)
+            return app.post_message(conv["id"], {"text": "Do I like tea?"}), gw
+
+    def test_soften_reply(self):
+        rows = [{"text": "Hi.", "claim": False, "supported": None},
+                {"text": "You own a boat.", "claim": True, "supported": False}]
+        self.assertEqual(soften_reply("Hi. You own a boat.", rows), "Hi.")
+        self.assertEqual(soften_reply("You own a boat.", rows[1:]), "I'm not sure about that.")
+
+    def test_off_and_soften(self):
+        reply = "I remember: I prefer tea over coffee. Your sister's name is Ines."
+        result, gw = self._post("off", [reply])
+        self.assertEqual((gw.calls, result["reply"]), (1, reply))
+        self.assertNotIn("repair", result["grounding"])
+        result, gw = self._post("soften", [reply])
+        repair = result["grounding"]["repair"]
+        self.assertEqual((gw.calls, result["reply"]), (1, "I remember: I prefer tea over coffee."))
+        self.assertEqual((repair["mode"], repair["removed"]), ("soften", 1))
+        self.assertEqual(repair["delivered_input_hash"], hashlib.sha256(result["reply"].encode()).hexdigest())
+        self.assertEqual(len(result["citations"]), 1)
+
+    def test_regenerate_and_unknown_mode(self):
+        good = "I remember: I prefer tea over coffee."
+        result, gw = self._post("regenerate", ["Your sister's name is Ines.", good])
+        self.assertEqual((gw.calls, result["reply"]), (2, good))
+        self.assertEqual(result["grounding"]["repair"], {"mode": "regenerate", "attempts": 2})
+        result, gw = self._post("regenerate", ["Your sister's name is Ines.", "Your brother is Mira."])
+        self.assertEqual((gw.calls, result["reply"]), (2, "I'm not sure about that."))
+        self.assertEqual(result["citations"], [])
+        result, gw = self._post("regenerate", [good])
+        self.assertEqual((gw.calls, result["grounding"]["repair"]), (1, {"mode": "regenerate", "attempts": 1}))
+        with self.assertLogs("lares.service", level="WARNING") as logs:
+            result, gw = self._post("bogus", ["Your sister's name is Ines."])
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual((gw.calls, result["reply"]), (1, "Your sister's name is Ines."))
