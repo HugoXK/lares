@@ -3515,6 +3515,209 @@
           }
         }
       }
+    },
+    "/v1/inbox": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "List inbox items",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "unread",
+                "read",
+                "dismissed",
+                "snoozed",
+                "started"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of items",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/InboxItem"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid state, limit or cursor"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{id}/read": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Mark an inbox item read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "404": {
+            "description": "Inbox item not found"
+          },
+          "409": {
+            "description": "The item is not in a state that allows this transition"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{id}/dismiss": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Dismiss an inbox item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "404": {
+            "description": "Inbox item not found"
+          },
+          "409": {
+            "description": "The item is not in a state that allows this transition"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{id}/snooze": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Snooze an inbox item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The updated item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "404": {
+            "description": "Inbox item not found"
+          },
+          "409": {
+            "description": "The item is not in a state that allows this transition"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "until"
+                ],
+                "properties": {
+                  "until": {
+                    "type": "number",
+                    "description": "Show the item again at this epoch time."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4746,6 +4949,51 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "InboxItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          },
+          "character_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "number"
+          },
+          "read_at": {
+            "type": "number",
+            "nullable": true
+          },
+          "dismissed_at": {
+            "type": "number",
+            "nullable": true
+          },
+          "snoozed_until": {
+            "type": "number",
+            "nullable": true
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "unread",
+              "read",
+              "dismissed",
+              "snoozed",
+              "started"
+            ]
           }
         }
       }

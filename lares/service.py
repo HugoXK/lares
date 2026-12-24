@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -254,6 +255,7 @@ from .relationships import (
     relationship_view,
 )
 from .repository import (
+    INBOX_STATES,
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
     PersonaExperimentConflict,
@@ -13285,6 +13287,112 @@ class App:
                     reverse=True,
                 )
                 return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "GET" and parts == ["v1", "inbox"]:
+                tenant = current_tenant()
+                user_id = str(current_principal().get("sub") or "")
+                if not user_id:
+                    raise Unauthorized("an authenticated user is required")
+                state = query.get("state", [None])[0]
+                if state is not None and state not in INBOX_STATES:
+                    raise ApiError(
+                        400,
+                        "bad_request",
+                        f"state must be one of {INBOX_STATES}, got {state!r}",
+                    )
+                items, next_cursor = paginate(
+                    self.repo.list_inbox_items(
+                        tenant_id=tenant,
+                        user_id=user_id,
+                        state=state,
+                        now=self.now(),
+                    ),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="inbox",
+                    reverse=True,
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "inbox"]
+                and parts[3] in ("read", "dismiss", "snooze")
+            ):
+                tenant = current_tenant()
+                user_id = str(current_principal().get("sub") or "")
+                if not user_id:
+                    raise Unauthorized("an authenticated user is required")
+                item = self.repo.get_inbox_item(
+                    parts[2], tenant_id=tenant, user_id=user_id
+                )
+                if item is None:
+                    raise ApiError(404, "not_found", "inbox item not found")
+                action = parts[3]
+                state = item["state"]
+                if action == "read":
+                    if state == "read":
+                        return 200, item
+                    if state in ("dismissed", "started"):
+                        raise ApiError(
+                            409, "invalid_state", f"inbox item is {state}"
+                        )
+                    self.repo.mark_inbox_read(parts[2], now=self.now())
+                    updated = self.repo.get_inbox_item(
+                        parts[2], tenant_id=tenant, user_id=user_id
+                    )
+                    if updated is None:
+                        raise ApiError(404, "not_found", "inbox item not found")
+                    return 200, updated
+
+                if action == "dismiss":
+                    if state == "dismissed":
+                        return 200, item
+                    if state == "started":
+                        raise ApiError(
+                            409, "invalid_state", f"inbox item is {state}"
+                        )
+                    self.repo.dismiss_inbox_item(parts[2], now=self.now())
+                    updated = self.repo.get_inbox_item(
+                        parts[2], tenant_id=tenant, user_id=user_id
+                    )
+                    if updated is None:
+                        raise ApiError(404, "not_found", "inbox item not found")
+                    return 200, updated
+
+                if state in ("dismissed", "started"):
+                    raise ApiError(409, "invalid_state", f"inbox item is {state}")
+                if not isinstance(body, dict):
+                    raise ApiError(
+                        400,
+                        "bad_request",
+                        "until must be a finite number of epoch seconds",
+                    )
+                until = body.get("until")
+                if (
+                    isinstance(until, bool)
+                    or not isinstance(until, (int, float))
+                    or not math.isfinite(float(until))
+                ):
+                    raise ApiError(
+                        400,
+                        "bad_request",
+                        "until must be a finite number of epoch seconds",
+                    )
+                now = self.now()
+                if float(until) <= now:
+                    raise ApiError(400, "bad_request", "until must be after now")
+                try:
+                    self.repo.snooze_inbox_item(parts[2], float(until), now=now)
+                except ValueError as error:
+                    raise ApiError(400, "bad_request", str(error)) from error
+                updated = self.repo.get_inbox_item(
+                    parts[2], tenant_id=tenant, user_id=user_id
+                )
+                if updated is None:
+                    raise ApiError(404, "not_found", "inbox item not found")
+                return 200, updated
 
             if method == "GET" and parts == ["v1", "events"]:
                 session_id = query.get("session_id", [None])[0]
