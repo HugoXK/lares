@@ -1,0 +1,29 @@
+{
+  "INTL": {
+    "en": [
+      {"id": "intl-befrienders", "name": "Befrienders Worldwide", "contact": "Find a local helpline", "url": "https://befrienders.org", "verified_at": "2026-12-01"},
+      {"id": "intl-findahelpline", "name": "Find A Helpline", "contact": "Find a local helpline", "url": "https://findahelpline.com", "verified_at": "2026-12-01"}
+    ],
+    "zh": [
+      {"id": "intl-befrienders-zh", "name": "Befrienders Worldwide", "contact": "查找当地求助热线", "url": "https://befrienders.org", "verified_at": "2026-12-01"}
+    ]
+  },
+  "US": {
+    "en": [
+      {"id": "us-988", "name": "988 Suicide & Crisis Lifeline", "contact": "Call or text 988", "url": "https://988lifeline.org", "verified_at": "2026-12-01"}
+    ],
+    "es": [
+      {"id": "us-988-es", "name": "988 Suicide & Crisis Lifeline", "contact": "Llama o envía un mensaje al 988", "url": "https://988lifeline.org/es/", "verified_at": "2026-12-01"}
+    ]
+  },
+  "GB": {
+    "en": [
+      {"id": "gb-samaritans", "name": "Samaritans", "contact": "Call 116 123", "url": "https://www.samaritans.org", "verified_at": "2026-12-01"}
+    ]
+  },
+  "CN": {
+    "zh": [
+      {"id": "cn-beijing-hotline", "name": "北京心理危机研究与干预中心", "contact": "010-8295-1332", "url": "https://www.crisis.org.cn", "verified_at": "2026-12-01"}
+    ]
+  }
+}
