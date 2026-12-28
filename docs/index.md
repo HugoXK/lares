@@ -1046,7 +1046,7 @@ python3 -m pip install -e ".[dev]"
 ```
 
 The tests use an in-memory repository and fakes for the model and embedder; no
-network is required. CI runs the suite on Python 3.11 through 3.14, lints and
+network is required. CI runs the suite on Python 3.11 through 3.15, lints and
 enforces coverage and SDK sync on 3.12, probes a served deployment, renders and
 validates the Helm chart, builds the Docker image, runs the repository contract
 against `postgres:16`, and replays the whole `make ci` command in one job.
