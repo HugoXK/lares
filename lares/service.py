@@ -48,6 +48,7 @@ from .age import AgeGateRefused
 from .atrest import AT_REST_ENV
 from .atrest import OFF as AT_REST_OFF
 from .atrest import SEAL as AT_REST_SEAL
+from .attribution_judge import ModelAttributionJudge
 from .audit import ledger_token, ledger_token_or_none
 from .auth import (
     ROLES,
@@ -887,6 +888,36 @@ def api_keys_required(value: Optional[str] = None) -> bool:
     return True
 
 
+GROUNDING_JUDGE_ENV = "LARES_GROUNDING_JUDGE"
+
+
+def grounding_judge_enabled(value: Optional[str] = None) -> bool:
+    """Whether ambiguous attribution may call the model (#867).
+
+    Off by default: token coverage alone must not spend provider tokens unless
+    the operator opts in. An unrecognised value leaves it off, so a typo cannot
+    silently add a model call to every ambiguous sentence.
+    """
+
+    if value is None:
+        value = os.getenv(GROUNDING_JUDGE_ENV)
+    if value is None:
+        return False
+    raw = str(value)
+    if raw == "":
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _TRUE_SWITCH_VALUES:
+        return True
+    if normalized in _FALSE_SWITCH_VALUES:
+        return False
+    LOGGER.warning(
+        "LARES_GROUNDING_JUDGE has an unrecognised boolean value; "
+        "leaving the judge off"
+    )
+    return False
+
+
 class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
     """``key_prefix -> row`` over ``api_keys`` (#283).
 
@@ -995,6 +1026,7 @@ class App:
         world_spoiler_guard: str = "block",
         world_spoiler_max_facts: int = 500,
         world_fact_max_tokens: int = 512,
+        grounding_judge: Optional[bool] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -1007,6 +1039,13 @@ class App:
         # env switch is read once at construction so a request cannot change it.
         self.require_api_keys = (
             api_keys_required() if require_api_keys is None else bool(require_api_keys)
+        )
+        # #867: the opt-in model judge for the ambiguous grounding band. Read
+        # once like the API-key switch: a request cannot turn model spend on.
+        self.grounding_judge = (
+            grounding_judge_enabled()
+            if grounding_judge is None
+            else bool(grounding_judge)
         )
         # #49: one policy object for the life of the process. A tenant's pin is
         # read from configuration today; swapping in a stored tenant row is a
@@ -2671,12 +2710,17 @@ class App:
         candidates: Optional[List[Dict[str, Any]]],
         prompt_ids: Set[str],
         branch: str,
+        *,
+        spec: Optional[PersonaSpec] = None,
     ) -> Dict[str, Any]:
         """Cite the prompt-scoped relics behind a delivered reply (#255).
 
         A row may be cited only if it was ``selected``, its id is one of the
         memories the gateway saw, and it belongs to this branch; the payload is
-        projected to the public snapshot fields.
+        projected to the public snapshot fields. With the #867 switch on, the
+        active persona's judge is offered only the ambiguous band by
+        ``ground_reply``; a provider failure falls back to the exact no-judge
+        record instead of half-reporting a model decision.
         """
 
         allowed = [
@@ -2687,7 +2731,17 @@ class App:
             and candidate.get("branch_id") == branch
         ]
         try:
-            grounded = ground_reply(reply, allowed)
+            if self.grounding_judge and spec is not None:
+                judge = ModelAttributionJudge(
+                    self.gateway, spec, metrics=self.metrics
+                )
+                grounded = ground_reply(reply, allowed, judge=judge)
+                if judge.failure_count:
+                    # Provider error or timeout. The adapter counted it; the
+                    # delivered record matches the current no-judge result.
+                    grounded = ground_reply(reply, allowed)
+            else:
+                grounded = ground_reply(reply, allowed)
         except Exception:  # noqa: BLE001 - attribution never costs a turn
             self.metrics.inc("lares_grounding_failed_total")
             return self._unavailable_grounding()
@@ -6149,6 +6203,7 @@ class App:
                 candidates,
                 {str(memory.id) for memory in used},
                 context["branch"],
+                spec=context["spec"],
             )
         )
         result["memories_used"] = [memory.to_dict() for memory in used]
@@ -6303,6 +6358,7 @@ class App:
                 candidates,
                 {str(memory.id) for memory in used},
                 context["branch"],
+                spec=context["spec"],
             )
         )
         result["memories_used"] = [memory.to_dict() for memory in used]
@@ -7066,6 +7122,7 @@ class App:
                             candidates,
                             {str(memory.id) for memory in used},
                             context["branch"],
+                            spec=context["spec"],
                         )
                     )
                 except Exception as error:
@@ -7264,6 +7321,7 @@ class App:
                 candidates,
                 {str(memory.id) for memory in used},
                 context["branch"],
+                spec=context["spec"],
             )
         )
         return payload
@@ -7976,6 +8034,7 @@ class App:
                 candidates,
                 {str(memory.id) for memory in used},
                 conversation["branch_id"],
+                spec=spec,
             ),
         }
 
