@@ -40,13 +40,17 @@ from .migrations import (
 from .repository import (
     _USAGE_GROUP_BY,
     _USAGE_GROUP_BY_HELP,
+    DEFAULT_MAX_FILTER_RESULTS,
+    DEFAULT_MAX_IDS_PER_CALL,
     MIGRATION_LOCK_KEY,
     OUTBOX_FIELDS,
     MigrationLockBusy,
     SqliteRepository,
     _assert_evidence,
+    _bulk_bound,
     _idempotency_keys_for_user,
     _json_references_user,
+    _memory_input,
     _normalize_outbox_event,
     _normalize_turn_retrieval,
     _normalize_turn_trace,
@@ -861,6 +865,14 @@ class _ConnectionPool:
 class PostgresRepository(SqliteRepository):
     """Durable Postgres adapter sharing the SQLite contract."""
 
+    _BULK_MEMORY_TENANT_SQL = (
+        "CASE WHEN COALESCE((m.meta::jsonb ->> 'character_id'), '') = '' "
+        "THEN COALESCE(NULLIF((m.meta::jsonb ->> 'tenant_id'), ''), 'default') "
+        "ELSE COALESCE(NULLIF((SELECT c.tenant_id FROM characters c "
+        "WHERE c.id = (m.meta::jsonb ->> 'character_id')), ''), 'default') END"
+    )
+    _BULK_MEMORY_LOCK_SQL = " FOR UPDATE"
+
     def __init__(
         self,
         dsn: str,
@@ -868,7 +880,13 @@ class PostgresRepository(SqliteRepository):
         apply_migrations: bool = True,
         at_rest: Optional[Any] = None,
         embedding_hnsw_ef_search: int = 40,
+        max_ids_per_call: int = DEFAULT_MAX_IDS_PER_CALL,
+        max_filter_results: int = DEFAULT_MAX_FILTER_RESULTS,
     ) -> None:
+        self.max_ids_per_call = _bulk_bound("max_ids_per_call", max_ids_per_call)
+        self.max_filter_results = _bulk_bound(
+            "max_filter_results", max_filter_results
+        )
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -1652,8 +1670,9 @@ class PostgresRepository(SqliteRepository):
         )
 
     def save_memory(
-        self, memory: Memory, *, require_evidence: bool = False
+        self, memory: Memory | Mapping[str, Any], *, require_evidence: bool = False
     ) -> None:
+        memory = _memory_input(memory)
         if require_evidence:
             _assert_evidence(memory)
         self._upsert(
